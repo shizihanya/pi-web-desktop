@@ -145,7 +145,7 @@ pi-web-desktop.exe (Electron 主进程)
 - 页签视图：`nodeIntegration:false`、`contextIsolation:true`、`sandbox:true`、`partition:"persist:piweb"`（持久化 cookie，`PI_WEB_PASSWORD` 登录态不会每次丢）。
 - 只有壳子自己的页签栏 UI 用 preload（`contextBridge` 暴露极小的 `piWebShell` API）。
 - 默认绑 `127.0.0.1`；局域网访问是显式开关，**开启即强制要求密码**（见 4.4）。
-- 禁止任意导航：非本机 origin 一律 `openExternal`。
+- 禁止任意导航：非本机 origin 一律先过外链协议白名单（仅 `http` / `https` / `mailto`），放行项才交给 `shell.openExternal`，且只打开 URL 规范化后的 href；`file:`、`javascript:`、自定义协议等一律丢弃。
 
 ### 4.4 远程访问（局域网 / 手机）设计
 

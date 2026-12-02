@@ -174,6 +174,45 @@ for (const text of nasty) {
   }
   check(`payload 安全嵌入（长度 ${text.length}）`, ok && code.includes("var P = "), "");
 }
+/* ---------------- payload 往返：内容必须原样送达，不能被悄悄改写 ----------------
+ * 只检查「脚本能解析」不够：String.replace 的字符串替换值会解释 $& $$ $` $'，
+ * 草稿被改写后脚本依然合法，却已经不是用户写的内容了。这里把 payload 取出来逐字比对。 */
+function extractPayload(code) {
+  const start = code.indexOf("var P = ");
+  if (start < 0) return null;
+  // payload 是单行 JSON，以 ";\n" 结束（jsonForScript 的输出里没有裸换行）
+  const end = code.indexOf(";\n", start);
+  if (end < 0) return null;
+  try {
+    return JSON.parse(code.slice(start + "var P = ".length, end));
+  } catch {
+    return null;
+  }
+}
+const dollarCases = [
+  "price $$5",
+  "regex: s.replace(/a/, '$&-$&')",
+  "引号序列 $' 与反引号序列 $`",
+  "捕获组 $1 $2 以及 $<name>",
+  "$$$$ $& $` $' 全部混在一起",
+  "shell: echo $HOME && echo ${PATH}",
+];
+for (const build of [buildComposerSendScript, buildOpenInNativeScript]) {
+  for (const text of dollarCases) {
+    const code = build({ text, sessionKey: "session:s1", mode: "send", images: [] });
+    const got = extractPayload(code);
+    check(
+      `${build.name} 原样携带 ${JSON.stringify(text)}`,
+      got !== null && got.text === text,
+      got === null ? "payload 无法解析（脚本已被破坏）" : `被改写为 ${JSON.stringify(got.text)}`,
+    );
+  }
+}
+// 其余特殊字符也要原样往返，不只是「能解析」
+for (const text of nasty.slice(0, 5)) {
+  const got = extractPayload(buildComposerSendScript({ text, sessionKey: "new", mode: "send", images: [] }));
+  check(`特殊字符原样往返（长度 ${text.length}）`, got !== null && got.text === text);
+}
 check("jsonForScript 转义 < 避免脚本被截断", !jsonForScript("</script>").includes("<"));
 check("jsonForScript 转义 U+2028/U+2029", !jsonForScript("\u2028\u2029").includes("\u2028"));
 check("buildComposerSendScript 不残留占位符", !buildComposerSendScript({ text: "a", sessionKey: "new" }).includes("__PAYLOAD__"));

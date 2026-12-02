@@ -78,6 +78,7 @@ import {
   type TabLifecycleState,
 } from "./tab-lifecycle";
 import { isServing } from "../server/port";
+import { toSafeExternalUrl } from "../external-url";
 import {
   canCloseTab,
   clampActiveIndex,
@@ -588,7 +589,7 @@ export class TabManager {
       if (absolute) {
         this.createTab(absolute, { activate: true });
       } else if (target && target !== "about:blank") {
-        void shell.openExternal(target);
+        this.openExternalSafely(target);
       }
       return { action: "deny" };
     });
@@ -596,7 +597,7 @@ export class TabManager {
     wc.on("will-navigate", (event, target) => {
       if (this.toAbsolute(target)) return;
       event.preventDefault();
-      void shell.openExternal(target);
+      this.openExternalSafely(target);
     });
 
     wc.on("page-title-updated", (_event, title) => {
@@ -1668,6 +1669,19 @@ export class TabManager {
         focusedPaneId: this.focusedPaneId,
       }),
     );
+  }
+
+  /** 页面发起的外部链接：只放行 http / https / mailto，其余协议丢弃并记一行日志 */
+  private openExternalSafely(target: string): void {
+    const safe = toSafeExternalUrl(target);
+    if (safe) {
+      // 打开的是规范化后的 href，与校验时看到的完全一致
+      void shell.openExternal(safe).catch((error) => {
+        this.options.onDebug?.(`[external] 系统打开外部链接失败：${String(error)}`);
+      });
+      return;
+    }
+    this.options.onDebug?.(`[external] 已拦截不安全的外部链接协议：${target.slice(0, 80)}`);
   }
 
   /** 同源 → 绝对 URL；站外 → null（调用方交给系统浏览器） */

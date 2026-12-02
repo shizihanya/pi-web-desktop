@@ -122,7 +122,7 @@ export const COMPOSER_PROBE_SCRIPT = String.raw`(() => {
     };
    }
   }
-})()`.replace("__LABELS__", LABELS_SOURCE);
+})()`.replace("__LABELS__", () => LABELS_SOURCE);
 
 /** 升级上游后的一次性诊断：把真实 Composer DOM / 按钮 / 字体变量 dump 成 JSON，只读 */
 export const COMPOSER_DIAGNOSE_SCRIPT = String.raw`(() => {
@@ -365,11 +365,17 @@ const SEND_BODY = String.raw`(() => {
     window.__piDesktopDraftSending = false;
     return fail('注入发送异常：' + String(e) + '（草稿已保留）');
   }
-})()`.replace("__LABELS__", LABELS_SOURCE);
+})()`.replace("__LABELS__", () => LABELS_SOURCE);
 
-/** 组装发送脚本：payload 用 JSON 注入，避免手工拼接导致转义错误 */
+/**
+ * 组装发送脚本：payload 用 JSON 注入，避免手工拼接导致转义错误。
+ *
+ * 注意：这里的 replace 第二个参数必须是函数。传字符串时 JS 会解释其中的
+ * `$&`、`$$`、`` $` ``、`$'` 等特殊序列，用户草稿里出现这些内容（正则、shell、
+ * 模板字符串里很常见）就会被悄悄改写，甚至把脚本里的 JSON 破坏掉。
+ */
 export function buildComposerSendScript(payload: ComposerSendPayload): string {
-  return SEND_BODY.replace("__PAYLOAD__", jsonForScript(payload));
+  return SEND_BODY.replace("__PAYLOAD__", () => jsonForScript(payload));
 }
 
 /**
@@ -408,5 +414,5 @@ const OPEN_IN_NATIVE_BODY = String.raw`(() => {
 })()`;
 
 export function buildOpenInNativeScript(payload: ComposerSendPayload): string {
-  return OPEN_IN_NATIVE_BODY.replace("__PAYLOAD__", jsonForScript(payload));
+  return OPEN_IN_NATIVE_BODY.replace("__PAYLOAD__", () => jsonForScript(payload));
 }

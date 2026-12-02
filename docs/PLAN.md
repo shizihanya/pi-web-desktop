@@ -89,7 +89,7 @@ D:\person\pi-web-desktop\
 | 1.1 | `TabManager`：每个页签一个 `WebContentsView`（`partition:persist:piweb`、`sandbox:true`） | ✅ |
 | 1.2 | 页签栏 UI（窗口自身 webContents 渲染，下方留出视图区） | ✅ 截图验证 |
 | 1.3 | 标题与图标：`page-title-updated` / `page-favicon-updated`（去掉 “\- Pi Web” 后缀） | ✅ |
-| 1.4 | `setWindowOpenHandler`：同源 → App 内页签；外链 → `shell.openExternal` | ✅ 自测 `open 3→4` |
+| 1.4 | `setWindowOpenHandler`：同源 → App 内页签；外链 → 协议白名单（http/https/mailto）校验后 `shell.openExternal` | ✅ 自测 `open 3→4` |
 | 1.5 | 快捷键：Ctrl+T/W/Tab/1-9/R/Shift+R/±/0、F12、Ctrl+Shift+I | ✅ 代码就位 |
 | 1.6 | 页签持久化 `data/tabs.json`（url/title/pinned + activeIndex）+ 启动恢复 | ✅ 重启后 pinned 与顺序保留 |
 | 1.7 | 关最后一个页签 → 开一个新的 `/`（而不是关窗口，避免误杀服务） | ✅ 与计划略不同，见下 |
@@ -117,7 +117,7 @@ D:\person\pi-web-desktop\
 | 1.1 | `TabManager`：每个页签一个 `WebContentsView`（`partition:"persist:piweb"`，`sandbox:true`） | 能开/关/切换 |
 | 1.2 | 页签栏 UI（窗口 `webContents` 加载本地 HTML），下方给视图留出 bounds | 页签可见可点 |
 | 1.3 | 标题与图标：监听 `page-title-updated` / `page-favicon-updated` | 页签显示会话名 |
-| 1.4 | `setWindowOpenHandler`：同源 URL → 新页签；其它 → `shell.openExternal` | 上游「Open in new tab」正确落到页签 |
+| 1.4 | `setWindowOpenHandler`：同源 URL → 新页签；其它 → 协议白名单校验后 `shell.openExternal` | 上游「Open in new tab」正确落到页签 |
 | 1.5 | 快捷键：`Ctrl+T/W/Tab/Shift+Tab/1..9/R/Shift+R/F/+-/0`、`F12` | 体感接近浏览器 |
 | 1.6 | 页签持久化 `userData/tabs.json`（含激活索引 + pinned 标记）+ 启动恢复 | 重启还原 |
 | 1.7 | 关最后一个页签 = 关窗口（或留空白页，二选一，默认关窗口） | — |
@@ -279,11 +279,11 @@ function createTab(url: string) {
   view.setBounds({ x: 0, y: TABBAR_HEIGHT, width: W, height: H - TABBAR_HEIGHT });
   view.webContents.setWindowOpenHandler(({ url: target }) => {
     if (isSameOrigin(target)) { openTab(target); return { action: "deny" }; }
-    shell.openExternal(target);
+    openExternalSafely(target);  // 先过协议白名单：仅 http / https / mailto，其余丢弃
     return { action: "deny" };
   });
   view.webContents.on("will-navigate", (e, target) => {
-    if (!isSameOrigin(target)) { e.preventDefault(); shell.openExternal(target); }
+    if (!isSameOrigin(target)) { e.preventDefault(); openExternalSafely(target); }
   });
   view.webContents.loadURL(absolute(url));  // 相对 URL（"?session=xxx"）补全到服务地址
   view.webContents.on("page-title-updated", (_e, title) => notifyTabbar(tab.id, { title }));
