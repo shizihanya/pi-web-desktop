@@ -23,7 +23,7 @@ import {
   findNotificationSenderTabId,
   isNotificationClickSender,
 } from "./tabs/notification-bridge";
-import { installNotificationHost } from "./tabs/notification-host";
+import { installNotificationHost, type NotificationHostHandle } from "./tabs/notification-host";
 import { DraftWorkspace, type DraftContents } from "./tabs/draft-workspace";
 import {
   COMPOSER_DIAGNOSE_SCRIPT,
@@ -68,6 +68,8 @@ let tabs: TabManager | null = null;
 let draftWorkspace: DraftWorkspace | null = null;
 let tray: AppTray | null = null;
 let settingsService: SettingsService | null = null;
+let notificationHost: NotificationHostHandle | null = null;
+let pendingNotificationPath: string | null = null;
 let bootsOnce = false;
 let quitting = false;
 let lastReadyUrl: string | null = null;
@@ -118,24 +120,32 @@ async function boot(): Promise<void> {
   registerTabIpc(() => tabs, () => {
     openSettingsWindow(mainWindow);
   });
-  registerNotificationIpc((sender) => {
-    if (quitting || !isNotificationClickSender(sender)) return;
-    const current = tabs;
-    const sourceTabId = current ? findNotificationSenderTabId(current, sender) : null;
-    showMainWindowIfPossible();
-    if (sourceTabId && current) current.activate(sourceTabId);
-    if (process.env.PI_WEB_DESKTOP_DEBUG_NOTIFY) {
-      manager?.log(`[notify] 点击激活：tab=${sourceTabId ?? "none"}`);
-    }
-  });
-  if (process.platform === "win32") {
-    installNotificationHost({
+  const notificationPatchEnabled =
+    process.platform === "win32" && process.env.PI_WEB_DESKTOP_DISABLE_NOTIFICATION_PATCH !== "1";
+  if (notificationPatchEnabled) {
+    registerNotificationIpc((sender) => {
+      if (quitting || !isNotificationClickSender(sender)) return;
+      const current = tabs;
+      const sourceTabId = current ? findNotificationSenderTabId(current, sender) : null;
+      showMainWindowIfPossible();
+      if (sourceTabId && current) current.activate(sourceTabId);
+      if (process.env.PI_WEB_DESKTOP_DEBUG_NOTIFY) {
+        manager?.log(`[notify] 点击激活：tab=${sourceTabId ?? "none"}`);
+      }
+    });
+    notificationHost = installNotificationHost({
+      toastActivatorClsid: TOAST_ACTIVATOR_CLSID,
       isNotificationSender: (sender) => isNotificationClickSender(sender),
       findTabIdBySender: (sender) =>
         tabs ? findNotificationSenderTabId(tabs, sender) : null,
+      findTabPathBySender: (sender) => {
+        const id = tabs ? findNotificationSenderTabId(tabs, sender) : null;
+        return id ? (tabs?.draftContext(id)?.path ?? null) : null;
+      },
       isTabAlive: (tabId) => Boolean(tabs?.allDraftContexts().some((item) => item.tabId === tabId)),
       showWindow: () => showMainWindowIfPossible(),
       activateTab: (tabId) => tabs?.activate(tabId),
+      activatePath: (path) => activateNotificationPath(path),
       log: (message) => manager?.log(message),
     });
   }
@@ -457,13 +467,22 @@ async function showMainWindow(baseUrl: string): Promise<void> {
     customTitleBar: customTitleBarEnabled(),
     initialTheme: cachedTheme,
     onTabCreated: (_tabId, wc) => draftWorkspace?.attach(wc as unknown as DraftContents),
-    onTabClosed: (tabId) => draftWorkspace?.onTabClosed(tabId),
+    onTabClosed: (tabId) => {
+      draftWorkspace?.onTabClosed(tabId);
+      notificationHost?.clearTab(tabId);
+    },
     onTabContextChanged: () => draftWorkspace?.refreshContext(),
   });
 
   // 先让页签视图开始加载 pi-web，再把窗口自身的页面从启动页换成页签栏：
   // 同一个窗口、同一个任务栏图标，只是内容原地切换
   await tabs.init();
+  if (pendingNotificationPath) {
+    const targetPath = pendingNotificationPath;
+    pendingNotificationPath = null;
+    mainWindowShownOnce = true;
+    tabs.activateOrOpenPath(targetPath);
+  }
   // 页签 id 每次启动都会变：把 drafts.json 里的草稿按 path + sessionKey 一对一恢复
   draftWorkspace?.onTabsReplaced();
   draftWorkspace?.hydrate(tabs.allDraftContexts());
@@ -601,6 +620,15 @@ function runRemoteSelftest(): void {
 }
 
 let mainWindowShownOnce = false;
+
+function activateNotificationPath(path: string): void {
+  mainWindowShownOnce = true;
+  if (tabs) {
+    tabs.activateOrOpenPath(path);
+  } else {
+    pendingNotificationPath = path;
+  }
+}
 
 function showMainWindowIfPossible(): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1215,6 +1243,8 @@ app.on("before-quit", (event) => {
   event.preventDefault();
   void (async () => {
     try {
+      notificationHost?.dispose();
+      notificationHost = null;
       tabs?.destroy();
       tabs = null;
       await manager?.stop();

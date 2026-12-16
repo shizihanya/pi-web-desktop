@@ -30,8 +30,8 @@ class FakeNotification {
     this.events.set(event, list);
     return this;
   }
-  emit(event, payload) {
-    for (const listener of [...(this.events.get(event) ?? [])]) listener(payload);
+  emit(event, payload, extra) {
+    for (const listener of [...(this.events.get(event) ?? [])]) listener(payload, extra);
   }
   show() {
     this.showCount += 1;
@@ -41,10 +41,12 @@ class FakeNotification {
   }
 }
 
-function makeLifecycle({ ids } = {}) {
+function makeLifecycle({ ids, maxRecords, aliveTabs } = {}) {
   const notifications = [];
   const sent = [];
   const tabs = [];
+  const paths = [];
+  const logs = [];
   let showCalls = 0;
   let seq = 0;
   const fixedIds = ids ?? [];
@@ -58,13 +60,17 @@ function makeLifecycle({ ids } = {}) {
     },
     isSenderValid: () => true,
     findTabIdBySender: (sender) => sender.tabId,
-    isTabAlive: () => true,
+    findTabPathBySender: (sender) => sender.path ?? null,
+    isTabAlive: (tabId) => (aliveTabs ? aliveTabs.has(tabId) : true),
     showWindow: () => { showCalls += 1; },
     activateTab: (tabId) => tabs.push(tabId),
+    activatePath: (path) => paths.push(path),
     sendActivated: (_sender, id) => sent.push(id),
+    maxRecords,
+    log: (msg) => logs.push(msg),
   });
 
-  return { lifecycle, notifications, sent, tabs, get showCalls() { return showCalls; } };
+  return { lifecycle, notifications, sent, tabs, paths, logs, get showCalls() { return showCalls; } };
 }
 
 function payload(tag, title) {
@@ -99,8 +105,13 @@ function launchArgs(id) {
   check("旧 notificationId 激活无效", h.showCalls === 0 && h.sent.length === 0);
 
   h.notifications[0].emit("close", { reason: "userCanceled" });
-  h.notifications[0].emit("failed", "old failed");
+  h.notifications[0].emit("failed", { type: "failed" }, "old failed");
   check("旧通知对象 close / failed 不影响新记录", h.lifecycle.has(newId) && h.lifecycle.size === 1);
+  check(
+    "failed 事件读取第二参数 error 字符串而非 Event 对象",
+    h.logs.some((line) => line.includes("old failed") && !line.includes("[object Object]")),
+    JSON.stringify(h.logs),
+  );
 
   h.lifecycle.handleActivation(launchArgs(newId));
   check("新 notificationId 激活成功", h.showCalls === 1 && h.tabs.join() === "tab-b" && h.sent.join() === newId);
@@ -163,6 +174,35 @@ function launchArgs(id) {
 check("无 Tag identity 只保留安全字符", notificationIdentity("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee") === "aaaaaaaabbbbccccddddeeeeeeeeeeee");
 check("稳定 identity 对相同原始 tag 一致", stableNotificationIdentity("pi-session-complete:s1") === stableNotificationIdentity("pi-session-complete:s1"));
 check("稳定 identity 对不同原始 tag 不同", stableNotificationIdentity("a-b") !== stableNotificationIdentity("ab"));
+
+/* ------------------------- 冷启动 / 关页签 / 上限淘汰 ------------------------- */
+{
+  const alive = new Set(["tab-a"]);
+  const h = makeLifecycle({ maxRecords: 2, aliveTabs: alive });
+  const senderA = { tabId: "tab-a", path: "/?session=s1" };
+  const senderB = { tabId: "tab-b", path: "/?session=s2" };
+  const senderC = { tabId: "tab-c", path: "/?session=s3" };
+
+  const id1 = h.lifecycle.create(senderA, payload("tag-1", "1"));
+  const id2 = h.lifecycle.create(senderB, payload("tag-2", "2"));
+  const id3 = h.lifecycle.create(senderC, payload("tag-3", "3"));
+
+  check("超过 maxRecords 时淘汰最旧内存记录", h.lifecycle.size === 2 && !h.lifecycle.has(id1) && h.lifecycle.has(id2) && h.lifecycle.has(id3));
+  check("淘汰记录不主动关闭 Action Center 里的通知", h.notifications[0].closeCount === 0);
+
+  // clearTab 移除内存记录但不关通知
+  h.lifecycle.clearTab("tab-b");
+  check("clearTab 释放关闭页签的内存记录", !h.lifecycle.has(id2) && h.lifecycle.size === 1);
+  check("clearTab 不主动关闭历史通知", h.notifications[1].closeCount === 0);
+
+  // 冷启动 / 重启后（records 里查不到 id），带 path 的历史通知仍能拉起窗口并定位会话
+  h.lifecycle.handleActivation(`piweb-desktop&nid=aaaaaaaa-0000-4000-8000-000000000099&path=${encodeURIComponent("/?session=restored")}`);
+  check(
+    "冷启动 / 历史通知点击可拉起窗口并激活对应会话路径",
+    h.showCalls === 1 && h.paths.at(-1) === "/?session=restored",
+    `show=${h.showCalls} paths=${JSON.stringify(h.paths)}`,
+  );
+}
 
 if (failed) process.exit(1);
 console.log("通知生命周期检查通过");

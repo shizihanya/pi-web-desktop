@@ -49,6 +49,7 @@ const notification = (overrides = {}) => ({
   swPatchInstalled: true,
   notificationWrapped: true,
   focusPatchInstalled: true,
+  toastBridgeInstalled: true,
   error: null,
   ...overrides,
 });
@@ -104,6 +105,11 @@ verdict(
 verdict(
   "通知：上游改了 SW 通知实现、回落补丁没装上 → degraded",
   evaluateNotificationPatch(notification({ swPatchInstalled: false }), { enabled: true }),
+  "degraded",
+);
+verdict(
+  "通知：preload 宿主桥未安装 → degraded",
+  evaluateNotificationPatch(notification({ toastBridgeInstalled: false }), { enabled: true }),
   "degraded",
 );
 verdict(

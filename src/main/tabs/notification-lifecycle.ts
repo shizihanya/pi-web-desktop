@@ -1,14 +1,16 @@
 import { createHash } from "node:crypto";
 import {
   buildNotificationToastXml,
-  parseNotificationLaunchArguments,
+  parseNotificationLaunch,
   type NotificationToastPayload,
 } from "./notification-toast.ts";
+
+const DEFAULT_MAX_RECORDS = 100;
 
 export interface ToastNotificationLike {
   on(event: "click", listener: () => void): unknown;
   on(event: "close", listener: (details: { reason?: string }) => void): unknown;
-  on(event: "failed", listener: (error: unknown) => void): unknown;
+  on(event: "failed", listener: (event: unknown, error?: unknown) => void): unknown;
   show(): void;
   close(): void;
 }
@@ -18,10 +20,13 @@ export interface NotificationLifecycleDeps<TNotification extends ToastNotificati
   createNotification(options: { toastXml: string; id: string }): TNotification;
   isSenderValid(sender: object): boolean;
   findTabIdBySender(sender: object): string | null;
+  findTabPathBySender?(sender: object): string | null;
   isTabAlive(tabId: string): boolean;
   showWindow(): void;
   activateTab(tabId: string): void;
+  activatePath?(path: string): void;
   sendActivated(sender: object, id: string): void;
+  maxRecords?: number;
   log?(message: string): void;
 }
 
@@ -31,6 +36,7 @@ interface NotificationRecord<TNotification extends ToastNotificationLike> {
   tagKey: string;
   sender: object;
   tabId: string | null;
+  tabPath: string | null;
   notification: TNotification;
   activated: boolean;
   closed: boolean;
@@ -70,9 +76,21 @@ export function createNotificationLifecycle<TNotification extends ToastNotificat
 ) {
   const records = new Map<string, NotificationRecord<TNotification>>();
   const tagIds = new Map<string, string>();
+  /** 本次运行中已激活、已主动关闭或已被同 tag 替换的 ID，防止二次/过期重复激活 */
+  const retiredIds = new Set<string>();
+  const maxRecords = Math.max(1, deps.maxRecords ?? DEFAULT_MAX_RECORDS);
   const debug = (message: string): void => deps.log?.(`[notify] ${message}`);
 
-  const removeRecord = (id: string, closeToast = false): void => {
+  const retireId = (id: string): void => {
+    retiredIds.add(id);
+    if (retiredIds.size > maxRecords * 4) {
+      const oldest = retiredIds.values().next().value;
+      if (oldest) retiredIds.delete(oldest);
+    }
+  };
+
+  const removeRecord = (id: string, closeToast = false, retire = false): void => {
+    if (retire) retireId(id);
     const record = records.get(id);
     if (!record) return;
     records.delete(id);
@@ -88,9 +106,20 @@ export function createNotificationLifecycle<TNotification extends ToastNotificat
     }
   };
 
-  const activateRecord = (id: string): void => {
+  const activateRecord = (id: string, fallbackPath: string | null = null): void => {
     const record = records.get(id);
-    if (!record || record.activated) return;
+    if (!record) {
+      // 冷启动 / 应用重启 / 页签重建 / 淘汰后点击历史通知：仍须拉起窗口并按会话路径定位
+      if (retiredIds.has(id) || !fallbackPath) return;
+      retireId(id);
+      if (process.env.PI_WEB_DESKTOP_DEBUG_NOTIFY) {
+        debug(`历史 toast 激活 ${id} path=${fallbackPath}`);
+      }
+      deps.showWindow();
+      deps.activatePath?.(fallbackPath);
+      return;
+    }
+    if (record.activated) return;
     record.activated = true;
 
     if (process.env.PI_WEB_DESKTOP_DEBUG_NOTIFY) {
@@ -100,10 +129,13 @@ export function createNotificationLifecycle<TNotification extends ToastNotificat
     deps.showWindow();
     if (record.tabId && deps.isTabAlive(record.tabId)) {
       deps.activateTab(record.tabId);
+    } else {
+      const targetPath = record.tabPath ?? fallbackPath;
+      if (targetPath) deps.activatePath?.(targetPath);
     }
     deps.sendActivated(record.sender, id);
 
-    removeRecord(id, true);
+    removeRecord(id, true, true);
   };
 
   const create = (sender: object, rawPayload: unknown): string | null => {
@@ -113,13 +145,21 @@ export function createNotificationLifecycle<TNotification extends ToastNotificat
 
     const id = deps.createId();
     const tabId = deps.findTabIdBySender(sender);
+    const tabPath = deps.findTabPathBySender?.(sender) ?? null;
     const tagKey = payload.tag;
     const previousId = tagKey ? tagIds.get(tagKey) ?? null : null;
     // 同 tag 替换旧记录，但不主动 close 旧 Notification 对象：
-    // 新旧对象共享稳定 Toast 身份，close 旧对象可能误关闭新 Toast。
-    if (previousId) removeRecord(previousId, false);
+    // 新旧对象共享稳定 Toast 身份，close 旧对象可能误关闭新 Toast；同时标记旧 ID 已作废。
+    if (previousId) removeRecord(previousId, false, true);
 
-    const toastXml = buildNotificationToastXml(payload, id);
+    while (records.size >= maxRecords) {
+      const oldestId = records.keys().next().value;
+      if (!oldestId) break;
+      // 仅淘汰内存记录、不关 Action Center 通知也不作废 ID；后续点开走 path 兜底定位
+      removeRecord(oldestId, false, false);
+    }
+
+    const toastXml = buildNotificationToastXml(payload, id, tabPath);
     const notification = deps.createNotification({
       toastXml,
       id: tagKey ? stableNotificationIdentity(tagKey) : notificationIdentity(id),
@@ -130,6 +170,7 @@ export function createNotificationLifecycle<TNotification extends ToastNotificat
       tagKey,
       sender,
       tabId,
+      tabPath,
       notification,
       activated: false,
       closed: false,
@@ -141,11 +182,12 @@ export function createNotificationLifecycle<TNotification extends ToastNotificat
     notification.on("close", (details) => {
       // Windows 通知超时进入 Action Center 时也会发 close；此时必须保留登记。
       if (details?.reason === "timedOut") return;
-      removeRecord(id);
+      removeRecord(id, false, true);
     });
-    notification.on("failed", (error) => {
-      debug(`toast 失败 ${id}: ${String(error)}`);
-      removeRecord(id);
+    notification.on("failed", (event, error) => {
+      const reason = error !== undefined ? String(error) : String(event);
+      debug(`toast 失败 ${id}: ${reason}`);
+      removeRecord(id, false, true);
     });
     notification.show();
 
@@ -159,12 +201,23 @@ export function createNotificationLifecycle<TNotification extends ToastNotificat
     if (typeof id !== "string") return;
     const record = records.get(id);
     if (!record || record.sender !== sender) return;
-    removeRecord(id, true);
+    removeRecord(id, true, true);
   };
 
   const handleActivation = (argumentsText: unknown): void => {
-    const id = parseNotificationLaunchArguments(argumentsText);
-    if (id) activateRecord(id);
+    const parsed = parseNotificationLaunch(argumentsText);
+    if (parsed) activateRecord(parsed.id, parsed.path);
+  };
+
+  const clearTab = (tabId: string): void => {
+    for (const [id, record] of [...records.entries()]) {
+      if (record.tabId === tabId) removeRecord(id, false);
+    }
+  };
+
+  const clearAll = (): void => {
+    records.clear();
+    tagIds.clear();
   };
 
   return {
@@ -172,6 +225,8 @@ export function createNotificationLifecycle<TNotification extends ToastNotificat
     close,
     activate: activateRecord,
     handleActivation,
+    clearTab,
+    clearAll,
     has(id: string): boolean {
       return records.has(id);
     },

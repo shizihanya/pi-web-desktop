@@ -7,7 +7,9 @@
 import {
   buildNotificationToastXml,
   escapeXml,
+  parseNotificationLaunch,
   parseNotificationLaunchArguments,
+  sanitizeNotificationPath,
   sanitizeNotificationTag,
 } from "../src/main/tabs/notification-toast.ts";
 
@@ -45,10 +47,35 @@ check(
   sanitizeNotificationTag("pi-session-complete:abc<>&", "fallback") === "pisessioncompleteabc",
   sanitizeNotificationTag("pi-session-complete:abc<>&", "fallback"),
 );
-check(
-  "空 tag 回落到安全值",
-  /^[A-Za-z0-9]+$/.test(sanitizeNotificationTag("", "11111111-2222-4333-8444-555555555555")),
+check("空 tag 回落到安全值", /^[A-Za-z0-9]+$/.test(sanitizeNotificationTag("", "11111111-2222-4333-8444-555555555555")));
+
+/* ------------------------- 历史通知目标路径编码 ------------------------- */
+const targetPath = "/?session=abc-123";
+const xmlWithPath = buildNotificationToastXml(
+  { title: "完成", body: "ok", tag: "t", silent: false },
+  id,
+  targetPath,
 );
+const expectedLaunch = `piweb-desktop&nid=${id}&path=${encodeURIComponent(targetPath)}`;
+check(
+  "带 targetPath 的 toast launch 携带编码后的 path",
+  xmlWithPath.includes(`launch="${escapeXml(expectedLaunch)}"`),
+  xmlWithPath.slice(0, 140),
+);
+const parsedWithPath = parseNotificationLaunch(expectedLaunch);
+check(
+  "parseNotificationLaunch 同时解出 id 与 path",
+  parsedWithPath?.id === id && parsedWithPath?.path === targetPath,
+  JSON.stringify(parsedWithPath),
+);
+const parsedEvil = parseNotificationLaunch(`piweb-desktop&nid=${id}&path=${encodeURIComponent("//evil.com/x")}`);
+check(
+  "双斜杠外部路径被拒绝（只保留 id，path 为 null）",
+  parsedEvil?.id === id && parsedEvil?.path === null,
+  JSON.stringify(parsedEvil),
+);
+check("非相对路径被拒绝", sanitizeNotificationPath("javascript:alert(1)") === null);
+check("含换行的路径被拒绝", sanitizeNotificationPath("/?a=1\r\n") === null);
 
 if (failed) process.exit(1);
 console.log("Windows Toast XML 检查通过");

@@ -112,6 +112,48 @@ export const WINDOWS_NOTIFICATION_PATCH = String.raw`(() => {
         return native;
       };
 
+      var activeInstances = Object.create(null);
+      var activeOrder = [];
+      var boundBridge = null;
+      var MAX_INSTANCES = 100;
+
+      var unregisterInstance = function (id) {
+        if (!id) return;
+        delete activeInstances[id];
+        var idx = activeOrder.indexOf(id);
+        if (idx >= 0) activeOrder.splice(idx, 1);
+      };
+
+      var registerInstance = function (id, instance) {
+        activeInstances[id] = instance;
+        var idx = activeOrder.indexOf(id);
+        if (idx >= 0) activeOrder.splice(idx, 1);
+        activeOrder.push(id);
+        while (activeOrder.length > MAX_INSTANCES) {
+          var oldest = activeOrder.shift();
+          if (oldest) delete activeInstances[oldest];
+        }
+      };
+
+      var ensureBridgeListener = function (activeBridge) {
+        if (boundBridge === activeBridge) return;
+        boundBridge = activeBridge;
+        activeBridge.onActivated(function (payload) {
+          var target = payload && payload.id ? activeInstances[payload.id] : null;
+          if (target && !target.__closed) target.__dispatchClick();
+        });
+      };
+
+      var emitListeners = function (instance, type, inlineHandler) {
+        try {
+          if (typeof inlineHandler === "function") inlineHandler.call(instance, {});
+        } catch (e) {}
+        try {
+          var list = instance.__listeners[type] || [];
+          for (var i = 0; i < list.length; i += 1) list[i].call(instance, {});
+        } catch (e) {}
+      };
+
       class PiDesktopNotification {
         constructor(title, options) {
           var finalTitle = finalTitleOf(title);
@@ -150,16 +192,13 @@ export const WINDOWS_NOTIFICATION_PATCH = String.raw`(() => {
           this.__id = id;
           var self = this;
           try {
-            activeBridge.onActivated(function (payload) {
-              if (payload && payload.id === id && !self.__closed) self.__dispatchClick();
-            });
+            registerInstance(id, self);
+            ensureBridgeListener(activeBridge);
           } catch (e) {}
 
           try {
             setTimeout(function () {
-              try {
-                if (typeof self.onshow === "function") self.onshow.call(self, {});
-              } catch (e) {}
+              if (!self.__closed) emitListeners(self, "show", self.__onshow);
             }, 0);
           } catch (e) {}
         }
@@ -167,19 +206,21 @@ export const WINDOWS_NOTIFICATION_PATCH = String.raw`(() => {
         get onclick() { return this.__onclick; }
         set onclick(fn) { this.__onclick = typeof fn === "function" ? fn : null; }
 
+        get onclose() { return this.__onclose; }
+        set onclose(fn) { this.__onclose = typeof fn === "function" ? fn : null; }
+
+        get onshow() { return this.__onshow; }
+        set onshow(fn) { this.__onshow = typeof fn === "function" ? fn : null; }
+
+        get onerror() { return this.__onerror; }
+        set onerror(fn) { this.__onerror = typeof fn === "function" ? fn : null; }
+
         __dispatchClick() {
           if (this.__closed) return;
           this.__closed = true;
-          try {
-            if (typeof this.__onclick === "function") this.__onclick.call(this, {});
-          } catch (e) {}
-          try {
-            var list = this.__listeners.click || [];
-            for (var i = 0; i < list.length; i += 1) list[i].call(this, {});
-          } catch (e) {}
-          try {
-            if (typeof this.__onclose === "function") this.__onclose.call(this, {});
-          } catch (e) {}
+          unregisterInstance(this.__id);
+          emitListeners(this, "click", this.__onclick);
+          emitListeners(this, "close", this.__onclose);
         }
 
         addEventListener(type, listener) {
@@ -197,10 +238,12 @@ export const WINDOWS_NOTIFICATION_PATCH = String.raw`(() => {
         close() {
           if (this.__closed) return;
           this.__closed = true;
+          unregisterInstance(this.__id);
           try {
             var b = window.__piDesktopNotificationBridge;
             if (b && typeof b.close === "function" && this.__id) b.close(this.__id);
           } catch (e) {}
+          emitListeners(this, "close", this.__onclose);
         }
       }
 

@@ -527,15 +527,17 @@ export class TabManager {
       webPreferences: {
         // 与浏览器一致的持久化分区：PI_WEB_PASSWORD 登录态、localStorage 都保留
         partition: "persist:piweb",
-        // 只暴露通知点击能力；preload 缺失时上游通知仍可正常工作
-        preload: join(__dirname, "../preload/notification.js"),
+        // 只暴露通知点击能力；禁用通知增强时不挂载该 preload
+        ...(this.notificationPatchEnabled
+          ? { preload: join(__dirname, "../preload/notification.js") }
+          : {}),
         sandbox: true,
         contextIsolation: true,
         nodeIntegration: false,
         spellcheck: false,
       },
     });
-    markNotificationClickSender(view.webContents);
+    if (this.notificationPatchEnabled) markNotificationClickSender(view.webContents);
 
     const tab: Tab = {
       id: randomUUID(),
@@ -1147,6 +1149,21 @@ export class TabManager {
     this.focusedGroup = groupIndex;
     this.groups[groupIndex].activeId = id;
     this.afterGroupChange();
+  }
+
+  /** 按相对路径激活已有页签（精确路径或同 ?session=），不存在则在当前窗格打开 */
+  activateOrOpenPath(targetPath: string): void {
+    const key = sessionKeyFromPath(targetPath);
+    const match =
+      this.tabs.find((item) => item.path === targetPath) ??
+      (key.startsWith("session:")
+        ? this.tabs.find((item) => sessionKeyFromPath(item.path) === key)
+        : undefined);
+    if (match) {
+      this.activate(match.id);
+      return;
+    }
+    this.createTab(targetPath, { activate: true });
   }
 
   activateIndex(position: number): void {

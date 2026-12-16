@@ -12,7 +12,8 @@
 # 让 Windows toast 通知在应用重启后仍可正常激活。
 
 param(
-  [switch]$Desktop
+  [switch]$Desktop,
+  [switch]$Dev
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,19 +21,35 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $appId = "com.local.piweb.desktop"
 $toastClsid = "{5477A902-2108-4059-A5D0-F6FEAFF61562}"
-$exe = Join-Path $root "node_modules\electron\dist\electron.exe"
-$main = "out\main\index.js"
+$devExe = Join-Path $root "node_modules\electron\dist\electron.exe"
+$mainRel = "out\main\index.js"
+$mainAbs = Join-Path $root $mainRel
+$packagedExe = Join-Path $root "release\win-unpacked\Pi Web Desktop.exe"
 $icon = Join-Path $root "build\icon.ico"
 if (-not (Test-Path $icon)) { $icon = Join-Path $root "build\icon.png" }
 $target = Join-Path $root "Pi Web Desktop.lnk"
 $startMenu = Join-Path ([Environment]::GetFolderPath("StartMenu")) "Programs"
 $startMenuLnk = Join-Path $startMenu "Pi Web Desktop.lnk"
 
-if (-not (Test-Path $exe)) {
-  throw "找不到 $exe`n先执行：npm install（或 node node_modules/electron/install.js）"
-}
-if (-not (Test-Path (Join-Path $root $main))) {
-  Write-Output "警告：还没有构建产物 $main，快捷方式会启动失败。先运行 npm run build（或 npm run app）。"
+if ($Dev) {
+  if (-not (Test-Path $devExe)) {
+    throw "找不到 $devExe`n先执行：npm install（或 node node_modules/electron/install.js）"
+  }
+  if (-not (Test-Path $mainAbs)) {
+    Write-Output "警告：还没有构建产物 $mainRel，快捷方式会启动失败。先运行 npm run build（或 npm run app）。"
+  }
+  $targetExe = $devExe
+  $targetArgs = $mainRel
+  $workingDir = $root
+  $activatorCmd = "`"$devExe`" `"$mainAbs`""
+} else {
+  if (-not (Test-Path $packagedExe)) {
+    throw "找不到绿色版主程序 $packagedExe`n请先执行 npm run dist 完成打包（或传 -Dev 创建开发态快捷方式）。"
+  }
+  $targetExe = $packagedExe
+  $targetArgs = ""
+  $workingDir = Split-Path -Parent $packagedExe
+  $activatorCmd = "`"$packagedExe`""
 }
 
 # WScript.Shell 不能写 .lnk 的 System.AppUserModel.ID，只能走 COM
@@ -136,9 +153,9 @@ $shellApp = New-Object -ComObject Shell.Application
 function New-AppShortcut([string]$path) {
   if (Test-Path $path) { Remove-Item $path -Force }
   $lnk = $wsh.CreateShortcut($path)
-  $lnk.TargetPath = $exe
-  $lnk.Arguments = $main
-  $lnk.WorkingDirectory = $root
+  $lnk.TargetPath = $targetExe
+  $lnk.Arguments = $targetArgs
+  $lnk.WorkingDirectory = $workingDir
   $lnk.IconLocation = "$icon,0"
   $lnk.Description = "Pi Web Desktop — 自动启动 pi-web 并用页签打开"
   $lnk.WindowStyle = 1
@@ -148,7 +165,7 @@ function New-AppShortcut([string]$path) {
   } catch {
     Write-Output "警告：无法给 $path 写入 AUMID 属性（$($_.Exception.Message)），任务栏会回落到窗口 icon。"
   }
-  Write-Output "已生成：$path"
+  Write-Output "已生成：$path -> $targetExe"
 }
 
 # 开始菜单里只保留一个该 AUMID 的注册点：全部清掉再重建，避免历史残留（Electron.lnk 等）
@@ -173,5 +190,23 @@ $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Pi Web Deskto
 if ($Desktop -or (Test-Path $desktopLnk)) { New-AppShortcut $desktopLnk }
 if (Test-Path $startMenu) { New-AppShortcut $startMenuLnk }
 
+# 同步 ToastActivator CLSID 注册项并清理本项目开发态残留的随机 CLSID 脏项
+$clsidRoot = "HKCU:\Software\Classes\CLSID"
+$clsidLocalServer = Join-Path $clsidRoot "$toastClsid\LocalServer32"
+New-Item -Path $clsidLocalServer -Force | Out-Null
+Set-ItemProperty -Path $clsidLocalServer -Name "(default)" -Value $activatorCmd
+
+$staleRemoved = 0
+Get-ChildItem $clsidRoot -ErrorAction SilentlyContinue | ForEach-Object {
+  if ($_.PSChildName -eq $toastClsid) { return }
+  $ls = Join-Path $_.PSPath "LocalServer32"
+  if (-not (Test-Path $ls)) { return }
+  $val = (Get-ItemProperty $ls -ErrorAction SilentlyContinue).'(default)'
+  if ($val -and $val.IndexOf($devExe, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+    Remove-Item $_.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+    $staleRemoved += 1
+  }
+}
+
 [PiWebDesktop.ShellRefresh]::SHChangeNotify(0x08000000, 0, [IntPtr]::Zero, [IntPtr]::Zero)
-Write-Output "AUMID：$appId；ToastActivatorCLSID：$toastClsid（均与主进程一致）；图标：$icon"
+Write-Output "AUMID：$appId；ToastActivatorCLSID：$toastClsid；LocalServer32：$activatorCmd；清理旧开发态 CLSID：$staleRemoved 条；图标：$icon"

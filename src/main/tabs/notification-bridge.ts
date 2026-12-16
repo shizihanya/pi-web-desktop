@@ -106,7 +106,7 @@ export class NotificationBridge {
           });
         });
       if (enabled) {
-        this.syncFocus(this.options.contents(), this.options.focusState());
+        this.syncFocus([wc], this.options.focusState());
         if (!debugLogged && process.env.PI_WEB_DESKTOP_DEBUG_NOTIFY) {
           debugLogged = true;
           this.options.onDebug?.("[notify] 已注入通知回落 + 窗口焦点同步补丁");

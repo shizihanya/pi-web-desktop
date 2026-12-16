@@ -15,6 +15,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveToastActivatorCommand } from "../src/main/tabs/notification-toast.ts";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const source = readFileSync(join(root, "src/main/tabs/notification-host.ts"), "utf8");
@@ -75,6 +76,41 @@ if (!closeBody) {
   fail("notification:close 是异步 send，不应设置 event.returnValue");
 } else {
   pass("notification:close 走异步 send，不设同步回复");
+}
+
+/* ------------------------- ToastActivator LocalServer32 命令计算 ------------------------- */
+const devCmd = resolveToastActivatorCommand({
+  isPackaged: false,
+  execPath: "D:\\app\\node_modules\\electron\\dist\\electron.exe",
+  appPath: "D:\\app",
+});
+if (devCmd === '"D:\\app\\node_modules\\electron\\dist\\electron.exe" "D:\\app\\out\\main\\index.js"') {
+  pass("非打包模式 LocalServer32 带上 out\\main\\index.js 入口参数");
+} else {
+  fail(`非打包模式 LocalServer32 命令异常：${devCmd}`);
+}
+
+const pkgCmd = resolveToastActivatorCommand({
+  isPackaged: true,
+  execPath: "D:\\app\\release\\win-unpacked\\Pi Web Desktop.exe",
+  appPath: "D:\\app\\release\\win-unpacked\\resources\\app.asar",
+});
+if (pkgCmd === '"D:\\app\\release\\win-unpacked\\Pi Web Desktop.exe"') {
+  pass("打包模式 LocalServer32 指向应用主 exe");
+} else {
+  fail(`打包模式 LocalServer32 命令异常：${pkgCmd}`);
+}
+
+const portableCmd = resolveToastActivatorCommand({
+  isPackaged: true,
+  execPath: "C:\\Users\\test\\AppData\\Local\\Temp\\abc\\Pi Web Desktop.exe",
+  appPath: "C:\\Users\\test\\AppData\\Local\\Temp\\abc\\resources\\app.asar",
+  portableExeFile: "D:\\tools\\Pi-Web-Desktop-Portable-0.1.0.exe",
+});
+if (portableCmd === '"D:\\tools\\Pi-Web-Desktop-Portable-0.1.0.exe"') {
+  pass("单文件绿色版 LocalServer32 指向 PORTABLE_EXECUTABLE_FILE（不指向临时目录）");
+} else {
+  fail(`绿色版 LocalServer32 命令异常：${portableCmd}`);
 }
 
 if (!process.exitCode) console.log("通知宿主检查通过");

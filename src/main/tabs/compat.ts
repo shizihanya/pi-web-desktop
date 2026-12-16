@@ -72,6 +72,7 @@ export interface NotificationPatchLike {
   swPatchInstalled?: boolean;
   notificationWrapped?: boolean;
   focusPatchInstalled?: boolean;
+  toastBridgeInstalled?: boolean;
   error?: string | null;
 }
 
@@ -137,6 +138,9 @@ export function evaluateNotificationPatch(
   }
   if (!result.notificationWrapped || !result.focusPatchInstalled) {
     return { level: "degraded", reason: "通知标题/焦点同步未完整安装，保留 pi-web 原生通知" };
+  }
+  if (result.toastBridgeInstalled === false) {
+    return { level: "degraded", reason: "通知宿主桥未安装，已回落到 Chromium 原生通知" };
   }
   return { level: "compatible", reason: "通知回落、焦点同步、标题包装均已幂等安装" };
 }

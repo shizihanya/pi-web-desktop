@@ -72,7 +72,10 @@ function makeRealm({ title = "会话A - Pi Web", withSw = true, withNotification
       close: (id) => bridgeState.closed.push(id),
       onActivated: (cb) => {
         bridgeState.listeners.push(cb);
-        return () => {};
+        return () => {
+          const idx = bridgeState.listeners.indexOf(cb);
+          if (idx >= 0) bridgeState.listeners.splice(idx, 1);
+        };
       },
     };
   }
@@ -138,14 +141,47 @@ check(
 );
 
 let upstreamClicks = 0;
+let upstreamCloses = 0;
+let listenerCloses = 0;
+let listenerShows = 0;
+let inlineShows = 0;
 n1.onclick = () => { upstreamClicks += 1; };
+n1.onclose = () => { upstreamCloses += 1; };
+n1.onshow = () => { inlineShows += 1; };
+n1.addEventListener("close", () => { listenerCloses += 1; });
+n1.addEventListener("show", () => { listenerShows += 1; });
+await new Promise((r) => setTimeout(r, 10));
+check(
+  "支持 onshow 与 show 事件监听",
+  inlineShows === 1 && listenerShows === 1,
+  `inline=${inlineShows} listener=${listenerShows}`,
+);
 activate(realm, n1.__id);
 activate(realm, n1.__id);
 check(
-  "主进程激活保留上游 onclick，且同一通知只执行一次",
-  upstreamClicks === 1,
-  `upstream=${upstreamClicks}`,
+  "主进程激活保留上游 onclick 与 onclose，且同一通知只执行一次",
+  upstreamClicks === 1 && upstreamCloses === 1 && listenerCloses === 1,
+  `click=${upstreamClicks} close=${upstreamCloses}/${listenerCloses}`,
 );
+
+/* ------------------------- 监听器防泄漏与 close() ------------------------- */
+const nExtra1 = new realm.win.Notification("第二条", { body: "1" });
+const nExtra2 = new realm.win.Notification("第三条", { body: "2" });
+let closedByMethod = 0;
+nExtra1.onclose = () => { closedByMethod += 1; };
+nExtra1.close();
+activate(realm, nExtra1.__id);
+check(
+  "多次创建通知只注册 1 个桥接激活监听（不泄漏 ipcRenderer 监听器）",
+  realm.bridgeState.listeners.length === 1,
+  `listeners=${realm.bridgeState.listeners.length}`,
+);
+check(
+  "close() 触发 onclose 并注销实例，后续同 id 激活不再响应",
+  closedByMethod === 1 && realm.bridgeState.closed.includes(nExtra1.__id),
+  `closed=${closedByMethod} bridgeClosed=${JSON.stringify(realm.bridgeState.closed)}`,
+);
+nExtra2.close();
 
 realm.win.__piDesktopWindowFocused = true;
 check("窗口聚焦：document.hasFocus() 为 true", realm.doc.hasFocus() === true);

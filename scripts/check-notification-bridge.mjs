@@ -26,6 +26,7 @@ const okResult = {
   focusPatchInstalled: true,
   swPatchInstalled: true,
   notificationWrapped: true,
+  toastBridgeInstalled: true,
   error: null,
 };
 
@@ -114,8 +115,8 @@ const isFocusScript = (code) => code.includes("__piDesktopWindowFocused =");
   check("dom-ready 注入通知补丁", wcs[0].scripts.filter(isPatch).length === 1);
   check("注入结果回传 compatible", verdicts.at(-1)?.level === "compatible", JSON.stringify(verdicts.at(-1)));
   check(
-    "dom-ready 后同步窗口焦点到所有页签 realm",
-    wcs.every((wc) => wc.scripts.some(isFocusScript)),
+    "dom-ready 后只同步当前页签焦点（不广播全部页签）",
+    wcs[0].scripts.some(isFocusScript) && !wcs[1].scripts.some(isFocusScript) && !wcs[2].scripts.some(isFocusScript),
     wcs.map((wc) => wc.scripts.filter(isFocusScript).length).join(","),
   );
   // 页面 realm 重建：did-finish-load 再装一次（脚本自身幂等，已在 check:notification 验证）

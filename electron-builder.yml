@@ -1,0 +1,44 @@
+appId: com.local.piweb.desktop
+productName: Pi Web Desktop
+copyright: Copyright © 2026 weijia
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - out/**/*
+  - package.json
+  - '!**/*.map'
+  - '!release/**/*'
+
+asar: true
+
+extraResources:
+  - from: build/icon.ico
+    to: icon.ico
+  - from: build/icon.png
+    to: icon.png
+  - from: build/tray.png
+    to: tray.png
+
+win:
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: portable
+      arch: [x64]
+  icon: build/icon.ico
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Pi Web Desktop
+  deleteAppDataOnUninstall: false
+  artifactName: Pi-Web-Desktop-Setup-${version}.${ext}
+
+portable:
+  artifactName: Pi-Web-Desktop-Portable-${version}.${ext}
