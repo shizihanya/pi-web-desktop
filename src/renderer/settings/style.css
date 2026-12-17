@@ -146,6 +146,15 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 5px;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.head .hint.path:hover {
+  background: var(--bg-hover);
+  color: var(--text);
 }
 
 /* ---------------- 双栏骨架：左右各自滚动，页脚保持固定 ---------------- */
@@ -300,15 +309,50 @@ body {
 
 .setting-row.check {
   justify-content: flex-start;
-  align-items: flex-start;
-  gap: 10px;
-  cursor: default;
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
 }
 
-.setting-row.check input {
+.setting-row.check input[type="checkbox"] {
+  appearance: none;
   flex: 0 0 auto;
-  margin: 2px 0 0;
-  accent-color: var(--accent);
+  position: relative;
+  width: 34px;
+  height: 18px;
+  margin: 0;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-panel) 80%, var(--bg));
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.setting-row.check input[type="checkbox"]::after {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 2px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--text-muted);
+  transition: transform 140ms ease, background-color 140ms ease;
+}
+
+.setting-row.check input[type="checkbox"]:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.setting-row.check input[type="checkbox"]:checked::after {
+  transform: translateX(16px);
+  background: var(--accent-contrast);
+}
+
+.setting-row.check input[type="checkbox"]:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .setting-label {
@@ -344,6 +388,7 @@ body {
 
 input[type="number"],
 input[type="text"],
+input[type="password"],
 select {
   background: color-mix(in srgb, var(--bg-panel) 70%, var(--bg));
   border: 1px solid var(--border);
@@ -355,8 +400,26 @@ select {
   min-width: 0;
 }
 
-input[type="text"] {
+input[type="text"],
+input[type="password"] {
   width: 240px;
+}
+
+.pwd-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pwd-wrap input[type="text"],
+.pwd-wrap input[type="password"] {
+  width: 186px;
+}
+
+button.pwd-toggle {
+  padding: 6px 10px;
+  font-size: 11px;
+  color: var(--text-muted);
 }
 
 input[type="number"] {
@@ -606,15 +669,23 @@ button:disabled {
   }
 
   input[type="text"],
+  input[type="password"],
   select {
     width: 180px;
+  }
+
+  .pwd-wrap input[type="text"],
+  .pwd-wrap input[type="password"] {
+    width: 132px;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   body,
   .nav-item,
-  button {
+  button,
+  .setting-row.check input[type="checkbox"],
+  .setting-row.check input[type="checkbox"]::after {
     transition: none;
   }
 }

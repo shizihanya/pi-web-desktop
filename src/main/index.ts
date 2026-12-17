@@ -1243,6 +1243,7 @@ app.on("before-quit", (event) => {
   event.preventDefault();
   void (async () => {
     try {
+      draftWorkspace?.dispose();
       notificationHost?.dispose();
       notificationHost = null;
       tabs?.destroy();

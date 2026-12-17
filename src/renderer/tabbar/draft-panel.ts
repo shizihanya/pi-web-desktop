@@ -32,11 +32,17 @@ const lightboxName = document.getElementById("draft-lightbox-name") as HTMLSpanE
 const lightboxClose = document.getElementById("draft-lightbox-close") as HTMLButtonElement;
 
 let current: DraftSnapshot | null = null;
+let wasVisible = false;
 let lastContext = "";
+let lastTypographyKey = "";
+let lastAttachmentsKey = "";
 let saveTimer: number | null = null;
 let dragging = false;
 let dragStartX = 0;
 let dragStartWidth = 0;
+let resizeRaf = 0;
+let pendingWidth = 0;
+let dragDepth = 0;
 let resultKey = "";
 let resultTimer: number | null = null;
 
@@ -77,11 +83,23 @@ async function openInNative(): Promise<void> {
   await window.piWebDrafts.openInNative();
 }
 
+function updateCountLabel(text: string, attachmentCount: number): void {
+  const chars = text.length;
+  const lines = text ? text.split(/\r?\n/).length : 0;
+  const base = `${chars.toLocaleString()} 字`;
+  countLabel.textContent = attachmentCount > 0 ? `${base} · ${attachmentCount} 图` : base;
+  countLabel.title = `${chars.toLocaleString()} 字 · ${lines} 行`;
+}
+
 function render(snapshot: DraftSnapshot): void {
   current = snapshot;
   const visible = snapshot.enabled && snapshot.open;
   panel.hidden = !visible;
   if (!visible) closeContext();
+  if (visible && !wasVisible) {
+    requestAnimationFrame(() => editor.focus());
+  }
+  wasVisible = visible;
   panel.style.width = `${snapshot.panelWidth}px`;
   toggleButton.classList.toggle("is-on", snapshot.open);
   toggleButton.disabled = !snapshot.enabled;
@@ -92,11 +110,15 @@ function render(snapshot: DraftSnapshot): void {
   // 字体与原生输入框保持一致（探针读的是原生 textarea 的 computed style）
   if (snapshot.typography) {
     const t = snapshot.typography;
-    editor.style.fontFamily = t.fontFamily;
-    editor.style.fontSize = t.fontSize;
-    editor.style.lineHeight = t.lineHeight;
-    editor.style.color = t.color;
-    editor.style.letterSpacing = t.letterSpacing;
+    const tKey = `${t.fontFamily}|${t.fontSize}|${t.lineHeight}|${t.color}|${t.letterSpacing}`;
+    if (tKey !== lastTypographyKey) {
+      lastTypographyKey = tKey;
+      editor.style.fontFamily = t.fontFamily;
+      editor.style.fontSize = t.fontSize;
+      editor.style.lineHeight = t.lineHeight;
+      editor.style.color = t.color;
+      editor.style.letterSpacing = t.letterSpacing;
+    }
   }
 
   tabLabel.textContent = snapshot.tabId
@@ -114,7 +136,7 @@ function render(snapshot: DraftSnapshot): void {
   if (contextChanged || document.activeElement !== editor) {
     if (editor.value !== snapshot.text) editor.value = snapshot.text;
   }
-  countLabel.textContent = `${editor.value.length} 字`;
+  updateCountLabel(editor.value, snapshot.attachments.length);
 
   if (snapshot.compat.level === "compatible") {
     compatBox.hidden = true;
@@ -134,28 +156,32 @@ function render(snapshot: DraftSnapshot): void {
         : "Agent 运行中：通过 pi-web 原生「后续消息」按钮排队（Ctrl+Enter）";
   sendButton.disabled = !snapshot.canSend || snapshot.sending;
 
-  // 图片附件：整块 chip 可点开大图
+  // 图片附件：整块 chip 可点开大图（列表未变化时不重建 DOM）
   attachButton.classList.toggle("has-images", snapshot.attachments.length > 0);
-  attachmentsBox.replaceChildren();
   attachmentsBox.hidden = snapshot.attachments.length === 0;
   imageNote.hidden = snapshot.attachments.length === 0;
-  for (const attachment of snapshot.attachments) {
-    const chip = document.createElement("div");
-    chip.className = "draft-attachment";
-    chip.title = "点击查看大图";
-    const name = document.createElement("span");
-    name.textContent = `${attachment.name} (${Math.round(attachment.size / 1024)}KB)`;
-    const remove = document.createElement("button");
-    remove.type = "button";
-    remove.textContent = "×";
-    remove.title = "移除图片";
-    remove.addEventListener("click", (event) => {
-      event.stopPropagation();
-      void window.piWebDrafts.removeImage(attachment.id);
-    });
-    chip.append(name, remove);
-    chip.addEventListener("click", () => void previewImage(attachment.id));
-    attachmentsBox.append(chip);
+  const attachKey = snapshot.attachments.map((a) => `${a.id}:${a.name}:${a.size}`).join("|");
+  if (attachKey !== lastAttachmentsKey) {
+    lastAttachmentsKey = attachKey;
+    attachmentsBox.replaceChildren();
+    for (const attachment of snapshot.attachments) {
+      const chip = document.createElement("div");
+      chip.className = "draft-attachment";
+      chip.title = "点击查看大图";
+      const name = document.createElement("span");
+      name.textContent = `${attachment.name} (${Math.round(attachment.size / 1024)}KB)`;
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.textContent = "×";
+      remove.title = "移除图片";
+      remove.addEventListener("click", (event) => {
+        event.stopPropagation();
+        void window.piWebDrafts.removeImage(attachment.id);
+      });
+      chip.append(name, remove);
+      chip.addEventListener("click", () => void previewImage(attachment.id));
+      attachmentsBox.append(chip);
+    }
   }
 
   // 结果提示：成功 4 秒自动消失；失败保留原因；重新输入时主进程会清掉 lastResult
@@ -246,12 +272,12 @@ async function acceptFiles(files: File[]): Promise<void> {
 }
 
 editor.addEventListener("input", () => {
-  countLabel.textContent = `${editor.value.length} 字`;
+  updateCountLabel(editor.value, current?.attachments.length ?? 0);
   if (saveTimer !== null) window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
     saveTimer = null;
     void window.piWebDrafts.setText(editor.value);
-  }, 80);
+  }, 180);
 });
 
 editor.addEventListener("paste", (event) => {
@@ -265,8 +291,21 @@ editor.addEventListener("paste", (event) => {
   void acceptFiles(files);
 });
 
-editor.addEventListener("dragover", (event) => event.preventDefault());
-editor.addEventListener("drop", (event) => {
+panel.addEventListener("dragenter", (event) => {
+  if (!event.dataTransfer?.types?.includes("Files")) return;
+  dragDepth += 1;
+  panel.classList.add("is-dragover");
+});
+panel.addEventListener("dragleave", () => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) panel.classList.remove("is-dragover");
+});
+panel.addEventListener("dragover", (event) => {
+  if (event.dataTransfer?.types?.includes("Files")) event.preventDefault();
+});
+panel.addEventListener("drop", (event) => {
+  dragDepth = 0;
+  panel.classList.remove("is-dragover");
   const files = Array.from(event.dataTransfer?.files ?? []);
   if (!files.some((file) => file.type.startsWith("image/"))) return;
   event.preventDefault();
@@ -306,9 +345,11 @@ fileInput.addEventListener("change", () => {
 /* ---------------- 编辑器右键菜单：唯一不占可见空间的额外入口 ---------------- */
 editor.addEventListener("contextmenu", (event) => {
   event.preventDefault();
-  contextMenu.style.left = `${Math.min(event.clientX, window.innerWidth - 220)}px`;
-  contextMenu.style.top = `${Math.min(event.clientY, window.innerHeight - 60)}px`;
   contextMenu.hidden = false;
+  const maxX = Math.max(8, window.innerWidth - contextMenu.offsetWidth - 8);
+  const maxY = Math.max(8, window.innerHeight - contextMenu.offsetHeight - 8);
+  contextMenu.style.left = `${Math.min(event.clientX, maxX)}px`;
+  contextMenu.style.top = `${Math.min(event.clientY, maxY)}px`;
 });
 contextNative.addEventListener("click", (event) => {
   event.stopPropagation();
@@ -328,25 +369,45 @@ lightbox.addEventListener("click", (event) => {
 });
 
 /* ---------------- 拖动分隔条调整宽度 ---------------- */
+function finishResize(): void {
+  if (!dragging) return;
+  dragging = false;
+  resizer.classList.remove("is-dragging");
+  if (resizeRaf) {
+    cancelAnimationFrame(resizeRaf);
+    resizeRaf = 0;
+    void window.piWebDrafts.setWidth(pendingWidth);
+  }
+}
+
 resizer.addEventListener("pointerdown", (event) => {
-  if (!current) return;
+  if (!current || event.button !== 0) return;
   dragging = true;
   dragStartX = event.clientX;
   dragStartWidth = current.panelWidth;
+  pendingWidth = dragStartWidth;
   resizer.classList.add("is-dragging");
-  resizer.setPointerCapture(event.pointerId);
+  try {
+    resizer.setPointerCapture(event.pointerId);
+  } catch {
+    // 忽略指针捕获失败
+  }
   event.preventDefault();
 });
 window.addEventListener("pointermove", (event) => {
   if (!dragging) return;
-  // 面板在右侧：向左拖 → 变宽
-  void window.piWebDrafts.setWidth(dragStartWidth + (dragStartX - event.clientX));
+  // 面板在右侧：向左拖 → 变宽（rAF 合并为每帧最多 1 次 IPC）
+  pendingWidth = dragStartWidth + (dragStartX - event.clientX);
+  if (resizeRaf) return;
+  resizeRaf = requestAnimationFrame(() => {
+    resizeRaf = 0;
+    if (dragging) void window.piWebDrafts.setWidth(pendingWidth);
+  });
 });
-window.addEventListener("pointerup", () => {
-  if (!dragging) return;
-  dragging = false;
-  resizer.classList.remove("is-dragging");
-});
+window.addEventListener("pointerup", finishResize);
+window.addEventListener("pointercancel", finishResize);
+resizer.addEventListener("lostpointercapture", finishResize);
+window.addEventListener("blur", finishResize);
 
 async function main(): Promise<void> {
   window.piWebDrafts.onChange(render);

@@ -102,17 +102,23 @@ export class TabStatusManager {
     let changed = false;
     try {
       const snapshot = await this.readGlobalStatus();
-      for (const source of this.host.sources()) {
-        if (source.isDestroyed()) continue;
-        let session: TabSessionProbe | null = null;
-        try {
-          const raw = await source.executeJavaScript(TAB_SESSION_READ_SCRIPT, true);
-          session = typeof raw === "string" ? parseTabSession(JSON.parse(raw)) : null;
-        } catch {
-          // 页面还在加载 / 正在导航：保留上一轮状态，不让指示器闪一下
-          continue;
-        }
-        if (!session) continue;
+      const sources = this.host.sources();
+      const probed = await Promise.all(
+        sources.map(async (source) => {
+          if (source.isDestroyed()) return null;
+          try {
+            const raw = await source.executeJavaScript(TAB_SESSION_READ_SCRIPT, true);
+            const session = typeof raw === "string" ? parseTabSession(JSON.parse(raw)) : null;
+            return session ? { source, session } : null;
+          } catch {
+            // 页面还在加载 / 正在导航：保留上一轮状态，不让指示器闪一下
+            return null;
+          }
+        }),
+      );
+      for (const item of probed) {
+        if (!item) continue;
+        const { source, session } = item;
         this.lastSession = session;
         const activity = computeTabActivity(snapshot, session, source);
         if (activity.unknown) continue;

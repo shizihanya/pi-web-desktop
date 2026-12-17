@@ -149,8 +149,12 @@
       <div class="draft-result" id="draft-result" hidden></div>
       <!-- 「在原生输入框中继续」收进编辑器右键菜单，不占可见按钮位 -->
       <div class="draft-context" id="draft-context" hidden>
-        <button type="button" id="draft-context-native">在原生输入框中继续…</button>
+        <button type="button" id="draft-context-native">
+          <span>在原生输入框中继续…</span>
+          <span class="draft-context-shortcut">Ctrl+Shift+Enter</span>
+        </button>
       </div>
+      <div class="draft-drop-hint" aria-hidden="true">松开以附加图片</div>
       <!-- 图片预览：只覆盖右侧编辑区，不压暗左侧对话 -->
       <div class="draft-lightbox" id="draft-lightbox" hidden>
         <div class="draft-lightbox-head">

@@ -123,6 +123,8 @@ export class DraftWorkspace {
   private disposed = false;
   /** 只读探针节流时间戳：Agent 开始/结束运行时靠状态轮询带它刷新按钮模式 */
   private lastProbeAt = 0;
+  private persistTimer: NodeJS.Timeout | null = null;
+  private persistDirty = false;
 
   constructor(options: DraftWorkspaceOptions) {
     this.options = options;
@@ -150,6 +152,7 @@ export class DraftWorkspace {
   close(): void {
     if (!this.panelOpen) return;
     this.panelOpen = false;
+    this.flushPersist();
     this.options.onDebug?.("[draft] 独立输入工作区已收起（草稿保留）");
     this.emit();
   }
@@ -164,7 +167,7 @@ export class DraftWorkspace {
     const next = clampPanelWidth(px, this.options.tabs.windowWidth());
     if (next === this.panelWidth) return;
     this.panelWidth = next;
-    this.persist();
+    this.schedulePersist();
     this.emit();
   }
 
@@ -185,13 +188,14 @@ export class DraftWorkspace {
   setText(text: string): void {
     const ctx = this.activeContext;
     if (!ctx) return;
+    if (this.store.get(ctx) === text && this.lastResult === null) return;
     // 用户又开始编辑：清掉上一次的成功/失败提示，别让它一直挂在底部
     this.lastResult = null;
     const key = draftKey(ctx);
     this.store.set(ctx, text);
     if (text) this.meta.set(key, { path: ctx.path, sessionKey: ctx.sessionKey, updatedAt: Date.now() });
     else this.meta.delete(key);
-    this.persist();
+    this.schedulePersist();
     this.emit();
   }
 
@@ -454,6 +458,7 @@ export class DraftWorkspace {
   }
 
   dispose(): void {
+    this.flushPersist();
     this.disposed = true;
     this.detachAll();
   }
@@ -545,7 +550,31 @@ export class DraftWorkspace {
     }
   }
 
+  private schedulePersist(): void {
+    this.persistDirty = true;
+    if (this.persistTimer) clearTimeout(this.persistTimer);
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      this.flushPersist();
+    }, 300);
+    this.persistTimer.unref?.();
+  }
+
+  private flushPersist(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (!this.persistDirty) return;
+    this.persist();
+  }
+
   private persist(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    this.persistDirty = false;
     const entries = this.store.entries().map(({ key, text }) => {
       const info = this.meta.get(key);
       const separator = key.indexOf("::");

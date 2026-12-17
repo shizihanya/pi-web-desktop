@@ -134,6 +134,21 @@ body {
   display: none;
 }
 
+.tabs.has-overflow-left {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 100%);
+}
+
+.tabs.has-overflow-right {
+  -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 18px), transparent 100%);
+}
+
+.tabs.has-overflow-left.has-overflow-right {
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%);
+  mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 calc(100% - 18px), transparent 100%);
+}
+
 /* ---------------- 项目页签 ----------------
    现有 TabsSnapshot 只提供 title / favicon，没有可靠的项目 id 或项目图标。
    按约束不构造新的项目颜色规则：统一用「站点图标 + 标题」识别，
@@ -161,6 +176,11 @@ body {
   color: var(--text);
 }
 
+.tab:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -2px;
+}
+
 .tab.active {
   background: color-mix(in srgb, var(--bg-selected) 88%, var(--accent));
   color: var(--text);
@@ -182,11 +202,11 @@ body {
 }
 
 .tab.drop-before {
-  box-shadow: inset 2px 0 0 var(--accent);
+  box-shadow: inset 2.5px 0 0 var(--accent);
 }
 
 .tab.drop-after {
-  box-shadow: inset -2px 0 0 var(--accent);
+  box-shadow: inset -2.5px 0 0 var(--accent);
 }
 
 /* 图标固定槽位；标题始终 flex:1 + 单行省略，二者不会互相挤压 */
@@ -445,6 +465,10 @@ body {
 .tool-button:hover {
   background: var(--bg-hover);
   color: var(--text);
+}
+
+.tool-button:not(:disabled):active {
+  transform: scale(0.95);
 }
 
 .tool-button:focus-visible {
@@ -990,7 +1014,7 @@ body {
   background-clip: content-box;
 }
 
-/* 拖动分隔条：向左拖变宽、向右拖变窄 */
+/* 拖动分隔条：向左拖变宽、向右拖变窄（7px 命中区 + 居中 2px 视觉指示线） */
 .draft-resizer {
   position: absolute;
   left: 0;
@@ -1003,10 +1027,43 @@ body {
   -webkit-app-region: no-drag;
   app-region: no-drag;
 }
-.draft-resizer:hover,
-.draft-resizer.is-dragging {
+.draft-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 2px;
   background: var(--accent, #0969da);
-  opacity: 0.55;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+  pointer-events: none;
+}
+.draft-resizer:hover::after,
+.draft-resizer.is-dragging::after {
+  opacity: 0.75;
+}
+
+.draft-panel.is-dragover {
+  outline: 2px dashed var(--accent, #0969da);
+  outline-offset: -4px;
+}
+.draft-drop-hint {
+  display: none;
+  position: absolute;
+  inset: 44px 12px 52px;
+  z-index: 35;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg, #ffffff) 82%, transparent);
+  color: var(--accent, #0969da);
+  font-size: 13px;
+  font-weight: 600;
+  pointer-events: none;
+}
+.draft-panel.is-dragover .draft-drop-hint {
+  display: flex;
 }
 
 /* 图片附件 */
@@ -1136,6 +1193,10 @@ body {
   font-size: 12px;
   cursor: pointer;
   white-space: nowrap;
+  transition: background-color 120ms ease;
+}
+.draft-send:not(:disabled):hover {
+  background: var(--accent-hover, var(--accent, #0969da));
 }
 .draft-send:disabled {
   opacity: 0.5;
@@ -1152,7 +1213,9 @@ body {
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
 }
 .draft-context button {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: 14px;
   width: 100%;
   padding: 6px 10px;
   border: 0;
@@ -1163,6 +1226,10 @@ body {
   text-align: left;
   white-space: nowrap;
   cursor: pointer;
+}
+.draft-context-shortcut {
+  font-size: 11px;
+  color: var(--text-dim, #6e7781);
 }
 .draft-context button:hover {
   background: var(--bg-hover, rgba(127, 127, 127, 0.12));

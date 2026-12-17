@@ -27,6 +27,7 @@ const PHASE_LABEL: Record<ServerState["phase"], string> = {
 export class AppTray {
   private tray: Tray | null = null;
   private balloonShown = false;
+  private lastSignature = "";
 
   constructor(private readonly context: TrayContext) {}
 
@@ -36,6 +37,7 @@ export class AppTray {
 
   create(): void {
     if (this.exists) return;
+    this.lastSignature = "";
     const file = trayIconPath();
     const source = file ? nativeImage.createFromPath(file) : nativeImage.createEmpty();
     const image = source.isEmpty() ? source : source.resize({ width: 16, height: 16 });
@@ -47,6 +49,7 @@ export class AppTray {
   }
 
   destroy(): void {
+    this.lastSignature = "";
     this.tray?.destroy();
     this.tray = null;
   }
@@ -56,10 +59,32 @@ export class AppTray {
     if (!this.exists || !this.tray) return;
     const state = this.context.getState();
     const port = state.port ?? "-";
-    this.tray.setToolTip(`Pi Web Desktop · ${PHASE_LABEL[state.phase]} · ${port}`);
-
+    const remoteEnabled = this.context.isRemoteEnabled();
     const lan = this.context.getLan();
     const tabs = this.context.getTabs();
+
+    const tabSig = tabs
+      ? tabs.tabs
+          .map((tab) => {
+            const group = tabs.split.groups.findIndex((item) => item.activeId === tab.id);
+            return `${tab.id}:${tab.pinned ? 1 : 0}:${group}:${tab.title}`;
+          })
+          .join("|")
+      : "none";
+    const signature = JSON.stringify([
+      state.phase,
+      port,
+      state.managed,
+      remoteEnabled,
+      lan.map((item) => item.url),
+      tabs?.activeId ?? null,
+      tabs?.split.groups.length ?? 0,
+      tabSig,
+    ]);
+    if (signature === this.lastSignature) return;
+    this.lastSignature = signature;
+
+    this.tray.setToolTip(`Pi Web Desktop · ${PHASE_LABEL[state.phase]} · ${port}`);
 
     const menu = Menu.buildFromTemplate([
       { label: `Pi Web Desktop — ${PHASE_LABEL[state.phase]}（${port}）`, enabled: false },
@@ -90,10 +115,10 @@ export class AppTray {
       {
         label: "局域网地址",
         submenu:
-          !this.context.isRemoteEnabled() || lan.length === 0
+          !remoteEnabled || lan.length === 0
             ? [
                 {
-                  label: this.context.isRemoteEnabled() ? "（未找到局域网地址）" : "（未开启局域网访问）",
+                  label: remoteEnabled ? "（未找到局域网地址）" : "（未开启局域网访问）",
                   enabled: false,
                 },
               ]

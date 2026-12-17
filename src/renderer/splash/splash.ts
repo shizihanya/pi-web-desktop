@@ -44,6 +44,7 @@ const el = <T extends HTMLElement>(id: string): T => {
   return node as T;
 };
 
+const shell = el<HTMLElement>("shell");
 const badge = el<HTMLSpanElement>("phase-badge");
 const headline = el<HTMLParagraphElement>("headline");
 const subline = el<HTMLParagraphElement>("subline");
@@ -54,15 +55,26 @@ const logBox = el<HTMLPreElement>("log");
 const btnRetry = el<HTMLButtonElement>("btn-retry");
 
 let logLines: string[] = [];
+let logRaf = 0;
 
-function appendLog(line: string): void {
-  logLines.push(line);
-  if (logLines.length > MAX_LOG_LINES) logLines = logLines.slice(-MAX_LOG_LINES);
+function flushLogs(): void {
   logBox.textContent = logLines.join("\n");
   logBox.scrollTop = logBox.scrollHeight;
 }
 
+function appendLog(line: string): void {
+  logLines.push(line);
+  if (logLines.length > MAX_LOG_LINES) logLines = logLines.slice(-MAX_LOG_LINES);
+  if (logRaf) return;
+  logRaf = requestAnimationFrame(() => {
+    logRaf = 0;
+    flushLogs();
+  });
+}
+
 function render(state: ServerState): void {
+  shell.dataset.phase = state.phase;
+  shell.dataset.loading = String(state.phase === "resolving" || state.phase === "starting");
   badge.textContent = PHASE_LABEL[state.phase];
   headline.textContent = state.message ?? PHASE_HEADLINE[state.phase];
 
@@ -89,10 +101,12 @@ function render(state: ServerState): void {
 }
 
 async function main(): Promise<void> {
-  const initial = await window.piWebShell.getState();
-  logLines = [];
-  logBox.textContent = "";
-  for (const line of await window.piWebShell.getLogs()) appendLog(line);
+  const [initial, initialLogs] = await Promise.all([
+    window.piWebShell.getState(),
+    window.piWebShell.getLogs(),
+  ]);
+  logLines = initialLogs.slice(-MAX_LOG_LINES);
+  flushLogs();
   render(initial);
 
   window.piWebShell.onState(render);

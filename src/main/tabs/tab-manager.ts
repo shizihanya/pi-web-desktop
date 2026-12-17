@@ -208,11 +208,15 @@ export class TabManager {
     return { x: 0, y: 0, width, height };
   }
 
-  /** 每个窗格当前实际允许投放的方向（主进程用 canSplit 算，渲染层只显示） */
+  /** 每个窗格当前实际允许投放的方向（主进程用 canSplit 算，渲染层只显示；分隔条拖动中复用缓存） */
   private dropSides(): DropSide[][] {
+    const panes = this.groups;
+    if (this.sashDragging && this.cachedDropSides.length === panes.length) {
+      return this.cachedDropSides;
+    }
     const bounds = this.layoutBounds();
     const atLimit = paneCount(this.root) >= MAX_PANES;
-    return this.groups.map((pane) => {
+    const result = panes.map((pane) => {
       const sides: DropSide[] = ["center"];
       if (!atLimit) {
         for (const side of ["left", "right", "top", "bottom"] as const) {
@@ -221,6 +225,8 @@ export class TabManager {
       }
       return sides;
     });
+    this.cachedDropSides = result;
+    return result;
   }
 
   /** 布局计算（带缓存）：几何签名 / 窗口尺寸没变就复用上次结果 */
@@ -251,6 +257,9 @@ export class TabManager {
   /** 仅自测：不跑真实对话，依次演示四种页签状态，方便截图验收样式 */
   private readonly demoStatus = process.env.PI_WEB_DESKTOP_SELFTEST_STATUS === "1";
   private lastChromeSignature = "";
+  private lastWindowTitle = "";
+  private readonly lastViewBounds = new Map<string, Rect>();
+  private cachedDropSides: DropSide[][] = [];
   private destroyed = false;
   /** 独立输入工作区展开时给 pi-web 内容视图让出的右侧宽度（不盖住对话） */
   private reservedRightWidth = 0;
@@ -279,7 +288,7 @@ export class TabManager {
    *  destroy() 摘不干净就会在窗口上无限叠加监听器（relayout/notify/写盘被成倍放大）。 */
   private readonly onWindowRelayout = (): void => {
     this.layout();
-    this.notify();
+    this.notify({ persist: false, skipTray: true });
   };
 
   constructor(private readonly options: TabManagerOptions) {
@@ -923,6 +932,7 @@ export class TabManager {
     this.dragging = true;
     for (const tab of this.tabs) tab.view.setVisible(false);
     this.shownTabIds.clear();
+    this.lastViewBounds.clear();
     this.stopTabDragWatchdog();
     this.tabDragWatchdog = setTimeout(() => this.endTabDrag(), 30_000);
     this.tabDragWatchdog.unref?.();
@@ -1265,6 +1275,7 @@ export class TabManager {
     for (const tab of [...this.tabs]) {
       this.disposeTab(tab, 0, { keepWindow: true });
     }
+    this.lastViewBounds.clear();
     if (this.saveTimer) clearTimeout(this.saveTimer);
   }
 
@@ -1313,6 +1324,7 @@ export class TabManager {
     // 绝不能清掉草稿，否则应用重启恢复就永远拿不到数据。
     if (!options.keepWindow) this.options.onTabClosed?.(tab.id);
     this.tabs.splice(index, 1);
+    this.lastViewBounds.delete(tab.id);
     tab.lifecycle = markDestroyed(tab.lifecycle);
     // 状态请求源被关闭：下一轮自动选别的页面；同时摘掉这个页面的通知监听
     this.statuses.noteSourceClosed(tab.id);
@@ -1510,7 +1522,21 @@ export class TabManager {
       // 面板展开时只收窄贴着右边缘的内容视图，绝不浮在对话上面；
       // split.rects 保持原样，页签条与 WCO 窗口控件不位移。
       const available = Math.max(1, windowWidth - content.x - this.reservedRightWidth);
-      tab.view.setBounds({ ...content, width: Math.max(1, Math.min(content.width, available)) });
+      const nextBounds: Rect = {
+        ...content,
+        width: Math.max(1, Math.min(content.width, available)),
+      };
+      const prevBounds = this.lastViewBounds.get(activeId);
+      if (
+        !prevBounds ||
+        prevBounds.x !== nextBounds.x ||
+        prevBounds.y !== nextBounds.y ||
+        prevBounds.width !== nextBounds.width ||
+        prevBounds.height !== nextBounds.height
+      ) {
+        tab.view.setBounds(nextBounds);
+        this.lastViewBounds.set(activeId, nextBounds);
+      }
     }
     // 只切真正变化的可见性：分隔条拖动时 active 集合不变 → 零次 setVisible，页面不闪
     for (const tab of this.tabs) {
@@ -1646,7 +1672,7 @@ export class TabManager {
     return tab.status !== previous;
   }
 
-  private notify(): void {
+  private notify(options: { persist?: boolean; skipTray?: boolean } = {}): void {
     if (this.destroyed) return;
     // 页签切换 / 会话切换 / 分屏焦点变化都会走到这里；工作区自己按签名去重。
     // 分隔条拖动只改尺寸，不该让草稿面板 / 输入状态跟着刷新。
@@ -1654,11 +1680,19 @@ export class TabManager {
     const snapshot = this.snapshot();
     const win = this.options.win;
     if (!win.isDestroyed()) win.webContents.send(TAB_IPC.changedEvent, snapshot);
-    this.options.onTabsChanged?.(snapshot);
+    if (!this.sashDragging && !options.skipTray) {
+      this.options.onTabsChanged?.(snapshot);
+    }
     if (win.isDestroyed()) return;
-    const active = this.activeTab();
-    win.setTitle(active?.title ? `${active.title}` : "Pi Web Desktop");
-    this.scheduleSave();
+    if (!this.sashDragging) {
+      const active = this.activeTab();
+      const nextTitle = active?.title ? `${active.title}` : "Pi Web Desktop";
+      if (nextTitle !== this.lastWindowTitle) {
+        this.lastWindowTitle = nextTitle;
+        win.setTitle(nextTitle);
+      }
+    }
+    if (options.persist !== false) this.scheduleSave();
   }
 
   private scheduleSave(): void {

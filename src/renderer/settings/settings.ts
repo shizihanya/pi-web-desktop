@@ -36,6 +36,9 @@ const checkUpdate = el<HTMLButtonElement>("check-piweb-update");
 const updateLog = el<HTMLPreElement>("piweb-update-log");
 const checkPiUpdate = el<HTMLButtonElement>("check-pi-update");
 const piUpdateLog = el<HTMLPreElement>("pi-update-log");
+const saveButton = el<HTMLButtonElement>("save");
+const saveRestartButton = el<HTMLButtonElement>("save-restart");
+const togglePasswordButton = el<HTMLButtonElement>("toggle-password");
 
 const contentScroll = el<HTMLElement>("content-scroll");
 const navItems = Array.from(document.querySelectorAll<HTMLButtonElement>(".nav-item"));
@@ -47,6 +50,7 @@ let activeSectionId = "section-window";
 let passwordTouched = false;
 let updateRunning = false;
 let piUpdateRunning = false;
+let lastExplicitStatus = false;
 
 const PHASE_LABEL: Record<SettingsView["server"]["phase"], string> = {
   idle: "未启动",
@@ -93,9 +97,32 @@ function activateSection(id: string): void {
   contentScroll.scrollTop = sectionScroll.get(id) ?? 0;
 }
 
-function setStatus(text: string, kind: "ok" | "err" | "" = ""): void {
+function setStatus(text: string, kind: "ok" | "err" | "" = "", explicit = true): void {
+  lastExplicitStatus = explicit && Boolean(text);
   status.textContent = text;
   status.className = `status ${kind}`.trim();
+}
+
+function syncDirtyState(): void {
+  if (!view) return;
+  const restartChanged =
+    Number(port.value) !== view.port ||
+    remoteEnabled.checked !== view.remoteAccessEnabled ||
+    (passwordTouched && password.value.trim().length > 0);
+  const dirty =
+    restartChanged ||
+    (closeBehavior.value === "quit" ? "quit" : "tray") !== view.closeBehavior ||
+    alwaysOnTop.checked !== view.alwaysOnTop ||
+    launchAtLogin.checked !== view.launchAtLogin ||
+    restoreTabs.checked !== view.restoreTabs;
+
+  saveButton.classList.toggle("primary", !restartChanged);
+  saveRestartButton.classList.toggle("primary", restartChanged);
+
+  if (!updateRunning && !piUpdateRunning && !lastExplicitStatus) {
+    status.textContent = dirty ? (restartChanged ? "有未保存的更改（需重启服务生效）" : "有未保存的更改") : "";
+    status.className = "status";
+  }
 }
 
 function renderLan(addresses: LanAddress[], serverPort: number): void {
@@ -168,6 +195,8 @@ function render(next: SettingsView): void {
 
   renderLan(next.lanAddresses, next.port);
   dataDirLabel.textContent = next.dataDir;
+  dataDirLabel.title = `点击复制路径：${next.dataDir}`;
+  syncDirtyState();
 }
 
 function collect(): Parameters<typeof window.piWebSettings.save>[0] {
@@ -194,8 +223,8 @@ async function runPiWebUpdate(): Promise<void> {
   const buttons = [
     checkUpdate,
     checkPiUpdate,
-    el<HTMLButtonElement>("save"),
-    el<HTMLButtonElement>("save-restart"),
+    saveButton,
+    saveRestartButton,
   ];
   for (const button of buttons) button.disabled = true;
   updateLog.hidden = false;
@@ -242,8 +271,8 @@ async function runPiUpdate(): Promise<void> {
   const buttons = [
     checkUpdate,
     checkPiUpdate,
-    el<HTMLButtonElement>("save"),
-    el<HTMLButtonElement>("save-restart"),
+    saveButton,
+    saveRestartButton,
   ];
   for (const button of buttons) button.disabled = true;
   piUpdateLog.hidden = false;
@@ -288,8 +317,8 @@ async function save(withRestart: boolean): Promise<void> {
   const buttons = [
     checkUpdate,
     checkPiUpdate,
-    el<HTMLButtonElement>("save"),
-    el<HTMLButtonElement>("save-restart"),
+    saveButton,
+    saveRestartButton,
   ];
   for (const button of buttons) button.disabled = true;
   setStatus(withRestart ? "正在保存并重启服务…" : "正在保存…");
@@ -331,19 +360,49 @@ async function main(): Promise<void> {
 
   remoteEnabled.addEventListener("change", () => {
     remoteBox.hidden = !remoteEnabled.checked;
+    lastExplicitStatus = false;
+    syncDirtyState();
+  });
+
+  for (const field of [closeBehavior, alwaysOnTop, launchAtLogin, restoreTabs, port]) {
+    field.addEventListener("change", () => {
+      lastExplicitStatus = false;
+      syncDirtyState();
+    });
+  }
+  port.addEventListener("input", () => {
+    lastExplicitStatus = false;
+    syncDirtyState();
   });
 
   password.addEventListener("input", () => {
     passwordTouched = true;
     passwordState.textContent = password.value.trim() ? "将使用这个新密码" : "留空表示不修改";
+    lastExplicitStatus = false;
+    syncDirtyState();
+  });
+
+  togglePasswordButton.addEventListener("click", () => {
+    const visible = password.type === "text";
+    password.type = visible ? "password" : "text";
+    togglePasswordButton.textContent = visible ? "显示" : "隐藏";
+  });
+
+  dataDirLabel.addEventListener("click", async () => {
+    if (!view?.dataDir) return;
+    await window.piWebSettings.copy(view.dataDir);
+    setStatus("已复制数据目录路径", "ok");
   });
 
   el<HTMLButtonElement>("gen-password").addEventListener("click", async () => {
     password.value = await window.piWebSettings.generatePassword();
+    password.type = "text";
+    togglePasswordButton.textContent = "隐藏";
     passwordTouched = true;
     passwordState.textContent = "已生成新密码（记得保存）";
     await window.piWebSettings.copy(password.value);
     setStatus("新密码已生成并复制到剪贴板", "ok");
+    syncDirtyState();
   });
 
   el<HTMLButtonElement>("refresh-lan").addEventListener("click", async () => {
@@ -359,8 +418,8 @@ async function main(): Promise<void> {
 
   checkUpdate.addEventListener("click", () => void runPiWebUpdate());
   checkPiUpdate.addEventListener("click", () => void runPiUpdate());
-  el<HTMLButtonElement>("save").addEventListener("click", () => void save(false));
-  el<HTMLButtonElement>("save-restart").addEventListener("click", () => void save(true));
+  saveButton.addEventListener("click", () => void save(false));
+  saveRestartButton.addEventListener("click", () => void save(true));
 
   // 取消按钮与窗口右上角关闭功能重复，改由 Esc / 窗口控件关闭。
   document.addEventListener("keydown", (event) => {

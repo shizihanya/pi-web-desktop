@@ -39,6 +39,10 @@ let dropIndex: number | null = null;
 let splitDragging = false;
 /** 上一次写到 :root 的内联变量，主题切换时先清掉 */
 let appliedVars: string[] = [];
+let lastThemeKey = "";
+let lastActiveId: string | null = null;
+/** 单栏模式按页签 id 复用 DOM，避免每次状态轮询/切页签重建整排节点与动画闪烁 */
+const tabEls = new Map<string, HTMLElement>();
 
 /* ---------------- 分隔条拖动（Pointer Events，M2） ----------------
  * 分隔条 DOM 按 SplitNode id 复用：拖动中主进程会持续推 snapshot，
@@ -121,6 +125,20 @@ function createIcon(tab: TabInfo): HTMLElement {
   return dot;
 }
 
+function createCrashReload(tab: TabInfo): HTMLElement {
+  const reload = document.createElement("span");
+  reload.className = "tab-crash-reload";
+  reload.textContent = "↻";
+  reload.title = `页面崩溃（${tab.crashReason ?? "unknown"}）· 点击重新加载`;
+  reload.setAttribute("role", "button");
+  reload.setAttribute("aria-label", reload.title);
+  reload.addEventListener("click", (event) => {
+    event.stopPropagation();
+    void window.piWebTabs.reloadCrashed(tab.id);
+  });
+  return reload;
+}
+
 function createTabElement(tab: TabInfo, active: boolean, index: number): HTMLElement {
   const el = document.createElement("div");
   el.className = "tab";
@@ -129,11 +147,17 @@ function createTabElement(tab: TabInfo, active: boolean, index: number): HTMLEle
   if (tab.pinned) el.classList.add("pinned");
   el.dataset.id = tab.id;
   el.dataset.index = String(index);
+  el.dataset.pinned = String(tab.pinned);
+  el.dataset.loading = String(tab.loading);
+  el.dataset.favicon = tab.favicon ?? "";
+  el.dataset.status = tab.status;
+  el.dataset.crashed = String(Boolean(tab.crashed));
+  el.dataset.crashReason = tab.crashReason ?? "";
   el.draggable = true;
   // 原生 Tooltip 展示完整标题；状态另起一行，不与项目/会话名称混在一起
   const fullTitle = tab.title || "新页签";
   el.title = STATUS_LABEL[tab.status] ? `${fullTitle}\n${STATUS_LABEL[tab.status]}` : fullTitle;
-  // 无障碍语义与视觉状态同步；页签每次 render 都重建，无需额外维护选中态
+  // 无障碍语义与视觉状态同步
   el.setAttribute("role", "tab");
   el.setAttribute("aria-selected", String(active));
   el.setAttribute("aria-label", fullTitle);
@@ -142,24 +166,14 @@ function createTabElement(tab: TabInfo, active: boolean, index: number): HTMLEle
 
   const title = document.createElement("span");
   title.className = "tab-title";
-  title.textContent = tab.title || "新页签";
+  title.textContent = fullTitle;
   el.append(title);
   el.append(createStatus(tab));
 
   // 渲染进程崩溃：页签与会话 URL 都保留，只给一个显式的「重新加载」入口
   if (tab.crashed) {
     el.classList.add("crashed");
-    const reload = document.createElement("span");
-    reload.className = "tab-crash-reload";
-    reload.textContent = "↻";
-    reload.title = `页面崩溃（${tab.crashReason ?? "unknown"}）· 点击重新加载`;
-    reload.setAttribute("role", "button");
-    reload.setAttribute("aria-label", reload.title);
-    reload.addEventListener("click", (event) => {
-      event.stopPropagation();
-      void window.piWebTabs.reloadCrashed(tab.id);
-    });
-    el.append(reload);
+    el.append(createCrashReload(tab));
   }
 
   const close = document.createElement("span");
@@ -181,7 +195,7 @@ function createTabElement(tab: TabInfo, active: boolean, index: number): HTMLEle
   el.addEventListener("auxclick", (event) => {
     if (event.button !== 1) return;
     event.preventDefault();
-    if (tab.pinned) return;
+    if (el.dataset.pinned === "true") return;
     void window.piWebTabs.close(tab.id);
   });
   el.addEventListener("contextmenu", (event) => {
@@ -201,6 +215,87 @@ function createTabElement(tab: TabInfo, active: boolean, index: number): HTMLEle
   return el;
 }
 
+function patchTabElement(el: HTMLElement, tab: TabInfo, active: boolean, index: number): void {
+  el.classList.toggle("active", active);
+  el.classList.toggle("pinned", tab.pinned);
+  el.classList.toggle("crashed", Boolean(tab.crashed));
+  el.classList.remove("dragging");
+  el.dataset.index = String(index);
+  el.dataset.pinned = String(tab.pinned);
+
+  const fullTitle = tab.title || "新页签";
+  const nextTooltip = STATUS_LABEL[tab.status]
+    ? `${fullTitle}\n${STATUS_LABEL[tab.status]}`
+    : fullTitle;
+  if (el.title !== nextTooltip) el.title = nextTooltip;
+  if (el.getAttribute("aria-selected") !== String(active)) {
+    el.setAttribute("aria-selected", String(active));
+  }
+  if (el.getAttribute("aria-label") !== fullTitle) {
+    el.setAttribute("aria-label", fullTitle);
+  }
+
+  const titleEl = el.querySelector<HTMLElement>(".tab-title");
+  if (titleEl && titleEl.textContent !== fullTitle) titleEl.textContent = fullTitle;
+
+  const favicon = tab.favicon ?? "";
+  if (el.dataset.loading !== String(tab.loading) || el.dataset.favicon !== favicon) {
+    el.dataset.loading = String(tab.loading);
+    el.dataset.favicon = favicon;
+    const oldIcon = el.firstElementChild;
+    if (oldIcon) oldIcon.replaceWith(createIcon(tab));
+  }
+
+  if (el.dataset.status !== tab.status) {
+    el.dataset.status = tab.status;
+    const oldStatus = el.querySelector(".tab-status");
+    if (oldStatus) oldStatus.replaceWith(createStatus(tab));
+  }
+
+  const crashedStr = String(Boolean(tab.crashed));
+  const crashReason = tab.crashReason ?? "";
+  if (el.dataset.crashed !== crashedStr || el.dataset.crashReason !== crashReason) {
+    el.dataset.crashed = crashedStr;
+    el.dataset.crashReason = crashReason;
+    const existingReload = el.querySelector(".tab-crash-reload");
+    if (tab.crashed) {
+      const nextReload = createCrashReload(tab);
+      if (existingReload) existingReload.replaceWith(nextReload);
+      else {
+        const closeEl = el.querySelector(".tab-close");
+        if (closeEl) el.insertBefore(nextReload, closeEl);
+        else el.append(nextReload);
+      }
+    } else if (existingReload) {
+      existingReload.remove();
+    }
+  }
+}
+
+function updateOverflow(container: HTMLElement): void {
+  const left = container.scrollLeft > 2;
+  const right = container.scrollLeft + container.clientWidth < container.scrollWidth - 2;
+  container.classList.toggle("has-overflow-left", left);
+  container.classList.toggle("has-overflow-right", right);
+}
+
+function bindTabsScroll(container: HTMLElement): void {
+  if (container.dataset.scrollBound === "1") return;
+  container.dataset.scrollBound = "1";
+  container.addEventListener(
+    "wheel",
+    (event) => {
+      if (container.scrollWidth <= container.clientWidth) return;
+      if (Math.abs(event.deltaY) <= Math.abs(event.deltaX)) return;
+      event.preventDefault();
+      container.scrollLeft += event.deltaY;
+      updateOverflow(container);
+    },
+    { passive: false },
+  );
+  container.addEventListener("scroll", () => updateOverflow(container), { passive: true });
+}
+
 function insertionIndexFor(clientX: number): number {
   const elements = [...tabsBox.querySelectorAll<HTMLElement>(".tab")];
   for (const element of elements) {
@@ -213,6 +308,10 @@ function insertionIndexFor(clientX: number): number {
 }
 
 function applyTheme(theme: ThemeSnapshot, customTitleBar: boolean): void {
+  const themeKey = JSON.stringify([customTitleBar, theme.name, theme.scheme, theme.fromPage, theme.vars]);
+  if (themeKey === lastThemeKey) return;
+  lastThemeKey = themeKey;
+
   const root = document.documentElement;
   root.dataset.theme = theme.name;
   root.dataset.scheme = theme.scheme;
@@ -591,6 +690,7 @@ function renderPaneTabBars(split: SplitSnapshot, current: TabsSnapshot): void {
 
     const paneTabs = document.createElement("div");
     paneTabs.className = "tabs";
+    bindTabsScroll(paneTabs);
     group.tabIds.forEach((id, tabIndex) => {
       const tab = current.tabs.find((item) => item.id === id);
       if (!tab) return;
@@ -665,20 +765,57 @@ function render(): void {
   // 先把工具区从 pane-layer 里救出来（replaceChildren 会连它一起摘掉）
   if (!splitMode && windowTools.parentElement !== tabbar) tabbar.append(windowTools);
   paneLayer.replaceChildren();
-  tabsBox.replaceChildren();
 
   if (splitMode) {
+    for (const el of tabEls.values()) el.remove();
+    tabEls.clear();
+    tabsBox.replaceChildren();
     renderPaneTabBars(split, current);
+    requestAnimationFrame(() => {
+      for (const box of paneLayer.querySelectorAll<HTMLElement>(".tabs")) updateOverflow(box);
+    });
     return;
   }
 
+  const seen = new Set<string>();
   current.tabs.forEach((tab, index) => {
-    const el = createTabElement(tab, tab.id === current.activeId, index);
-    if (dropIndex !== null && dragId) {
-      if (index === dropIndex) el.classList.add("drop-before");
-      if (index === dropIndex - 1) el.classList.add("drop-after");
+    seen.add(tab.id);
+    const active = tab.id === current.activeId;
+    let el = tabEls.get(tab.id);
+    if (!el) {
+      el = createTabElement(tab, active, index);
+      tabEls.set(tab.id, el);
+    } else {
+      patchTabElement(el, tab, active, index);
     }
-    tabsBox.append(el);
+    el.classList.toggle("drop-before", dropIndex !== null && Boolean(dragId) && index === dropIndex);
+    el.classList.toggle("drop-after", dropIndex !== null && Boolean(dragId) && index === dropIndex - 1);
+    if (tabsBox.children[index] !== el) {
+      tabsBox.insertBefore(el, tabsBox.children[index] ?? null);
+    }
+  });
+  for (const [id, el] of tabEls) {
+    if (!seen.has(id)) {
+      el.remove();
+      tabEls.delete(id);
+    }
+  }
+
+  const activeChanged = current.activeId !== lastActiveId;
+  lastActiveId = current.activeId;
+  requestAnimationFrame(() => {
+    if (activeChanged && current.activeId) {
+      tabEls.get(current.activeId)?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+    updateOverflow(tabsBox);
+  });
+}
+
+function updateDropIndicator(): void {
+  const children = [...tabsBox.children] as HTMLElement[];
+  children.forEach((el, index) => {
+    el.classList.toggle("drop-before", dropIndex !== null && Boolean(dragId) && index === dropIndex);
+    el.classList.toggle("drop-after", dropIndex !== null && Boolean(dragId) && index === dropIndex - 1);
   });
 }
 
@@ -690,7 +827,7 @@ function bindDropTarget(): void {
     const next = insertionIndexFor(event.clientX);
     if (next !== dropIndex) {
       dropIndex = next;
-      render();
+      updateDropIndicator();
     }
   });
 
@@ -748,6 +885,7 @@ function renderStatus(state: ServerState): void {
 }
 
 async function main(): Promise<void> {
+  bindTabsScroll(tabsBox);
   bindDropTarget();
   // 落在窗格间隙时也要允许拖放（否则会显示「禁止」光标）
   dragOverlay.addEventListener("dragover", (event) => event.preventDefault());

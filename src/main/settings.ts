@@ -1,5 +1,5 @@
 import { app } from "electron";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export interface RemoteAccessSettings {
@@ -93,8 +93,11 @@ export function loadSettings(): AppSettings {
 export function saveSettings(patch: Partial<AppSettings>): AppSettings {
   const next = mergeSettings(loadSettings(), patch);
   current = next;
+  const file = settingsPath();
+  const temp = `${file}.tmp`;
   try {
-    writeFileSync(settingsPath(), `${JSON.stringify(next, null, 2)}\n`, "utf8");
+    writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, "utf8");
+    renameSync(temp, file);
   } catch (error) {
     console.warn(`[settings] 写入失败：${(error as Error).message}`);
   }

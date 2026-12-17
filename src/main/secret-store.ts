@@ -1,5 +1,5 @@
 import { safeStorage } from "electron";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { dataDir } from "./settings";
 
@@ -29,7 +29,10 @@ function readAll(): Record<string, string> {
 }
 
 function writeAll(payload: Record<string, string>): void {
-  writeFileSync(join(dataDir(), FILE), JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
+  const file = join(dataDir(), FILE);
+  const temp = `${file}.tmp`;
+  writeFileSync(temp, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
+  renameSync(temp, file);
 }
 
 export function saveSecret(key: string, value: string): boolean {
