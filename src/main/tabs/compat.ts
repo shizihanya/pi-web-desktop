@@ -19,7 +19,12 @@
 
 import type { GlobalStatusSnapshot, TabSessionProbe } from "./tab-status";
 
-export type FeatureId = "statusProbe" | "themeProbe" | "notification" | "composer";
+export type FeatureId =
+  | "statusProbe"
+  | "themeProbe"
+  | "notification"
+  | "composer"
+  | "sidebarScope";
 
 /** compatible=契约校验通过；degraded=降级到兜底；unverified=还没有依据；disabled=该增强关闭 */
 export type CompatLevel = "compatible" | "degraded" | "unverified" | "disabled";
@@ -73,6 +78,19 @@ export interface NotificationPatchLike {
   notificationWrapped?: boolean;
   focusPatchInstalled?: boolean;
   toastBridgeInstalled?: boolean;
+  error?: string | null;
+}
+
+/** 左侧文件夹筛选桥（PLAN-04）的诊断结构 */
+export interface SidebarScopeBridgeLike {
+  installed?: boolean;
+  wrapped?: boolean;
+  sessionsApi?: boolean;
+  uiStateApi?: boolean;
+  searchApi?: boolean;
+  headerAnchor?: boolean;
+  unreadGuard?: boolean;
+  channelGuard?: boolean;
   error?: string | null;
 }
 
@@ -203,6 +221,76 @@ export function evaluateComposer(
   return { level: "compatible", reason: "已找到 pi-web 原生输入框与提交按钮，发送将复用原生逻辑" };
 }
 
+/** 左侧对话分组按文件夹筛选（PLAN-04）兼容性判定 */
+export function evaluateSidebarScope(
+  payload: SidebarScopeBridgeLike | null,
+  options: { enabled: boolean } = { enabled: true },
+): CompatVerdict {
+  if (!options.enabled) {
+    return {
+      level: "disabled",
+      reason: "左侧文件夹筛选已由环境变量关闭，pi-web 原生列表不受影响",
+    };
+  }
+  if (!payload) return { level: "unverified", reason: "等待左侧文件夹筛选桥初始化" };
+  if (payload.error) {
+    return {
+      level: "disabled",
+      reason: `左侧文件夹筛选已安全降级：${payload.error}，pi-web 原生列表不受影响`,
+    };
+  }
+  if (!payload.wrapped) {
+    return {
+      level: "degraded",
+      reason: "左侧文件夹筛选未能包装 window.fetch，pi-web 原生列表不受影响",
+    };
+  }
+  if (payload.unreadGuard === false) {
+    return {
+      level: "degraded",
+      reason: "未读标记保护层未安装，筛选已安全降级为全部组透传，pi-web 原生列表不受影响",
+    };
+  }
+  if (payload.channelGuard === false) {
+    return {
+      level: "degraded",
+      reason: "跨页签 ui-state 频道转换未安装，建议排查 BroadcastChannel 兼容性",
+    };
+  }
+  if (payload.sessionsApi) {
+    return {
+      level: "compatible",
+      reason: "左侧文件夹筛选桥已就绪并观测到 /api/sessions",
+    };
+  }
+  return { level: "unverified", reason: "等待首次 /api/sessions 响应校验" };
+}
+
+/** 聚合多个页签的 sidebarScope 兼容性结论，避免单页签结果互相覆盖 */
+export function aggregateSidebarScopeVerdicts(
+  verdicts: readonly CompatVerdict[],
+  options: { enabled: boolean } = { enabled: true },
+): CompatVerdict {
+  if (!options.enabled) return evaluateSidebarScope(null, { enabled: false });
+  if (verdicts.length === 0) return evaluateSidebarScope(null, { enabled: true });
+
+  const disabledCount = verdicts.filter((v) => v.level === "disabled").length;
+  if (disabledCount === verdicts.length) {
+    return { level: "disabled", reason: verdicts[0].reason };
+  }
+  if (disabledCount > 0) {
+    return {
+      level: "degraded",
+      reason: `${disabledCount} 个页签左侧文件夹筛选注入失败，其余页签正常（pi-web 原生列表不受影响）`,
+    };
+  }
+  const degraded = verdicts.find((v) => v.level === "degraded");
+  if (degraded) return degraded;
+  const compatible = verdicts.find((v) => v.level === "compatible");
+  if (compatible) return compatible;
+  return { level: "unverified", reason: verdicts[0].reason };
+}
+
 /** 主进程里的轻量记录器：只在结论变化时回调，避免刷日志 */
 export class CompatibilityTracker {
   private readonly features = new Map<FeatureId, FeatureCompatibility>();
@@ -220,6 +308,7 @@ export class CompatibilityTracker {
     this.set("statusProbe", { level: "unverified", reason: "等待首次全局状态探测" });
     this.set("themeProbe", { level: "unverified", reason: "等待首次主题探测" });
     this.set("notification", { level: "unverified", reason: "等待页面注入检测" });
+    this.set("sidebarScope", evaluateSidebarScope(null));
   }
 
   set(feature: FeatureId, verdict: CompatVerdict): void {

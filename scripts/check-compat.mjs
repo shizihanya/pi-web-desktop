@@ -9,8 +9,10 @@
  */
 import {
   CompatibilityTracker,
+  aggregateSidebarScopeVerdicts,
   evaluateComposer,
   evaluateNotificationPatch,
+  evaluateSidebarScope,
   evaluateStatusProbe,
   evaluateThemeProbe,
 } from "../src/main/tabs/compat.ts";
@@ -174,6 +176,99 @@ check(
   evaluateComposer(composerProbe({ textarea: false })).reason,
 );
 
+/* ------------------------- sidebarScopeCompatible ------------------------- */
+verdict(
+  "分组筛选：已包装且观测到 /api/sessions → compatible",
+  evaluateSidebarScope({ installed: true, wrapped: true, sessionsApi: true, error: null }, { enabled: true }),
+  "compatible",
+);
+verdict(
+  "分组筛选：尚未观测到 /api/sessions → unverified",
+  evaluateSidebarScope({ installed: true, wrapped: true, sessionsApi: false, error: null }, { enabled: true }),
+  "unverified",
+);
+verdict(
+  "分组筛选：未能包装 fetch → degraded",
+  evaluateSidebarScope({ installed: true, wrapped: false, sessionsApi: false, error: null }, { enabled: true }),
+  "degraded",
+);
+verdict(
+  "分组筛选：注入异常 → disabled（原生列表不受影响）",
+  evaluateSidebarScope({ installed: false, wrapped: false, error: "boom" }, { enabled: true }),
+  "disabled",
+);
+verdict(
+  "分组筛选：环境变量关闭 → disabled",
+  evaluateSidebarScope({ installed: true, wrapped: true, sessionsApi: true }, { enabled: false }),
+  "disabled",
+);
+verdict(
+  "分组筛选：未读保护层未安装 → degraded",
+  evaluateSidebarScope(
+    { installed: true, wrapped: true, sessionsApi: true, unreadGuard: false, channelGuard: true, error: null },
+    { enabled: true },
+  ),
+  "degraded",
+);
+verdict(
+  "分组筛选：BroadcastChannel 转换未安装 → degraded",
+  evaluateSidebarScope(
+    { installed: true, wrapped: true, sessionsApi: true, unreadGuard: true, channelGuard: false, error: null },
+    { enabled: true },
+  ),
+  "degraded",
+);
+verdict(
+  "分组筛选聚合：空集合 → unverified",
+  aggregateSidebarScopeVerdicts([]),
+  "unverified",
+);
+verdict(
+  "分组筛选聚合：enabled=false → disabled",
+  aggregateSidebarScopeVerdicts([{ level: "compatible", reason: "ok" }], { enabled: false }),
+  "disabled",
+);
+verdict(
+  "分组筛选聚合：全 compatible → compatible",
+  aggregateSidebarScopeVerdicts([
+    { level: "compatible", reason: "ok1" },
+    { level: "compatible", reason: "ok2" },
+  ]),
+  "compatible",
+);
+verdict(
+  "分组筛选聚合：compatible + unverified → compatible",
+  aggregateSidebarScopeVerdicts([
+    { level: "unverified", reason: "wait" },
+    { level: "compatible", reason: "ok" },
+  ]),
+  "compatible",
+);
+verdict(
+  "分组筛选聚合：部分 disabled → degraded",
+  aggregateSidebarScopeVerdicts([
+    { level: "compatible", reason: "ok" },
+    { level: "disabled", reason: "fail" },
+  ]),
+  "degraded",
+);
+verdict(
+  "分组筛选聚合：全部 disabled → disabled",
+  aggregateSidebarScopeVerdicts([
+    { level: "disabled", reason: "fail1" },
+    { level: "disabled", reason: "fail2" },
+  ]),
+  "disabled",
+);
+verdict(
+  "分组筛选聚合：compatible + degraded → degraded",
+  aggregateSidebarScopeVerdicts([
+    { level: "compatible", reason: "ok" },
+    { level: "degraded", reason: "warn" },
+  ]),
+  "degraded",
+);
+
 /* ------------------------- 独立报告 / 去重 ------------------------- */
 const changes = [];
 const tracker = new CompatibilityTracker({
@@ -190,7 +285,8 @@ check(
   report.features.statusProbe.level === "compatible" &&
     report.features.themeProbe.level === "degraded" &&
     report.features.notification.level === "disabled" &&
-    report.features.composer.level === "unverified",
+    report.features.composer.level === "unverified" &&
+    report.features.sidebarScope.level === "unverified",
   JSON.stringify(report.features),
 );
 check("版本号只记录、不参与判定", report.piWebVersion === "0.17.0");
@@ -198,7 +294,7 @@ const before = changes.length;
 tracker.set("statusProbe", evaluateStatusProbe(snap(), session()));
 check(
   "结论未变化时不重复回调（避免刷日志）",
-  initial === 4 && changes.length === before,
+  initial === 5 && changes.length === before,
   `initial=${initial} before=${before} after=${changes.length}`,
 );
 

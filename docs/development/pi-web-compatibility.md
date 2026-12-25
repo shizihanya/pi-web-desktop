@@ -52,8 +52,9 @@
 | 登录态 | `partition:"persist:piweb"` + Cookie / Basic Auth；接口请求在**页面 realm** 内发起 | `tab-manager.ts`、`tab-status.ts` | Web API | 上游 `/login` + `PI_WEB_PASSWORD` | 中 | 状态接口 401 | 换一个有效页面作为状态源；主进程不保存密码 |
 | 服务更新 | `npm view` / `npm install -g @agegr/pi-web@x.y.z` / `pi-web version` | `src/main/server/pi-web-update.ts`、`settings-service.ts`、`runtime-update.ts` | CLI | 全局 npm 包 | **高** | 影响终端里的 pi-web、可能半更新 | 见 §6（审查 + 失败时恢复旧版本并验证，未引入多版本 Runtime） |
 | **独立输入工作区（Plan 01 / 01.1）** | `.chat-input-shell textarea.chat-input-textarea`（主输入框，side chat 无此包裹）、提交按钮多语言标签 `chat.send`（发送/傳送/Send）、`chat.steer`（引导/引導/Steer）、`chat.followUp`（后续消息/後續訊息/Follow-up）、`button[title=chat.attachFiles]`（附加文件）、原生 `onPaste` 从 `clipboardData.items` 取 `image/*`、textarea 的 computed `font-family/font-size/line-height/color`、`fieldset.chat-input-shell[disabled\|aria-busy]`（**仅斜杠命令执行时短暂锁住，不作为发送拒绝条件**）、`?session=` / `?cwd=`、`localStorage["pi-enter-send-mode"]`（仅诊断） | `src/main/tabs/composer-bridge.ts`（只读探针 / 复用原生发送，不再注入可见入口）、`draft-model.ts`、`draft-workspace.ts`、`src/renderer/tabbar/draft-panel.ts` | DOM / Web API | `.next/static/chunks/app/page-*.js`（`className:"chat-input-textarea"`、`chat.send`、`chat-input-shell`、`pi-enter-send-mode`） | **高** | 禁止错误发送（面板 `disabled`），但**原生输入框始终可用**；绝不自行调用 `/api/agent/*` | 探针不通过 / 作用域不明 / 注入失败 → `disabled` 且禁止发送；发送脚本二次复核会话、按**模式**判断对应原生按钮可用性；`check:composer-bridge` 锁语法与安全契约、`check:composer-send` 用 DOM 桩真跑发送脚本 |
+| **左侧对话分组按文件夹筛选（PLAN-04）** | `GET /api/sessions`（`sessions[]`、`sessionListVersion`）、`GET /api/sessions/search`（`results[]`）、`GET / POST /api/sessions/ui-state`（`state.revision`、`state.projects`、`state.projectNames`、`state.sessions`）、`GET /api/agent/running`（`sessionListVersion`、`sessionUiStateRevision`）、`visibilitychange` 无刷新重绘、`localStorage["pi-web:unread-session-ids"]`（**仅写入合并保护，防止筛选误删全局未读红点**）、`BroadcastChannel("pi-web:session-ui-state")`（仅做 `revision` 偏移换算）、`.sidebar-header-spacer` / `.sidebar-tabs-list` / `.sidebar-new-button`（按钮主锚点及标签页布局下的备用锚点） | `src/main/tabs/sidebar-scope-bridge.ts`、`sidebar-scope-model.ts`、`sidebar-scope-manager.ts` | API / DOM / Web API / 事件 | `.next/server/app/api/{sessions,sessions/ui-state,sessions/search,agent/running}/route.js` 及 `.next/static/{chunks/app/page-*.js,css/*.css}`（v0.25.0 只读实证） | 中 | 左侧文件夹筛选降级回原生全部组，原生对话列表、未读标记与置顶/归档不受影响；若主/备用锚点均不可见仍可通过页签右键菜单兜底 | 只读响应过滤、POST 请求体原样透传、异常 JSON/结构原样返回 `Response`；未读保护层安装失败时 `/api/sessions` 自动降级回全量透传；`compat.ts` 按页签聚合上报 `sidebarScope`；可通过 `PI_WEB_DESKTOP_DISABLE_SIDEBAR_SCOPE=1` 一键关闭 |
 
-> 刻意**不依赖**：`pi-web:unread-session-ids`（跨页签共享的全局未读集合，会让所有页签一起亮）、
+> 刻意**不依赖**：桌面状态徽标绝不读取 `pi-web:unread-session-ids`（跨页签共享的全局未读集合，会让所有页签一起亮；PLAN-04 筛选桥仅为防止筛选裁剪误删未读标记而做写入合并保护，不读取其业务语义）、
 > `.next` 内部 chunk 文件名 / 内容、pi-web 源码文件、任何本地 `@agegr/pi-web` 依赖或补丁包。
 > `check:contracts` 会把这几条作为硬约束守住。
 
@@ -70,6 +71,7 @@
 | `themeProbeCompatible` | 主题探测脚本返回的 `fromPage` 与 CSS 变量数 | 读到 ≥3 个变量 | 变量不足 / 脚本报错 → `degraded` / `disabled`，**保留当前主题缓存**，不影响 pi-web 显示 |
 | `notificationCompatible` | 通知补丁注入后返回的诊断 JSON | 回落、焦点同步、标题包装都幂等安装 | Web API 缺失 / SW 补丁没装上 / 注入报错 → `degraded` / `disabled`，**优先降级而不是强行改写上游新实现** |
 | `composerCompatible` | 只读探针：主输入框 + `.chat-input-shell` 作用域 + 任一原生提交按钮（send / steer / followUp）；页面 realm 入口安装结果 | 输入框 / 作用域 / 任一提交按钮齐备 | 页面未加载完 → `unverified`；所有提交按钮都找不到 → `degraded`；找不到输入框 / 作用域不明 / 注入报错 → `disabled`，**禁止发送**，原生输入框不受影响。两个易踩的坑：pi-web 空输入时 `发送` 按钮本来就是 `disabled`；Agent 运行时 `发送` 会被 `引导/后续消息` 替换——两者都不能误判为不兼容 |
+| `sidebarScopeCompatible` | 筛选桥诊断字段（`wrapped`、`unreadGuard`、`channelGuard`、`sessionsApi`），由 `SidebarScopeManager` 按页签维护并聚合 | 已包装、未读保护层与 `BroadcastChannel` 转换就绪，且观测到 `/api/sessions` | 开关关闭或全部页签注入异常 → `disabled`；部分页签注入异常、未读保护层缺失（降级全量透传）或频道转换缺失 → `degraded`；其余 → `unverified` |
 
 处理矩阵：
 
@@ -88,6 +90,7 @@ PI_WEB_DESKTOP_DISABLE_STATUS_PROBE
 PI_WEB_DESKTOP_DISABLE_THEME_PROBE
 PI_WEB_DESKTOP_DISABLE_NOTIFICATION_PATCH   # 只在 Windows 生效
 PI_WEB_DESKTOP_DISABLE_DRAFT_WORKSPACE       # 独立输入工作区（关闭后页面零注入）
+PI_WEB_DESKTOP_DISABLE_SIDEBAR_SCOPE         # 左侧对话分组按文件夹筛选（PLAN-04，关闭后页面零注入）
 ```
 
 **边界**：`check:contracts` 的静态扫描只能发现「字符串层面」的契约破坏。

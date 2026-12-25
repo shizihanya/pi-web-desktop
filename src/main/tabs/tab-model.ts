@@ -8,7 +8,9 @@
 
 import type { PersistedSplit, PersistedTabs } from "./tab-persistence.ts";
 import type { SplitLayout } from "../../shared/split.ts";
+import type { SidebarScope } from "../../shared/types.ts";
 import { LAYOUT_SCHEMA_VERSION, toPersistedTree, type LayoutNode } from "../../shared/split-model.ts";
+import { isPersistedNonDefaultScope } from "./sidebar-scope-model.ts";
 
 export interface OrderedTab {
   pinned: boolean;
@@ -62,6 +64,7 @@ export interface PersistableTab {
   path: string;
   title: string;
   pinned: boolean;
+  sidebarScope?: SidebarScope;
 }
 
 export interface PersistableGroup {
@@ -99,7 +102,12 @@ export function toPersistedTabs(state: TabStateForSave): PersistedTabs {
     layout: state.layout,
   };
   const activeIndex = Math.max(state.tabs.findIndex((tab) => tab.id === state.activeId), 0);
-  const tabs = state.tabs.map((tab) => ({ path: tab.path, title: tab.title, pinned: tab.pinned }));
+  const tabs = state.tabs.map((tab) => ({
+    path: tab.path,
+    title: tab.title,
+    pinned: tab.pinned,
+    ...(isPersistedNonDefaultScope(tab.sidebarScope) ? { sidebarScope: tab.sidebarScope } : {}),
+  }));
   // 没有树时保持 v1 原样（老调用 / 回归用）；有树时写 v2，并保留 split 作为降级镜像。
   if (!state.tree) return { version: 1, activeIndex, tabs, split: legacy };
   return {

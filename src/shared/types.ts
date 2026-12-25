@@ -83,6 +83,20 @@ export interface NotificationClickApi {
  */
 export type TabStatus = "idle" | "running" | "unread" | "awaiting";
 
+/** 左侧对话分组筛选范围（强绑定到顶部页签本身，不跨页签串味） */
+export type SidebarScope =
+  | { mode: "all" }
+  | { mode: "current" }
+  | { mode: "folder"; folderKey: string; folderRoot: string; folderName?: string };
+
+/** 从未过滤的 /api/sessions 与 /api/sessions/ui-state 汇总出的项目文件夹信息 */
+export interface SidebarFolderInfo {
+  key: string;
+  root: string;
+  name: string;
+  count: number;
+}
+
 export interface TabInfo {
   id: string;
   title: string;

@@ -11,7 +11,14 @@ import {
 } from "electron";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
-import type { TabInfo, TabStatus, TabsSnapshot, ThemeSnapshot } from "../../shared/types";
+import type {
+  SidebarFolderInfo,
+  SidebarScope,
+  TabInfo,
+  TabStatus,
+  TabsSnapshot,
+  ThemeSnapshot,
+} from "../../shared/types";
 import { DRAFT_MAX_WIDTH, sessionKeyFromPath, type DraftContext } from "./draft-model";
 import type { CompatVerdict } from "./compat";
 import { TAB_IPC, type DropPreview } from "../../shared/types";
@@ -64,6 +71,12 @@ import { TabStatusManager, type StatusSource } from "./tab-status-manager";
 import { CompatibilityTracker } from "./compat";
 import { NotificationBridge, markNotificationClickSender } from "./notification-bridge";
 import { ThemeManager } from "./theme-manager";
+import { SidebarScopeManager } from "./sidebar-scope-manager";
+import {
+  DEFAULT_SIDEBAR_SCOPE,
+  normalizeSidebarScope,
+  sameSidebarScope,
+} from "./sidebar-scope-model";
 import {
   INITIAL_TAB_LIFECYCLE,
   beginRecovery,
@@ -127,6 +140,10 @@ interface Tab {
   seenUnreadAt: number | null;
   /** Loading / Ready / Crashed / Recovering / Destroyed */
   lifecycle: TabLifecycleState;
+  /** 顶部页签强绑定的左侧对话分组筛选范围（PLAN-04） */
+  sidebarScope: SidebarScope;
+  /** 该页签当前 URL 对应的项目文件夹（未过滤缓存，供页签右键菜单读取） */
+  currentFolder: SidebarFolderInfo | null;
 }
 
 export interface TabManagerOptions {
@@ -269,10 +286,12 @@ export class TabManager {
   /** 每个页面注入都可独立关闭；关闭后只影响该增强，pi-web 原生功能照常 */
   private readonly statusProbeEnabled = process.env.PI_WEB_DESKTOP_DISABLE_STATUS_PROBE !== "1";
   private readonly themeProbeEnabled = process.env.PI_WEB_DESKTOP_DISABLE_THEME_PROBE !== "1";
+  private readonly sidebarScopeEnabled = process.env.PI_WEB_DESKTOP_DISABLE_SIDEBAR_SCOPE !== "1";
   private readonly notificationPatchEnabled =
     process.platform === "win32" && process.env.PI_WEB_DESKTOP_DISABLE_NOTIFICATION_PATCH !== "1";
   private readonly notifications: NotificationBridge;
   private readonly themes: ThemeManager;
+  private readonly sidebarScopes: SidebarScopeManager;
 
   /* ---------------- 状态监控：TabStatusManager 负责共享快照 / 选源 / 计算 ---------------- */
   private readonly statuses: TabStatusManager;
@@ -327,6 +346,38 @@ export class TabManager {
     if (!this.themeProbeEnabled) {
       this.compat.set("themeProbe", { level: "disabled", reason: "主题探测已由环境变量关闭" });
     }
+    this.sidebarScopes = new SidebarScopeManager({
+      enabled: this.sidebarScopeEnabled,
+      onCompatibility: (verdict) => this.compat.set("sidebarScope", verdict),
+      onDebug: (message) => this.options.onDebug?.(message),
+      onAction: (tabId, action) => {
+        if (action.action === "toggle") {
+          void this.toggleSidebarScope(tabId);
+          return;
+        }
+        if (action.action === "set") {
+          void this.setSidebarScope(tabId, action.scope);
+          return;
+        }
+        if (action.action === "new-tab") {
+          this.createTab(`/?cwd=${encodeURIComponent(action.folderRoot)}`, {
+            activate: true,
+            sidebarScope: {
+              mode: "folder",
+              folderKey: action.folderKey || action.folderRoot,
+              folderRoot: action.folderRoot,
+              ...(action.folderName ? { folderName: action.folderName } : {}),
+            },
+          });
+        }
+      },
+      onState: (tabId, state) => {
+        const tab = this.tabs.find((item) => item.id === tabId);
+        if (!tab) return;
+        // 仅静默更新供页签右键菜单兜底读取；渲染层不消费此状态，无需广播 tabs:changed
+        tab.currentFolder = state.currentFolder;
+      },
+    });
     this.statuses = new TabStatusManager({
       sources: () =>
         this.tabs.map(
@@ -416,7 +467,12 @@ export class TabManager {
     const persisted = this.options.restoreTabs ? loadTabs(this.options.dataDir) : null;
     if (persisted && persisted.tabs.length > 0) {
       for (const tab of persisted.tabs) {
-        this.createTab(tab.path, { activate: false, pinned: tab.pinned, title: tab.title });
+        this.createTab(tab.path, {
+          activate: false,
+          pinned: tab.pinned,
+          title: tab.title,
+          sidebarScope: tab.sidebarScope,
+        });
       }
       const index = clampActiveIndex(persisted.activeIndex, this.tabs.length);
       this.activate(this.tabs[index].id);
@@ -526,6 +582,8 @@ export class TabManager {
       title?: string;
       /** 指定归属窗格（默认当前焦点窗格） */
       group?: number;
+      /** 左侧对话分组筛选范围（默认 all） */
+      sidebarScope?: SidebarScope;
     } = {},
   ): string | null {
     if (this.destroyed) return null;
@@ -563,6 +621,8 @@ export class TabManager {
       pendingUnreadAt: null,
       seenUnreadAt: null,
       lifecycle: { ...INITIAL_TAB_LIFECYCLE },
+      sidebarScope: normalizeSidebarScope(options.sidebarScope ?? DEFAULT_SIDEBAR_SCOPE),
+      currentFolder: null,
     };
 
     const wc = view.webContents;
@@ -590,9 +650,12 @@ export class TabManager {
       wc.on("did-finish-load", installStatusProbes);
     }
 
-    // 通知增强 / 主题观察器各自独立安装，互不阻断
+    // 通知增强 / 主题观察器 / 左侧文件夹筛选桥各自独立安装，互不阻断
     this.notifications.attach(wc);
     if (this.themeProbeEnabled) this.themes.attach(wc);
+    if (this.sidebarScopeEnabled) {
+      this.sidebarScopes.attach(tab.id, wc, () => tab.sidebarScope);
+    }
 
     // pi-web 的「在新标签页打开」/导出等都会走 window.open —— 这里接管成 App 内页签
     wc.setWindowOpenHandler(({ url: target }) => {
@@ -655,13 +718,18 @@ export class TabManager {
       }
       this.notify();
       void this.refreshTheme();
+      void this.sidebarScopes.onNavigate(tab.id, wc);
     });
 
-    wc.on("did-navigate", () => this.refreshPath(tab));
+    wc.on("did-navigate", () => {
+      this.refreshPath(tab);
+      void this.sidebarScopes.onNavigate(tab.id, wc);
+    });
     wc.on("did-navigate-in-page", () => {
       this.refreshPath(tab);
       // 页签内切换会话：立刻重算一次，不等下一轮轮询
       void this.refreshTabStatuses();
+      void this.sidebarScopes.onNavigate(tab.id, wc);
     });
 
     wc.on("render-process-gone", (_event, details) => {
@@ -725,7 +793,12 @@ export class TabManager {
     const tab = this.tabs.find((item) => item.id === id);
     if (!tab) return;
     const groupIndex = this.groupIndexOf(id);
-    const newId = this.createTab(tab.path, { activate: false, pinned: tab.pinned, group: groupIndex });
+    const newId = this.createTab(tab.path, {
+      activate: false,
+      pinned: tab.pinned,
+      group: groupIndex,
+      sidebarScope: tab.sidebarScope,
+    });
     if (!newId) return;
     // 新页签紧跟在原页签后面（同一组内），和浏览器的「复制标签页」一致
     const group = this.groups[groupIndex];
@@ -1272,6 +1345,7 @@ export class TabManager {
     if (this.statusTimer) clearInterval(this.statusTimer);
     this.statusTimer = null;
     this.notifications.dispose();
+    this.sidebarScopes.dispose();
     for (const tab of [...this.tabs]) {
       this.disposeTab(tab, 0, { keepWindow: true });
     }
@@ -1279,9 +1353,15 @@ export class TabManager {
     if (this.saveTimer) clearTimeout(this.saveTimer);
   }
 
-  showMenu(id: string, x: number, y: number): void {
+  async showMenu(id: string, x: number, y: number): Promise<void> {
     const tab = this.tabs.find((item) => item.id === id);
     if (!tab) return;
+    if (this.sidebarScopeEnabled && !tab.view.webContents.isDestroyed()) {
+      await this.sidebarScopes.refresh(tab.id, tab.view.webContents, 300);
+    }
+    if (this.destroyed || this.options.win.isDestroyed()) return;
+    const currentTab = this.tabs.find((item) => item.id === id);
+    if (!currentTab) return;
     const splitItems: MenuItemConstructorOptions[] = [
       { label: "在右侧分屏显示\tCtrl+\\", click: () => this.splitWithTab(id, "columns") },
       { label: "在下方分屏显示", click: () => this.splitWithTab(id, "rows") },
@@ -1290,24 +1370,31 @@ export class TabManager {
       splitItems.push({
         label: "移动到窗格",
         submenu: this.groups.map((group, index) => {
-          const tab = this.tabs.find((item) => item.id === group.activeId);
+          const active = this.tabs.find((item) => item.id === group.activeId);
           return {
-            label: `窗格 ${index + 1} · ${tab?.title || "新页签"}${group.tabIds.includes(id) ? "（已在此）" : ""}`,
+            label: `窗格 ${index + 1} · ${active?.title || "新页签"}${group.tabIds.includes(id) ? "（已在此）" : ""}`,
             click: () => this.moveTabToGroup(id, index),
           };
         }),
       });
     }
+    const scopeItems = this.buildScopeMenuItems(currentTab);
     const menu = Menu.buildFromTemplate([
-      { label: tab.pinned ? "取消固定" : "固定页签", click: () => this.setPinned(id, !tab.pinned) },
+      { label: currentTab.pinned ? "取消固定" : "固定页签", click: () => this.setPinned(id, !currentTab.pinned) },
       { type: "separator" },
       ...splitItems,
+      ...(this.sidebarScopeEnabled
+        ? ([
+            { type: "separator" as const },
+            { label: "左侧分组显示范围", submenu: scopeItems },
+          ] as MenuItemConstructorOptions[])
+        : []),
       { type: "separator" },
       {
-        label: isCrashed(tab.lifecycle) ? "重新加载崩溃页面" : "重新加载",
+        label: isCrashed(currentTab.lifecycle) ? "重新加载崩溃页面" : "重新加载",
         click: () => void this.reloadCrashed(id),
       },
-      { label: "复制会话链接", click: () => clipboard.writeText(this.absoluteLink(tab.path)) },
+      { label: "复制会话链接", click: () => clipboard.writeText(this.absoluteLink(currentTab.path)) },
       { label: "在新页签打开", click: () => this.duplicateTab(id) },
       { type: "separator" },
       { label: "关闭页签", click: () => this.closeTab(id, true) },
@@ -1315,6 +1402,103 @@ export class TabManager {
       { label: "关闭右侧页签", click: () => this.closeRight(id) },
     ]);
     menu.popup({ window: this.options.win, x: Math.round(x), y: Math.round(y) });
+  }
+
+  /* ------------------------- 左侧对话分组筛选（PLAN-04） ------------------------- */
+
+  async setSidebarScope(id: string, rawScope: SidebarScope): Promise<void> {
+    const tab = this.tabs.find((item) => item.id === id);
+    if (!tab || !this.sidebarScopeEnabled) return;
+    const next = normalizeSidebarScope(rawScope);
+    if (sameSidebarScope(tab.sidebarScope, next)) {
+      await this.sidebarScopes.applyScope(tab.id, tab.view.webContents, next);
+      return;
+    }
+    tab.sidebarScope = next;
+    this.scheduleSave();
+    await this.sidebarScopes.applyScope(tab.id, tab.view.webContents, next);
+  }
+
+  async toggleSidebarScope(id?: string): Promise<void> {
+    if (!this.sidebarScopeEnabled) return;
+    const targetId = id && this.tabs.some((item) => item.id === id) ? id : this.activeId;
+    if (!targetId) return;
+    const tab = this.tabs.find((item) => item.id === targetId);
+    if (!tab) return;
+    const next: SidebarScope =
+      tab.sidebarScope.mode === "all" ? { mode: "current" } : { mode: "all" };
+    await this.setSidebarScope(tab.id, next);
+  }
+
+  private buildScopeMenuItems(tab: Tab): MenuItemConstructorOptions[] {
+    const scope = tab.sidebarScope;
+    const currentFolder = tab.currentFolder;
+    const folders = this.sidebarScopes.allFolders();
+    const currentLabel = currentFolder
+      ? `跟随当前页签文件夹（${currentFolder.name}）`
+      : "跟随当前页签文件夹";
+
+    const items: MenuItemConstructorOptions[] = [
+      {
+        label: "显示所有组",
+        type: "checkbox",
+        checked: scope.mode === "all",
+        click: () => void this.setSidebarScope(tab.id, { mode: "all" }),
+      },
+      {
+        label: currentLabel,
+        type: "checkbox",
+        checked: scope.mode === "current",
+        click: () => void this.setSidebarScope(tab.id, { mode: "current" }),
+      },
+      { type: "separator" },
+    ];
+
+    if (folders.length === 0) {
+      items.push({ label: "尚未发现项目文件夹", enabled: false });
+    } else {
+      for (const folder of folders) {
+        const candidate: SidebarScope = {
+          mode: "folder",
+          folderKey: folder.key,
+          folderRoot: folder.root,
+          folderName: folder.name,
+        };
+        items.push({
+          label: `${folder.name} (${folder.count})`,
+          type: "checkbox",
+          checked: sameSidebarScope(scope, candidate),
+          click: () => void this.setSidebarScope(tab.id, candidate),
+        });
+      }
+    }
+
+    const activeTarget =
+      scope.mode === "folder"
+        ? { key: scope.folderKey, root: scope.folderRoot, name: scope.folderName ?? "" }
+        : scope.mode === "current" && currentFolder
+          ? currentFolder
+          : null;
+    if (activeTarget?.root) {
+      items.push(
+        { type: "separator" },
+        {
+          label: `在 ${activeTarget.name || activeTarget.root} 新建页签`,
+          click: () =>
+            this.createTab(`/?cwd=${encodeURIComponent(activeTarget.root)}`, {
+              activate: true,
+              sidebarScope: {
+                mode: "folder",
+                folderKey: activeTarget.key || activeTarget.root,
+                folderRoot: activeTarget.root,
+                ...(activeTarget.name ? { folderName: activeTarget.name } : {}),
+              },
+            }),
+        },
+      );
+    }
+
+    return items;
   }
 
   /* ----------------------------- 内部 ----------------------------- */
@@ -1330,6 +1514,7 @@ export class TabManager {
     this.statuses.noteSourceClosed(tab.id);
     this.notifications.detach(tab.view.webContents);
     this.themes.detach(tab.view.webContents);
+    this.sidebarScopes.detach(tab.id, tab.view.webContents);
     try {
       this.options.win.contentView.removeChildView(tab.view);
     } catch {

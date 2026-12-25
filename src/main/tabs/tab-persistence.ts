@@ -1,7 +1,9 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SplitLayout } from "../../shared/split";
+import type { SidebarScope } from "../../shared/types";
 import { LAYOUT_SCHEMA_VERSION, type PersistedLayout, type PersistedLayoutNode } from "../../shared/split-model.ts";
+import { isPersistedNonDefaultScope, normalizeSidebarScope } from "./sidebar-scope-model.ts";
 
 const FILE = "tabs.json";
 /** v1 = 平面 groups；v2 = Split Tree。旧版文件照样能读，读出后由 TabManager 迁移并回写。 */
@@ -22,6 +24,8 @@ export interface PersistedTab {
   path: string;
   title: string;
   pinned: boolean;
+  /** 可选：顶部页签强绑定的左侧文件夹筛选范围（缺失或 all 均视为显示所有组） */
+  sidebarScope?: SidebarScope;
 }
 
 export interface PersistedTabs {
@@ -46,11 +50,18 @@ export function loadTabs(dataDir: string): PersistedTabs | null {
     if (!Array.isArray(raw.tabs)) return null;
     const tabs = raw.tabs
       .filter((tab): tab is PersistedTab => typeof tab?.path === "string")
-      .map((tab) => ({
-        path: tab.path.startsWith("/") ? tab.path : `/${tab.path}`,
-        title: typeof tab.title === "string" ? tab.title : "",
-        pinned: tab.pinned === true,
-      }));
+      .map((tab) => {
+        const normalizedScope =
+          tab.sidebarScope !== undefined ? normalizeSidebarScope(tab.sidebarScope) : undefined;
+        return {
+          path: tab.path.startsWith("/") ? tab.path : `/${tab.path}`,
+          title: typeof tab.title === "string" ? tab.title : "",
+          pinned: tab.pinned === true,
+          ...(isPersistedNonDefaultScope(normalizedScope)
+            ? { sidebarScope: normalizedScope }
+            : {}),
+        };
+      });
     // 分屏布局是 v1 文件里的可选字段：老版本 / 手工编辑的文件没有它也能正常加载
     let split: PersistedSplit | null = null;
     const rawSplit = raw.split as Partial<PersistedSplit> | null | undefined;

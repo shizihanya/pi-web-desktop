@@ -193,6 +193,87 @@ const FEATURES = [
     ],
   },
   {
+    id: "sidebarScope",
+    label: "左侧对话分组按文件夹筛选（PLAN-04 只读响应过滤桥）",
+    ours: [
+      {
+        file: "src/main/tabs/sidebar-scope-bridge.ts",
+        needles: [
+          "__piDesktopSidebarScope",
+          "SIDEBAR_SCOPE_ACTION_PREFIX",
+          ".sidebar-header-spacer",
+          ".pi-desktop-scope-fallback-host",
+          ".sidebar-new-button",
+          "pi-web:unread-session-ids",
+          "pi-web:session-ui-state",
+          "/api/sessions",
+          "/api/sessions/search",
+          "/api/sessions/ui-state",
+          "/api/agent/running",
+          "sessionListVersion",
+          "sessionUiStateRevision",
+          "visibilitychange",
+        ],
+      },
+      {
+        file: "src/main/tabs/sidebar-scope-model.ts",
+        needles: [
+          "normalizeFolderPath",
+          "normalizeSidebarScope",
+          "sameSidebarScope",
+          "isPersistedNonDefaultScope",
+        ],
+      },
+      {
+        file: "src/main/tabs/sidebar-scope-manager.ts",
+        needles: [
+          "SidebarScopeManager",
+          "evaluateSidebarScope",
+          "SIDEBAR_SCOPE_READ_SCRIPT",
+          "aggregateSidebarScopeVerdicts",
+        ],
+      },
+    ],
+    upstream: [
+      {
+        dir: ".next/server/app/api/sessions",
+        pattern: /^route\.js$/,
+        needles: ["sessions", "sessionListVersion"],
+      },
+      {
+        dir: ".next/server/app/api/sessions/ui-state",
+        pattern: /^route\.js$/,
+        needles: ["state", "revision", "projects"],
+      },
+      {
+        dir: ".next/server/app/api/sessions/search",
+        pattern: /^route\.js$/,
+        needles: ["GET"],
+      },
+      {
+        dir: ".next/server/app/api/agent/running",
+        pattern: /^route\.js$/,
+        needles: ["sessionListVersion", "sessionUiStateRevision"],
+      },
+      {
+        dir: ".next/static/chunks/app",
+        pattern: /^page-.*\.js$/,
+        needles: [
+          "sidebar-header-spacer",
+          "pi-web:unread-session-ids",
+          "pi-web:session-ui-state",
+          "sidebar-tabs-list",
+          "sidebar-new-button",
+        ],
+      },
+      {
+        dir: ".next/static/css",
+        pattern: /\.css$/,
+        needles: ["sidebar-header-spacer", "sidebar-tabs-list"],
+      },
+    ],
+  },
+  {
     id: "notification",
     label: "Windows 通知增强",
     ours: [
@@ -293,6 +374,15 @@ if (!markerMatch || !themeProbe.includes(`console.info("${markerMatch[1]}")`)) {
 } else {
   pass("[guard] 主题事件标记在常量与注入脚本间一致");
 }
+// 分组筛选动作前缀：导出常量必须与注入脚本里的字面量一致
+const scopeBridge = readText("src/main/tabs/sidebar-scope-bridge.ts");
+const scopePrefixMatch = /export const SIDEBAR_SCOPE_ACTION_PREFIX = "([^"]+)";/.exec(scopeBridge);
+if (!scopePrefixMatch || !scopeBridge.includes(`console.info("${scopePrefixMatch[1]}" +`)) {
+  fail("[guard] SIDEBAR_SCOPE_ACTION_PREFIX 与筛选桥脚本里的字面量不一致");
+  failures += 1;
+} else {
+  pass("[guard] 分组筛选动作前缀在常量与注入脚本间一致");
+}
 // 第三阶段拆分后，TabManager 主逻辑不应再内联页面注入脚本
 const tabManager = readText("src/main/tabs/tab-manager.ts");
 // 提交模式全自动：只有一个主按钮，没有 ▾ 下拉 / 独立模式栏 / 第二个「原生输入框」按钮
@@ -329,13 +419,16 @@ const extracted = [
   "src/main/tabs/tab-lifecycle.ts",
   "src/main/tabs/tab-model.ts",
   "src/main/server/runtime-update.ts",
+  "src/main/tabs/sidebar-scope-model.ts",
+  "src/main/tabs/sidebar-scope-bridge.ts",
+  "src/main/tabs/sidebar-scope-manager.ts",
 ];
 const missingModules = extracted.filter((file) => !readText(file));
 if (missingModules.length) {
   fail(`[guard] 拆分后的模块缺失：${missingModules.join("、")}`);
   failures += 1;
 } else {
-  pass("[guard] TabManager 拆分出的 6 个独立模块都在");
+  pass("[guard] TabManager 拆分出的 9 个独立模块都在");
 }
 
 // 零侵入：桌面端不把上游包作为本地依赖，也不使用 patch-package
