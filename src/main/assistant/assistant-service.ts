@@ -13,21 +13,31 @@
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { SidebarScope } from "../../shared/types.ts";
 import type { CompatVerdict } from "../tabs/compat.ts";
 import { normalizeFolderPath } from "../tabs/sidebar-scope-model.ts";
+import { ControlServer } from "./control-server.ts";
+import { ASSISTANT_EXTENSION_FILENAME, buildAssistantExtensionSource } from "./extension-template.ts";
 import { isBusyAgentState, type PiWebClient, type SessionSummaryInfo } from "./pi-web-client.ts";
-import { AssistantStateStore } from "./stores.ts";
+import { AssistantScheduleStore, AssistantStateStore, AssistantTaskStore } from "./stores.ts";
 import {
+  assistantControlFilePath,
   assistantTasksGeneralDir,
   assistantWorkspaceDir,
   buildAppendSystemPrompt,
   buildAssistantPiSettings,
   isAssistantDisabledByEnv,
   sameAssistantModel,
+  type AssistantControlInfo,
   type AssistantModelsCatalog,
   type AssistantRuntimeStatus,
   type AssistantSettings,
 } from "./types.ts";
+import {
+  WorkerMonitor,
+  type SharedRunningSnapshotLike,
+  type WorkerAlertNotification,
+} from "./worker-monitor.ts";
 
 export interface AssistantServiceOptions {
   dataDir: string;
@@ -39,6 +49,23 @@ export interface AssistantServiceOptions {
   onLog?: (message: string) => void;
   /** 主会话正忙时延迟热同步 / 信任重试间隔（默认 2000ms） */
   busyRetryMs?: number;
+  /** Phase 2：共享全局运行快照、打开 Worker 页签、高优通知与主会话刷新回调 */
+  getSharedRunningSnapshot?: () => SharedRunningSnapshotLike | null;
+  isSessionOpenInAnyTab?: (sessionId: string) => boolean;
+  onOpenWorkerTab?: (sessionId: string, options?: { splitRight?: boolean }) => boolean | void;
+  onNotifyHighPriority?: (event: WorkerAlertNotification) => void;
+  onRefreshMainTab?: (mainSessionId: string) => void;
+  onScheduleChanged?: () => void;
+  onRunScheduleNow?: (scheduleId: string) => Promise<{ ok: boolean; message?: string; error?: string }>;
+  preCompactExtractor?: (input: {
+    sessionId: string;
+    text: string;
+    signal: AbortSignal;
+  }) => Promise<string | null>;
+  startControlServer?: boolean;
+  workerPollIntervalMs?: number;
+  workerMicroBatchMs?: number;
+  approvalTtlMs?: number;
 }
 
 interface PendingHotSync {
@@ -67,10 +94,15 @@ export class AssistantService {
   readonly workspaceDir: string;
   readonly tasksGeneralDir: string;
   readonly store: AssistantStateStore;
+  readonly taskStore: AssistantTaskStore;
+  readonly scheduleStore: AssistantScheduleStore;
+  readonly workerMonitor: WorkerMonitor;
+  readonly controlServer: ControlServer;
 
   private readonly options: AssistantServiceOptions;
   private readonly env: Record<string, string | undefined>;
   private readonly busyRetryMs: number;
+  private readonly startControlServerEnabled: boolean;
   private currentStatus: AssistantRuntimeStatus;
   private lastCompat: CompatVerdict;
   private serialChain: Promise<unknown> = Promise.resolve();
@@ -81,15 +113,62 @@ export class AssistantService {
     updateModel: false,
     retryTrust: false,
   };
+  private bootReconciled = false;
   private disposed = false;
 
   constructor(options: AssistantServiceOptions) {
     this.options = options;
     this.env = options.env ?? process.env;
     this.busyRetryMs = Math.max(20, options.busyRetryMs ?? 2_000);
+    this.startControlServerEnabled = options.startControlServer !== false;
     this.workspaceDir = assistantWorkspaceDir(options.dataDir);
     this.tasksGeneralDir = assistantTasksGeneralDir(options.dataDir);
     this.store = new AssistantStateStore(options.dataDir);
+    this.taskStore = new AssistantTaskStore(options.dataDir);
+    this.scheduleStore = new AssistantScheduleStore(options.dataDir);
+    this.workerMonitor = new WorkerMonitor({
+      client: options.client,
+      taskStore: this.taskStore,
+      stateStore: this.store,
+      dataDir: options.dataDir,
+      getSettings: options.getSettings,
+      getMainSessionId: () => this.currentStatus.mainSessionId,
+      getSharedRunningSnapshot: options.getSharedRunningSnapshot,
+      isSessionOpenInAnyTab: options.isSessionOpenInAnyTab,
+      onNotifyHighPriority: options.onNotifyHighPriority,
+      onRefreshMainTab: options.onRefreshMainTab,
+      onLog: options.onLog,
+      deliverHiddenCallback: async (sessionId, message) => {
+        if (this.controlServer.pushSessionCallback(sessionId, message)) return true;
+        // 会话可能已空闲回收：先 get_state 唤醒扩展并短暂等待 SSE 连接
+        await options.client.sendAgentCommand(sessionId, { type: "get_state" });
+        for (let i = 0; i < 8; i += 1) {
+          if (this.controlServer.hasEventClient(sessionId)) {
+            return this.controlServer.pushSessionCallback(sessionId, message);
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        return false;
+      },
+      pollIntervalMs: options.workerPollIntervalMs,
+      microBatchMs: options.workerMicroBatchMs,
+    });
+    this.controlServer = new ControlServer({
+      dataDir: options.dataDir,
+      workspaceDir: this.workspaceDir,
+      client: options.client,
+      taskStore: this.taskStore,
+      scheduleStore: this.scheduleStore,
+      workerMonitor: this.workerMonitor,
+      getSettings: options.getSettings,
+      getMainSessionId: () => this.currentStatus.mainSessionId,
+      onOpenWorkerTab: options.onOpenWorkerTab,
+      onScheduleChanged: options.onScheduleChanged,
+      onRunScheduleNow: options.onRunScheduleNow,
+      preCompactExtractor: options.preCompactExtractor,
+      onLog: options.onLog,
+      approvalTtlMs: options.approvalTtlMs,
+    });
 
     const disabledByEnv = isAssistantDisabledByEnv(this.env);
     const settings = options.getSettings();
@@ -130,15 +209,44 @@ export class AssistantService {
     return !isAssistantDisabledByEnv(this.env) && this.options.getSettings().enabled;
   }
 
+  getControlServerInfo(): AssistantControlInfo | null {
+    return this.controlServer.getInfo();
+  }
+
+  activeManagedTaskCount(): number {
+    return this.workerMonitor.activeTaskCount();
+  }
+
+  shouldSuppressNotification(sessionId: string | null): boolean {
+    if (!this.isEffectivelyEnabled()) return false;
+    return this.workerMonitor.shouldSuppressSessionNotification(sessionId);
+  }
+
+  /** 为独立打开的 Worker 页签返回对应任务组文件夹 scope，避免落入普通页签排除盲区 */
+  sidebarScopeForSession(sessionId: string): SidebarScope | null {
+    const task = this.taskStore.findBySessionId(sessionId);
+    if (!task) return null;
+    return {
+      mode: "folder",
+      folderKey: task.groupRoot,
+      folderRoot: task.groupRoot,
+      ...(task.groupLabel ? { folderName: task.groupLabel } : {}),
+    };
+  }
+
   /** Step 1：按当前设置落盘专属目录与 .pi 资源（仅变更时写盘） */
   syncWorkspaceFiles(settings: AssistantSettings): { changed: boolean } {
-    mkdirSync(join(this.workspaceDir, ".pi"), { recursive: true });
+    mkdirSync(join(this.workspaceDir, ".pi", "extensions"), { recursive: true });
     mkdirSync(join(this.workspaceDir, "memory", "daily"), { recursive: true });
     mkdirSync(join(this.workspaceDir, "memory", "notes"), { recursive: true });
     mkdirSync(this.tasksGeneralDir, { recursive: true });
 
     const piSettingsJson = `${JSON.stringify(buildAssistantPiSettings(settings), null, 2)}\n`;
     const appendSystemMd = buildAppendSystemPrompt(settings);
+    const extensionSource = buildAssistantExtensionSource({
+      controlFilePath: assistantControlFilePath(this.options.dataDir),
+      workspaceDir: this.workspaceDir,
+    });
 
     const changedSettings = writeTextIfChanged(
       join(this.workspaceDir, ".pi", "settings.json"),
@@ -148,7 +256,11 @@ export class AssistantService {
       join(this.workspaceDir, ".pi", "APPEND_SYSTEM.md"),
       appendSystemMd,
     );
-    return { changed: changedSettings || changedPrompt };
+    const changedExt = writeTextIfChanged(
+      join(this.workspaceDir, ".pi", "extensions", ASSISTANT_EXTENSION_FILENAME),
+      extensionSource,
+    );
+    return { changed: changedSettings || changedPrompt || changedExt };
   }
 
   async ensureReady(): Promise<AssistantRuntimeStatus> {
@@ -169,6 +281,8 @@ export class AssistantService {
       if (isAssistantDisabledByEnv(this.env) || !next.enabled) {
         this.clearRetryTimer();
         this.resetPendingHotSync();
+        this.workerMonitor.stop();
+        await this.controlServer.stop();
         const saved = this.store.load();
         const disabledByEnv = isAssistantDisabledByEnv(this.env);
         this.updateState(
@@ -216,6 +330,9 @@ export class AssistantService {
       // 尚未发出首条消息（mainSessionId 为 null）时，磁盘上的 .pi/settings.json 与 APPEND_SYSTEM.md 已更新，
       // 下次对话会自动读取最新配置，无需调用 reload 报错。
       if (!this.currentStatus.mainSessionId) {
+        if (nameChanged) {
+          await this.syncWorkspaceDisplayName(next.displayName);
+        }
         this.options.onLog?.("[assistant] 专属目录配置已更新，首轮对话发送时生效");
         return this.status();
       }
@@ -346,6 +463,9 @@ export class AssistantService {
     this.disposed = true;
     this.clearRetryTimer();
     this.resetPendingHotSync();
+    this.workerMonitor.dispose();
+    this.controlServer.cleanupControlFileSync();
+    void this.controlServer.stop();
   }
 
   private async ensureReadyInner(): Promise<AssistantRuntimeStatus> {
@@ -357,6 +477,8 @@ export class AssistantService {
     if (disabledByEnv || !settings.enabled) {
       this.clearRetryTimer();
       this.resetPendingHotSync();
+      this.workerMonitor.stop();
+      await this.controlServer.stop();
       this.updateState(
         {
           enabled: false,
@@ -378,14 +500,20 @@ export class AssistantService {
     }
 
     if (this.options.client.isAuthCircuitOpen()) {
+      this.workerMonitor.stop();
       const info = this.options.client.authCircuitInfo();
       this.markDegraded(info.reason ?? "鉴权已熔断，请检查登录状态或密码后重试");
       return this.status();
     }
 
-    // Step 1：先落盘 .pi/settings.json 与 .pi/APPEND_SYSTEM.md（确保 requiresTrust === true）
+    // Step 1：先启动 ControlServer（写入工作区外的 assistant-control.json），
+    // 再落盘 .pi/settings.json、.pi/APPEND_SYSTEM.md 与 .pi/extensions/assistant-core.ts（确保 requiresTrust === true）
+    let workspaceFilesChanged = false;
     try {
-      this.syncWorkspaceFiles(settings);
+      if (this.startControlServerEnabled && !this.controlServer.isRunning()) {
+        await this.controlServer.start();
+      }
+      workspaceFilesChanged = this.syncWorkspaceFiles(settings).changed;
     } catch (error) {
       const msg = `初始化助手目录失败：${error instanceof Error ? error.message : String(error)}`;
       this.markDegraded(msg, saved.mainSessionId, false);
@@ -401,6 +529,9 @@ export class AssistantService {
         saved.workspaceTrusted,
       );
       return this.status();
+    }
+    if (validateRes.data?.projectKey) {
+      await this.options.client.renameProject(validateRes.data.projectKey, settings.displayName);
     }
 
     let mainSessionId = saved.mainSessionId;
@@ -444,6 +575,7 @@ export class AssistantService {
     }
 
     let workspaceTrusted = trustCheck.data.trusted || !trustCheck.data.requiresTrust;
+    let justTrusted = false;
     if (trustCheck.data.requiresTrust && !trustCheck.data.trusted) {
       if (mainSessionId) {
         const agentRes = await this.options.client.getAgent(mainSessionId, { systemPrompt: false });
@@ -463,6 +595,7 @@ export class AssistantService {
       const trustRes = await this.options.client.trustProject(this.workspaceDir);
       if (trustRes.ok) {
         workspaceTrusted = true;
+        justTrusted = true;
       } else if (trustRes.status === 409 && trustRes.code === "trust-not-required") {
         workspaceTrusted = true;
       } else if (trustRes.status === 409 && trustRes.code === "session-busy") {
@@ -488,8 +621,34 @@ export class AssistantService {
 
     this.store.patch({ mainSessionId, workspaceTrusted });
 
-    // 若已存在已落盘主会话，开启自动压缩并在指定模型时同步到主会话
+    // 若已存在已落盘主会话，在 .pi/ 文件变更且未刚触发 trust reload 时立即 reload，
+    // 并确保开启自动压缩与指定模型同步。
+    let deferredReload = false;
     if (mainSessionId) {
+      if (workspaceFilesChanged && !justTrusted) {
+        const agentRes = await this.options.client.getAgent(mainSessionId, { systemPrompt: false });
+        if (!agentRes.ok && agentRes.circuitOpen) {
+          this.markDegraded(agentRes.error ?? "鉴权已熔断", mainSessionId, workspaceTrusted);
+          return this.status();
+        }
+        if (agentRes.ok && agentRes.data?.running && isBusyAgentState(agentRes.data.state)) {
+          deferredReload = true;
+          this.pendingHotSync.reload = true;
+          this.options.onLog?.("[assistant] 专属目录已更新，主会话正忙，挂起 reload 至空闲后执行");
+        } else {
+          const reloadRes = await this.options.client.sendAgentCommand(mainSessionId, {
+            type: "reload",
+          });
+          if (!reloadRes.ok && reloadRes.circuitOpen) {
+            this.markDegraded(reloadRes.error ?? "鉴权已熔断", mainSessionId, workspaceTrusted);
+            return this.status();
+          }
+          if (reloadRes.ok) {
+            this.options.onLog?.("[assistant] 检测到专属目录配置变化，已 reload 主会话");
+          }
+        }
+      }
+
       const compactRes = await this.options.client.sendAgentCommand(mainSessionId, {
         type: "set_auto_compaction",
         enabled: true,
@@ -504,8 +663,12 @@ export class AssistantService {
       }
     }
 
-    this.clearRetryTimer();
-    this.resetPendingHotSync();
+    if (deferredReload) {
+      this.scheduleRetry();
+    } else {
+      this.clearRetryTimer();
+      this.resetPendingHotSync();
+    }
     this.updateState(
       {
         enabled: true,
@@ -523,6 +686,13 @@ export class AssistantService {
           : "助手专属工作区已受信任，等待首轮对话创建并绑定主会话",
       },
     );
+    this.workerMonitor.start();
+    if (!this.bootReconciled) {
+      this.bootReconciled = true;
+      void this.workerMonitor.reconcileOnBoot().catch((error: unknown) => {
+        this.options.onLog?.(`[assistant] 启动对账失败：${String(error)}`);
+      });
+    }
     return this.status();
   }
 
@@ -577,6 +747,7 @@ export class AssistantService {
         type: "set_session_name",
         name: settings.displayName,
       });
+      await this.syncWorkspaceDisplayName(settings.displayName);
       this.pendingHotSync.updateName = false;
     }
 
@@ -593,6 +764,17 @@ export class AssistantService {
     });
     this.clearRetryTimer();
     this.options.onLog?.("[assistant] 设置已热同步到主对话");
+  }
+
+  private async syncWorkspaceDisplayName(displayName: string): Promise<void> {
+    try {
+      const validateRes = await this.options.client.validateCwd(this.workspaceDir);
+      if (validateRes.ok && validateRes.data?.projectKey) {
+        await this.options.client.renameProject(validateRes.data.projectKey, displayName);
+      }
+    } catch {
+      // best-effort
+    }
   }
 
   private async applyModelOverride(
@@ -655,6 +837,7 @@ export class AssistantService {
     mainSessionId = this.currentStatus.mainSessionId,
     workspaceTrusted = this.currentStatus.workspaceTrusted,
   ): void {
+    this.workerMonitor.stop();
     this.options.onLog?.(`[assistant] 降级：${reason}`);
     this.updateState(
       {

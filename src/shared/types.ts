@@ -87,7 +87,14 @@ export type TabStatus = "idle" | "running" | "unread" | "awaiting";
 export type SidebarScope =
   | { mode: "all"; excludedRoots?: string[] }
   | { mode: "current" }
-  | { mode: "folder"; folderKey: string; folderRoot: string; folderName?: string; locked?: boolean };
+  | {
+      mode: "folder";
+      folderKey: string;
+      folderRoot: string;
+      folderName?: string;
+      locked?: boolean;
+      extraRoots?: string[];
+    };
 
 export type TabKind = "assistant" | "normal";
 

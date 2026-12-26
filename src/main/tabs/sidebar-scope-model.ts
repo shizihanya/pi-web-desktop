@@ -77,12 +77,14 @@ export function normalizeSidebarScope(raw: unknown): SidebarScope {
         ? value.folderName.trim()
         : undefined;
     const locked = value.locked === true;
+    const extraRoots = normalizeExcludedRoots(value.extraRoots);
     return {
       mode: "folder",
       folderKey: resolvedKey,
       folderRoot: resolvedRoot,
       ...(folderName ? { folderName } : {}),
       ...(locked ? { locked: true } : {}),
+      ...(extraRoots.length > 0 ? { extraRoots } : {}),
     };
   }
   const excludedRoots = normalizeExcludedRoots(value.excludedRoots);
@@ -115,6 +117,7 @@ export function sameSidebarScope(a: SidebarScope, b: SidebarScope): boolean {
   }
   if (a.mode !== "folder" || b.mode !== "folder") return true;
   if (Boolean(a.locked) !== Boolean(b.locked)) return false;
+  if (!sameExcludedRoots(a.extraRoots, b.extraRoots)) return false;
   const keyA = normalizeFolderPath(a.folderKey || a.folderRoot);
   const keyB = normalizeFolderPath(b.folderKey || b.folderRoot);
   if (keyA !== keyB) return false;

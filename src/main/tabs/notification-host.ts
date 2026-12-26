@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { app, ipcMain, Notification, type WebContents } from "electron";
-import { NOTIFICATION_IPC } from "../../shared/types";
+import { NOTIFICATION_IPC, type NotificationToastPayload } from "../../shared/types";
 import { createNotificationLifecycle } from "./notification-lifecycle";
 import { resolveToastActivatorCommand } from "./notification-toast";
 
@@ -16,11 +16,18 @@ export interface NotificationHostDeps {
   activateTab(tabId: string): void;
   activatePath(path: string): void;
   isNotificationsEnabled?: () => boolean;
+  shouldSuppressNotification?: (ctx: {
+    payload: NotificationToastPayload;
+    tabId: string | null;
+    tabPath: string | null;
+    sessionId: string | null;
+  }) => boolean;
   toastActivatorClsid?: string;
   log?(message: string): void;
 }
 
 export interface NotificationHostHandle {
+  emitSystemNotification(payload: NotificationToastPayload, targetPath?: string | null): string | null;
   clearTab(tabId: string): void;
   dispose(): void;
 }
@@ -89,7 +96,14 @@ export function installNotificationHost(deps: NotificationHostDeps): Notificatio
         webContents.send(NOTIFICATION_IPC.activatedEvent, { id });
       }
     },
-    shouldSuppress: () => deps.isNotificationsEnabled?.() === false,
+    isGlobalMuted: () => deps.isNotificationsEnabled?.() === false,
+    shouldSuppress: (payload, ctx) =>
+      deps.shouldSuppressNotification?.({
+        payload,
+        tabId: ctx.tabId,
+        tabPath: ctx.tabPath,
+        sessionId: ctx.sessionId,
+      }) === true,
     log: deps.log,
   });
 
@@ -117,6 +131,8 @@ export function installNotificationHost(deps: NotificationHostDeps): Notificatio
   }
 
   return {
+    emitSystemNotification: (payload, targetPath) =>
+      lifecycle.emitSystemNotification(payload, targetPath ?? null),
     clearTab: (tabId) => lifecycle.clearTab(tabId),
     dispose: () => {
       ipcMain.off(NOTIFICATION_IPC.create, onCreate);

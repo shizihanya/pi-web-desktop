@@ -156,6 +156,7 @@ export interface AssistantTabConfig {
   displayName: string;
   mainSessionId: string | null;
   workspaceDir: string;
+  tasksRootDir?: string;
   hideAssistantInNormalTabs: boolean;
   excludedRoots: string[];
 }
@@ -183,6 +184,8 @@ export interface TabManagerOptions {
   assistant?: AssistantTabConfig;
   /** 助手页签发出首轮消息落盘并切换至 ?session=<id> 时回调绑定主会话 */
   onAssistantSessionBound?: (sessionId: string) => void;
+  /** 打开指定会话页签时解析其推荐左侧栏筛选范围（如托管 Worker 所在任务组） */
+  resolveSessionScope?: (sessionId: string) => SidebarScope | null;
 }
 
 /**
@@ -495,14 +498,68 @@ export class TabManager {
     this.compat.set("assistant", verdict);
   }
 
+  /** 共享给 WorkerMonitor 的最新 /api/agent/running 快照（避免重复请求） */
+  currentRunningSnapshot() {
+    return this.statuses.currentSnapshot;
+  }
+
+  /** 判断指定会话是否已在任意页签打开 */
+  isSessionOpenInAnyTab(sessionId: string): boolean {
+    const expectedKey = `session:${sessionId}`;
+    return this.tabs.some(
+      (tab) => tab.sessionId === sessionId || sessionKeyFromPath(tab.path) === expectedKey,
+    );
+  }
+
+  /** 打开或聚焦指定 Worker 会话页签（可选右侧分屏对照） */
+  openWorkerTab(sessionId: string, options: { splitRight?: boolean } = {}): string | null {
+    const targetPath = `/?session=${encodeURIComponent(sessionId)}`;
+    const existing = this.tabs.find(
+      (tab) => tab.sessionId === sessionId || sessionKeyFromPath(tab.path) === `session:${sessionId}`,
+    );
+    const scope = existing ? undefined : this.options.resolveSessionScope?.(sessionId) ?? undefined;
+    const tabId = existing
+      ? existing.id
+      : this.createTab(targetPath, { activate: true, ...(scope ? { sidebarScope: scope } : {}) });
+    if (!tabId) return null;
+    if (options.splitRight) {
+      const assistant = this.tabs.find((tab) => isAssistantTab(tab));
+      const samePane =
+        !assistant || this.groupIndexOf(assistant.id) === this.groupIndexOf(tabId);
+      if (this.groups.length === 1 || samePane) {
+        this.splitWithTab(tabId, "columns");
+      } else {
+        this.activate(tabId);
+      }
+      return tabId;
+    }
+    this.activate(tabId);
+    return tabId;
+  }
+
+  /** 若助手页签尚停留在 ?cwd= 视图，回调投递后切到 ?session=<mainSessionId> 确保可见 */
+  refreshAssistantTabIfIdle(sessionId: string): void {
+    const assistant = this.tabs.find((tab) => isAssistantTab(tab));
+    if (!assistant || assistant.view.webContents.isDestroyed()) return;
+    if (sessionKeyFromPath(assistant.path).startsWith("session:")) return;
+    const target = this.toAbsolute(`/?session=${encodeURIComponent(sessionId)}`);
+    if (!target) return;
+    assistant.path = this.toRelative(target);
+    void assistant.view.webContents.loadURL(target);
+  }
+
   private assistantLockedScope(): SidebarScope {
     const dir = this.assistantConfig.workspaceDir;
+    const extraRoots = this.assistantConfig.tasksRootDir
+      ? [this.assistantConfig.tasksRootDir]
+      : [];
     return {
       mode: "folder",
       folderKey: dir,
       folderRoot: dir,
       folderName: this.assistantConfig.displayName,
       locked: true,
+      ...(extraRoots.length > 0 ? { extraRoots } : {}),
     };
   }
 
@@ -1430,6 +1487,18 @@ export class TabManager {
   /** 按相对路径激活已有页签（精确路径或同 ?session=），不存在则在当前窗格打开 */
   activateOrOpenPath(targetPath: string): void {
     const key = sessionKeyFromPath(targetPath);
+    const sessionId = key.startsWith("session:") ? key.slice("session:".length) : null;
+    if (
+      sessionId &&
+      this.assistantConfig.mainSessionId &&
+      sessionId === this.assistantConfig.mainSessionId
+    ) {
+      const assistantTab = this.tabs.find((item) => isAssistantTab(item));
+      if (assistantTab) {
+        this.activate(assistantTab.id);
+        return;
+      }
+    }
     const match =
       this.tabs.find((item) => item.path === targetPath) ??
       (key.startsWith("session:")
@@ -1439,7 +1508,8 @@ export class TabManager {
       this.activate(match.id);
       return;
     }
-    this.createTab(targetPath, { activate: true });
+    const scope = sessionId ? this.options.resolveSessionScope?.(sessionId) ?? undefined : undefined;
+    this.createTab(targetPath, { activate: true, ...(scope ? { sidebarScope: scope } : {}) });
   }
 
   activateIndex(position: number): void {

@@ -279,8 +279,11 @@ function createHarness(initialUrl = "http://127.0.0.1:30141/", opts = {}) {
   }
   body.appendChild(header);
 
+  const docElement = makeMockElement("html");
+  docElement.isConnected = true;
   const doc = {
     visibilityState: "visible",
+    documentElement: docElement,
     head,
     body,
     createElement: (tag) => makeMockElement(tag),
@@ -398,6 +401,7 @@ function createHarness(initialUrl = "http://127.0.0.1:30141/", opts = {}) {
 
   return {
     win,
+    doc,
     sandbox,
     header,
     spacer,
@@ -793,6 +797,13 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
   const btn = h.spacer?.querySelector(".pi-desktop-scope-btn");
   check("locked=true 禁用筛选按钮且带 is-locked 类", btn.disabled === true && btn.classList.contains("is-locked"));
+  const injectedStyle = h.doc.getElementById("pi-desktop-scope-style")?.textContent ?? "";
+  check(
+    "locked=true 在根节点标记 pi-desktop-scope-locked 并注入隐藏 footer-open 规则",
+    h.doc.documentElement.classList.contains("pi-desktop-scope-locked") &&
+      injectedStyle.includes('.pi-desktop-scope-locked .session-tree-row[data-row-key="footer-open"]{display:none !important;}'),
+    injectedStyle.slice(-140),
+  );
   const beforeLogs = h.infoLogs().length;
   btn.dispatch("click", { preventDefault() {}, stopPropagation() {} });
   btn.dispatch("contextmenu", { preventDefault() {}, stopPropagation() {} });
@@ -824,6 +835,41 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
     "# 选择器全量放行后未读保护集合未被清空（proj-a 仍在）",
     savedUnread["proj-a"] === 20,
     JSON.stringify(savedUnread),
+  );
+
+  // 助手页签带 extraRoots: [assistant-tasks] 时，侧栏可见主目录 + 全部任务组，且仍隔离普通项目
+  const hExtra = createHarness("http://127.0.0.1:30141/", { sessions: sessionsWithAssistant });
+  hExtra.rawStorage.set(UNREAD_KEY, JSON.stringify({ "asst-main": 10, "proj-a": 20 }));
+  hExtra.run(buildSetSidebarScopeScript({
+    mode: "folder",
+    folderKey: "D:\\data\\assistant-workspace",
+    folderRoot: "D:\\data\\assistant-workspace",
+    folderName: "助手",
+    locked: true,
+    extraRoots: ["D:\\data\\assistant-tasks"],
+  }));
+  const extraSidebarData = await (await hExtra.win.fetch("/api/sessions", { cache: "no-store" })).json();
+  check(
+    "locked=true + extraRoots 同时展示助手目录与 assistant-tasks 下所有 Worker，排除普通项目",
+    extraSidebarData.sessions.map((s) => s.id).join(",") === "asst-main,gen-1,big-1",
+    JSON.stringify(extraSidebarData.sessions.map((s) => s.id)),
+  );
+  const extraUiData = await (await hExtra.win.fetch("/api/sessions/ui-state")).json();
+  const extraOrder = extraUiData.state.projectOrder ?? [];
+  check(
+    "locked=true + extraRoots 在 ui-state.projectOrder 中强制将助手主目录置顶，任务组排在其后且不含普通项目",
+    extraOrder.length === 3 &&
+      extraOrder[0] === "d:/data/assistant-workspace" &&
+      extraOrder.includes("d:/data/assistant-tasks/general") &&
+      extraOrder.includes("d:/data/assistant-tasks/20261226-refactor") &&
+      !extraOrder.includes("d:/proja"),
+    JSON.stringify(extraOrder),
+  );
+  // 切换为 unlocked 后根节点类应移除
+  hExtra.run(buildSetSidebarScopeScript({ mode: "all" }));
+  check(
+    "切回 all 模式后移除 pi-desktop-scope-locked 类",
+    !hExtra.doc.documentElement.classList.contains("pi-desktop-scope-locked"),
   );
 
   // 普通页签 all 模式 excludedRoots 反向隐藏助手与通用任务目录，但不误杀独立大任务组

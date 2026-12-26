@@ -15,17 +15,27 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  ASSISTANT_CALLBACK_MARKER,
   DEFAULT_ASSISTANT_DISPLAY_NAME,
   DEFAULT_ASSISTANT_SETTINGS,
+  L1_MEMORY_MAX_BYTES,
+  ToolApprovalRegistry,
+  assistantControlFilePath,
   assistantExcludedRoots,
   assistantTasksGeneralDir,
   assistantWorkspaceDir,
   buildAppendSystemPrompt,
   buildAssistantPiSettings,
+  buildL1MemoryInjection,
+  evaluateToolCallGuard,
+  hashCanonicalArgs,
   isAssistantDisabledByEnv,
   normalizeAssistantDisplayName,
   normalizeAssistantSettings,
+  resolveWorkerDirectory,
+  truncateUtf8ByLineBoundary,
 } from "../src/main/assistant/types.ts";
+import { ASSISTANT_EXTENSION_FILENAME, buildAssistantExtensionSource } from "../src/main/assistant/extension-template.ts";
 import { AssistantStateStore } from "../src/main/assistant/stores.ts";
 import { PiWebClient } from "../src/main/assistant/pi-web-client.ts";
 import { AssistantService } from "../src/main/assistant/assistant-service.ts";
@@ -90,8 +100,11 @@ for (const mode of ["auto", "smart", "ask"]) {
   });
   const bytes = Buffer.byteLength(md, "utf8");
   check(
-    `APPEND_SYSTEM.md (${mode}) 包含权限标识且 < 1024 UTF-8 字节`,
-    bytes < 1024 && md.includes(`权限模式(${mode})`),
+    `APPEND_SYSTEM.md (${mode}) 包含权限标识、核心工具引导且 < 1024 UTF-8 字节`,
+    bytes < 1024 &&
+      md.includes(`权限模式(${mode})`) &&
+      md.includes("worker_create") &&
+      md.includes("worker_open_tab"),
     `bytes=${bytes}`,
   );
 }
@@ -317,6 +330,12 @@ try {
       "APPEND_SYSTEM.md 已写入自定义称呼",
       readFileSync(join(assistantWorkspaceDir(dir), ".pi", "APPEND_SYSTEM.md"), "utf8").includes("星辰"),
     );
+    check(
+      "Phase 2：Step 1 同步生成 .pi/extensions/assistant-core.ts 与工作区外 assistant-control.json",
+      existsSync(join(assistantWorkspaceDir(dir), ".pi", "extensions", ASSISTANT_EXTENSION_FILENAME)) &&
+        existsSync(assistantControlFilePath(dir)) &&
+        !existsSync(join(assistantWorkspaceDir(dir), "assistant-control.json")),
+    );
 
     // 4b-2. listModels 遇 403 Access denied 自动 validateCwd 后重试成功
     order.length = 0;
@@ -355,6 +374,35 @@ try {
         order.some((o) => o.step === "cmd:set_auto_compaction:sess-main-1") &&
         !order.some((o) => String(o.step).includes("sess-side-2")),
       JSON.stringify({ st: svc.status(), order }),
+    );
+
+    // 4b-4. sidebarScopeForSession 返回托管 Worker 所在任务组文件夹 scope
+    svc.taskStore.upsert({
+      id: "task-scope-1",
+      title: "通用任务",
+      goal: "g",
+      sessionId: "sess-worker-1",
+      cwd: svc.tasksGeneralDir,
+      groupKind: "general",
+      groupRoot: svc.tasksGeneralDir,
+      groupLabel: "助手任务 · 通用",
+      status: "running",
+      autoTurns: 0,
+      maxAutoTurns: 5,
+      lastKnownLeafId: null,
+      assistantPromptHashes: [],
+      adoptedFromManual: false,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    const wScope = svc.sidebarScopeForSession("sess-worker-1");
+    check(
+      "sidebarScopeForSession 为托管 Worker 返回 folder scope，对未知会话返回 null",
+      wScope?.mode === "folder" &&
+        wScope.folderRoot === svc.tasksGeneralDir &&
+        wScope.folderName === "助手任务 · 通用" &&
+        svc.sidebarScopeForSession("unknown-sess") === null,
+      JSON.stringify(wScope),
     );
 
     // 4c. 忙态下变更设置 → 挂起热同步，待空闲后执行 reload + set_session_name + set_model
@@ -443,6 +491,197 @@ try {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/* ------------------------- 6. Phase 2 权限护栏、跨轮次确认、L1 记忆与目录归属 ------------------------- */
+{
+  const ws = join(tmpdir(), "pi-guard-ws");
+
+  // 6a. .pi/** 全模式写拦截（含相对路径与 memory/../.pi 穿越）
+  for (const mode of ["auto", "smart", "ask"]) {
+    const absDeny = evaluateToolCallGuard({
+      permissionMode: mode,
+      toolName: "write",
+      input: { path: join(ws, ".pi", "extensions", "assistant-core.ts") },
+      workspaceDir: ws,
+    });
+    const relDeny = evaluateToolCallGuard({
+      permissionMode: mode,
+      toolName: "edit",
+      input: { path: "memory/../.pi/APPEND_SYSTEM.md" },
+      workspaceDir: ws,
+      cwd: ws,
+    });
+    check(
+      `模式 ${mode} 下禁止 write/edit .pi/**（含路径穿越）`,
+      absDeny.action === "deny" && relDeny.action === "deny",
+      JSON.stringify({ absDeny, relDeny }),
+    );
+  }
+
+  // 6b. auto / smart 保留全量内置工具
+  for (const mode of ["auto", "smart"]) {
+    const allowBash = evaluateToolCallGuard({
+      permissionMode: mode,
+      toolName: "bash",
+      input: { command: "echo hi" },
+      workspaceDir: ws,
+    });
+    const allowWrite = evaluateToolCallGuard({
+      permissionMode: mode,
+      toolName: "write",
+      input: { path: join(tmpdir(), "outside.txt") },
+      workspaceDir: ws,
+    });
+    const allowWorker = evaluateToolCallGuard({
+      permissionMode: mode,
+      toolName: "worker_create",
+      input: { title: "t" },
+      workspaceDir: ws,
+    });
+    check(
+      `模式 ${mode} 保留内置工具与自定义工具灵活性`,
+      allowBash.action === "allow" && allowWrite.action === "allow" && allowWorker.action === "allow",
+    );
+  }
+
+  // 6c. ask 严格拦截受控工具、shell 工具与 memory/ 外写操作
+  check(
+    "ask 模式拦截 worker_create / schedule_upsert / bash / powershell / 工作区外 write",
+    evaluateToolCallGuard({ permissionMode: "ask", toolName: "worker_create", input: {}, workspaceDir: ws }).action === "require_approval" &&
+      evaluateToolCallGuard({ permissionMode: "ask", toolName: "schedule_upsert", input: {}, workspaceDir: ws }).action === "require_approval" &&
+      evaluateToolCallGuard({ permissionMode: "ask", toolName: "bash", input: { command: "ls" }, workspaceDir: ws }).action === "require_approval" &&
+      evaluateToolCallGuard({ permissionMode: "ask", toolName: "powershell", input: { command: "dir" }, workspaceDir: ws }).action === "require_approval" &&
+      evaluateToolCallGuard({ permissionMode: "ask", toolName: "write", input: { path: join(tmpdir(), "out.txt") }, workspaceDir: ws }).action === "require_approval",
+  );
+  check(
+    "ask 模式放行 memory/ 内写入与只读工具",
+    evaluateToolCallGuard({ permissionMode: "ask", toolName: "write", input: { path: join(ws, "memory", "notes", "a.md") }, workspaceDir: ws }).action === "allow" &&
+      evaluateToolCallGuard({ permissionMode: "ask", toolName: "memory_write", input: { path: "MEMORY.md" }, workspaceDir: ws }).action === "allow" &&
+      evaluateToolCallGuard({ permissionMode: "ask", toolName: "read", input: { path: "a.txt" }, workspaceDir: ws }).action === "allow" &&
+      evaluateToolCallGuard({ permissionMode: "ask", toolName: "worker_open_tab", input: { sessionId: "s1" }, workspaceDir: ws }).action === "allow",
+  );
+
+  // 6d. ToolApprovalRegistry：防同轮自批、忽略回调轮次、防参数篡改、一次性核销、TTL 过期
+  const reg = new ToolApprovalRegistry({ ttlMs: 5_000 });
+  const now = 1_000_000;
+  reg.recordUserTurn("s1", "帮我跑测试");
+  const argsHash = hashCanonicalArgs("bash", { command: "npm test", timeout: 10 });
+  const reorderedHash = hashCanonicalArgs("bash", { timeout: 10, command: "npm test" });
+  check("canonicalArgsHash 忽略对象键顺序", argsHash === reorderedHash);
+
+  const firstTry = reg.checkOrIssue({ sessionId: "s1", toolName: "bash", canonicalArgsHash: argsHash, now });
+  const sameTurnRetry = reg.checkOrIssue({ sessionId: "s1", toolName: "bash", canonicalArgsHash: argsHash, now: now + 100 });
+  check(
+    "ask 首次调用被拦，同轮次重试仍被拒绝（防自问自批）",
+    !firstTry.allowed && !firstTry.sameTurnBlocked && !sameTurnRetry.allowed && sameTurnRetry.sameTurnBlocked,
+  );
+  reg.recordUserTurn("s1", `${ASSISTANT_CALLBACK_MARKER} 后台回调`);
+  const afterCallback = reg.checkOrIssue({ sessionId: "s1", toolName: "bash", canonicalArgsHash: argsHash, now: now + 200 });
+  check("后台回调消息不递增 userTurnSeq，不能核销待确认项", !afterCallback.allowed && afterCallback.sameTurnBlocked);
+
+  reg.recordUserTurn("s1", "同意执行");
+  const tamperedHash = hashCanonicalArgs("bash", { command: "rm -rf /" });
+  const tampered = reg.checkOrIssue({ sessionId: "s1", toolName: "bash", canonicalArgsHash: tamperedHash, now: now + 300 });
+  check("参数被篡改时重新进入待确认，不误放行", !tampered.allowed && !tampered.sameTurnBlocked);
+
+  const approved = reg.checkOrIssue({ sessionId: "s1", toolName: "bash", canonicalArgsHash: argsHash, now: now + 400 });
+  const reused = reg.checkOrIssue({ sessionId: "s1", toolName: "bash", canonicalArgsHash: argsHash, now: now + 500 });
+  check("下一轮真实用户消息 + 原参数一次性核销，再次调用重新要求确认", approved.allowed && !reused.allowed);
+
+  const expHash = hashCanonicalArgs("worker_create", { title: "expire" });
+  reg.checkOrIssue({ sessionId: "s1", toolName: "worker_create", canonicalArgsHash: expHash, now });
+  reg.recordUserTurn("s1", "太晚了才同意");
+  const expired = reg.checkOrIssue({ sessionId: "s1", toolName: "worker_create", canonicalArgsHash: expHash, now: now + 6_000 });
+  check("超过 TTL 的待确认项自动失效", !expired.allowed && !expired.sameTurnBlocked);
+
+  // 6e. L1 记忆 2048 UTF-8 字节整行截断 + 过滤已完成待办 + 无中文乱码
+  const longMem = Array.from({ length: 80 }, (_, i) => `长期偏好第${i + 1}条：喜欢简洁中文汇报与清晰结论`).join("\n");
+  const scratch = "# 待办\n- [x] 已完成事项不要注入\n- [ ] 待跟进登录超时";
+  const injected1 = buildL1MemoryInjection(longMem, scratch);
+  const injected2 = buildL1MemoryInjection(longMem, scratch);
+  const byteLen = Buffer.byteLength(injected1, "utf8");
+  check(
+    "L1 记忆 ≤ 2048 UTF-8 字节、无 replacement char 乱码且输出恒定",
+    byteLen <= L1_MEMORY_MAX_BYTES && !injected1.includes("\uFFFD") && injected1 === injected2,
+    `bytes=${byteLen}`,
+  );
+  const shortInjected = buildL1MemoryInjection("偏好简洁", scratch);
+  check(
+    "L1 记忆过滤掉已勾选的 - [x] SCRATCHPAD 行",
+    !shortInjected.includes("已完成事项") && shortInjected.includes("待跟进登录超时"),
+    shortInjected,
+  );
+  const singleLongLine = truncateUtf8ByLineBoundary("中文".repeat(500), 64, "...");
+  check(
+    "单行超限时按码点裁剪且不超字节预算、无乱码",
+    singleLongLine.truncated &&
+      Buffer.byteLength(singleLongLine.text, "utf8") <= 64 &&
+      !singleLongLine.text.includes("\uFFFD"),
+    `bytes=${singleLongLine.byteLength}`,
+  );
+
+  // 6f. 三级目录归属
+  const nowDate = new Date(2026, 11, 26);
+  const repoDir = resolveWorkerDirectory({ dataDir: "D:\\data", groupKind: "repo", repoPath: "D:\\repo\\app" });
+  const genDir = resolveWorkerDirectory({ dataDir: "D:\\data", groupKind: "general" });
+  const grpDir = resolveWorkerDirectory({
+    dataDir: "D:\\data",
+    groupKind: "task-group",
+    groupSlug: "../重构:支付?",
+    title: "重构支付模块",
+    now: nowDate,
+  });
+  check(
+    "三级目录归属正确（repo / general / YYYYMMDD-slug 防穿越）",
+    repoDir.groupKind === "repo" &&
+      repoDir.cwd.endsWith("app") &&
+      genDir.cwd === assistantTasksGeneralDir("D:\\data") &&
+      genDir.groupLabel === "助手任务 · 通用" &&
+      grpDir.groupKind === "task-group" &&
+      grpDir.cwd.includes("20261226-") &&
+      !grpDir.cwd.includes("?"),
+    JSON.stringify({ repoDir, genDir, grpDir }),
+  );
+
+  // 6g. 内置扩展模板检查（绝不调用 setActiveTools）
+  const extSrc = buildAssistantExtensionSource({
+    controlFilePath: assistantControlFilePath("D:\\data"),
+    workspaceDir: assistantWorkspaceDir("D:\\data"),
+  });
+  const requiredTools = [
+    "memory_read", "memory_search", "memory_write", "scratchpad",
+    "worker_list", "worker_search", "worker_read", "worker_create",
+    "worker_send", "worker_adopt", "worker_open_tab", "worker_archive_group",
+    "schedule_list", "schedule_upsert", "schedule_delete", "schedule_run_now",
+  ];
+  const snippetMatches = extSrc.match(/promptSnippet,/g) ?? [];
+  const idxCreate = extSrc.indexOf('registerControlTool(\n    "worker_create"');
+  const idxOpen = extSrc.indexOf('registerControlTool(\n    "worker_open_tab"');
+  const idxMemRead = extSrc.indexOf('registerControlTool(\n    "memory_read"');
+  check(
+    "内置扩展模板注册全部工具、提供 promptSnippet、对话编排优先且支持 SSE display:false 无气泡回调",
+    requiredTools.every((name) => extSrc.includes(`"${name}"`)) &&
+      snippetMatches.length >= 1 &&
+      extSrc.includes('provider: Type.Optional(Type.String(') &&
+      extSrc.includes('modelId: Type.Optional(Type.String(') &&
+      extSrc.includes('thinkingLevel: Type.Optional(Type.String(') &&
+      extSrc.includes('customType: "assistant-monitor-callback"') &&
+      extSrc.includes("display: false") &&
+      !extSrc.includes("maxAutoTurns:") &&
+      (extSrc.match(/registerControlTool\(\n\s+"[a-z_]+",\n\s+"[^"]+",\n\s+"[^"]+",\n\s+"[^"]+",/g) ?? []).length === 16 &&
+      idxCreate > 0 &&
+      idxOpen > 0 &&
+      idxMemRead > 0 &&
+      idxCreate < idxMemRead &&
+      idxOpen < idxMemRead &&
+      extSrc.includes('pi.on("context"') &&
+      extSrc.includes('pi.on("session_before_compact"') &&
+      extSrc.includes('pi.on("session_compact"') &&
+      extSrc.includes('pi.on("tool_call"') &&
+      !extSrc.includes("setActiveTools("),
+    JSON.stringify({ idxCreate, idxOpen, idxMemRead }),
+  );
 }
 
 if (failed) process.exit(1);

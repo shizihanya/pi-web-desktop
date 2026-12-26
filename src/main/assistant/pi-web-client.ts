@@ -87,6 +87,100 @@ export interface SessionSummaryInfo {
   relationKind: string | null;
 }
 
+export interface RunningSnapshotResponse {
+  sessionListVersion?: number;
+  runningSessionIds: string[];
+  awaitingInputSessionIds: string[];
+  completionNotificationSuppressedSessionIds: string[];
+  subagentsActiveSessionIds: string[];
+  sessionUiStateRevision?: number;
+  serverNow?: number;
+}
+
+export interface CreateAndPromptParams {
+  cwd: string;
+  message: string;
+  provider?: string;
+  modelId?: string;
+  thinkingLevel?: string;
+  toolNames?: string[];
+}
+
+export interface NormalizedSessionMessage {
+  id: string | null;
+  role: string;
+  text: string;
+}
+
+export interface SessionDetailInfo {
+  sessionId: string;
+  leafId: string | null;
+  info: Record<string, unknown> | null;
+  messages: NormalizedSessionMessage[];
+}
+
+export interface WorktreeCreateResult {
+  path: string | null;
+  branch?: string;
+  raw: unknown;
+}
+
+export interface WorktreeDeleteResult {
+  success: boolean;
+  dirty?: boolean;
+  error?: string;
+}
+
+function extractMessageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content) {
+    if (typeof block === "string") {
+      parts.push(block);
+    } else if (block && typeof block === "object" && !Array.isArray(block)) {
+      const rec = block as Record<string, unknown>;
+      if (rec.type === "text" && typeof rec.text === "string") {
+        parts.push(rec.text);
+      }
+    }
+  }
+  return parts.join("\n");
+}
+
+function normalizeSessionMessages(rawContext: unknown): NormalizedSessionMessage[] {
+  let list: unknown[] = [];
+  if (Array.isArray(rawContext)) {
+    list = rawContext;
+  } else if (rawContext && typeof rawContext === "object") {
+    const rec = rawContext as Record<string, unknown>;
+    if (Array.isArray(rec.messages)) list = rec.messages;
+  }
+
+  const out: NormalizedSessionMessage[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, unknown>;
+    const msg =
+      rec.message && typeof rec.message === "object" && !Array.isArray(rec.message)
+        ? (rec.message as Record<string, unknown>)
+        : rec;
+    const role = typeof msg.role === "string" ? msg.role : typeof rec.role === "string" ? rec.role : "";
+    if (!role) continue;
+    const id =
+      typeof rec.id === "string" && rec.id.trim()
+        ? rec.id.trim()
+        : typeof rec.entryId === "string" && rec.entryId.trim()
+          ? rec.entryId.trim()
+          : typeof msg.id === "string" && msg.id.trim()
+            ? msg.id.trim()
+            : null;
+    const text = extractMessageText(msg.content ?? msg.text);
+    out.push({ id, role, text });
+  }
+  return out;
+}
+
 export function isBusyAgentState(state: AgentStateSnapshot | null | undefined): boolean {
   if (!state || typeof state !== "object") return false;
   return Boolean(
@@ -268,9 +362,10 @@ export class PiWebClient {
   }
 
   private async request<T>(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "PATCH" | "DELETE",
     path: string,
     body?: unknown,
+    options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<PiWebResult<T>> {
     if (this.authCircuitOpen) {
       return {
@@ -293,11 +388,15 @@ export class PiWebClient {
 
     try {
       const headers = await this.buildHeaders(hasJsonBody);
+      const timeoutSignal = AbortSignal.timeout(options?.timeoutMs ?? this.timeoutMs);
+      const signal = options?.signal
+        ? AbortSignal.any([options.signal, timeoutSignal])
+        : timeoutSignal;
       const response = await this.fetchImpl(url, {
         method,
         headers,
         ...(hasJsonBody ? { body: JSON.stringify(body) } : {}),
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal,
       });
 
       let parsed: unknown = undefined;
@@ -505,6 +604,280 @@ export class PiWebClient {
       ok: true,
       status: res.status,
       data: res.data.exists && !res.data.transient,
+    };
+  }
+
+  /* --------------------- PLAN-05 Phase 2 无头编排接口 --------------------- */
+
+  async getRunningSnapshot(): Promise<PiWebResult<RunningSnapshotResponse>> {
+    const res = await this.request<unknown>("GET", "/api/agent/running");
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        ...(res.code ? { code: res.code } : {}),
+        ...(res.circuitOpen ? { circuitOpen: true } : {}),
+        error: res.error,
+      };
+    }
+    const raw =
+      res.data && typeof res.data === "object" && !Array.isArray(res.data)
+        ? (res.data as Record<string, unknown>)
+        : {};
+    const strArr = (v: unknown): string[] =>
+      Array.isArray(v) ? v.filter((item): item is string => typeof item === "string") : [];
+    return {
+      ok: true,
+      status: res.status,
+      data: {
+        sessionListVersion:
+          typeof raw.sessionListVersion === "number" ? raw.sessionListVersion : undefined,
+        runningSessionIds: strArr(raw.runningSessionIds),
+        awaitingInputSessionIds: strArr(raw.awaitingInputSessionIds),
+        completionNotificationSuppressedSessionIds: strArr(
+          raw.completionNotificationSuppressedSessionIds,
+        ),
+        subagentsActiveSessionIds: strArr(raw.subagentsActiveSessionIds),
+        sessionUiStateRevision:
+          typeof raw.sessionUiStateRevision === "number" ? raw.sessionUiStateRevision : undefined,
+        serverNow: typeof raw.serverNow === "number" ? raw.serverNow : undefined,
+      },
+    };
+  }
+
+  async createAndPromptSession(
+    params: CreateAndPromptParams,
+  ): Promise<PiWebResult<EnsureSessionResponse>> {
+    const body: Record<string, unknown> = {
+      cwd: params.cwd,
+      type: "prompt",
+      message: params.message,
+    };
+    if (params.provider && params.modelId) {
+      body.provider = params.provider;
+      body.modelId = params.modelId;
+    }
+    if (params.thinkingLevel) body.thinkingLevel = params.thinkingLevel;
+    if (params.toolNames) body.toolNames = params.toolNames;
+    return this.request<EnsureSessionResponse>("POST", "/api/agent/new", body);
+  }
+
+  /**
+   * 后台投递统一走 type: "prompt" + streamingBehavior（默认 followUp），
+   * 由服务端 runPrompt() 原子判定空闲直跑或排队，避免 TOCTOU 竞态。
+   */
+  async promptSession(
+    sessionId: string,
+    message: string,
+    streamingBehavior: "followUp" | "steer" = "followUp",
+    options?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<PiWebResult<unknown>> {
+    return this.request<unknown>(
+      "POST",
+      `/api/agent/${encodeURIComponent(sessionId)}`,
+      { type: "prompt", message, streamingBehavior },
+      options,
+    );
+  }
+
+  async abortSession(sessionId: string): Promise<PiWebResult<unknown>> {
+    return this.request<unknown>("POST", `/api/agent/${encodeURIComponent(sessionId)}`, {
+      type: "abort",
+    });
+  }
+
+  async getLastAssistantText(sessionId: string): Promise<PiWebResult<string>> {
+    const res = await this.request<unknown>(
+      "POST",
+      `/api/agent/${encodeURIComponent(sessionId)}`,
+      { type: "get_last_assistant_text" },
+    );
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        ...(res.code ? { code: res.code } : {}),
+        ...(res.circuitOpen ? { circuitOpen: true } : {}),
+        error: res.error,
+      };
+    }
+    const raw =
+      res.data && typeof res.data === "object" && !Array.isArray(res.data)
+        ? (res.data as Record<string, unknown>)
+        : {};
+    const inner =
+      raw.data && typeof raw.data === "object" && !Array.isArray(raw.data)
+        ? (raw.data as Record<string, unknown>)
+        : raw;
+    const text =
+      typeof inner.text === "string"
+        ? inner.text
+        : typeof raw.text === "string"
+          ? raw.text
+          : "";
+    return { ok: true, status: res.status, data: text };
+  }
+
+  async renewLease(sessionId: string): Promise<PiWebResult<unknown>> {
+    return this.request<unknown>("POST", `/api/agent/${encodeURIComponent(sessionId)}/lease`);
+  }
+
+  async listSessions(options: { summary?: boolean; force?: boolean } = {}): Promise<PiWebResult<unknown>> {
+    const params = new URLSearchParams();
+    if (options.summary) params.set("summary", "1");
+    if (options.force) params.set("force", "1");
+    const qs = params.toString();
+    return this.request<unknown>("GET", `/api/sessions${qs ? `?${qs}` : ""}`);
+  }
+
+  async searchSessions(query: string): Promise<PiWebResult<unknown>> {
+    return this.request<unknown>("GET", `/api/sessions/search?q=${encodeURIComponent(query)}`);
+  }
+
+  async getSessionDetail(
+    sessionId: string,
+    options: {
+      tail?: number;
+      tree?: "summary" | "full";
+      deferThinking?: boolean;
+      deferMedia?: boolean;
+    } = {},
+  ): Promise<PiWebResult<SessionDetailInfo>> {
+    const params = new URLSearchParams();
+    params.set("tail", String(options.tail ?? 20));
+    params.set("tree", options.tree ?? "summary");
+    if (options.deferThinking !== false) params.set("deferThinking", "1");
+    if (options.deferMedia !== false) params.set("deferMedia", "1");
+    const res = await this.request<unknown>(
+      "GET",
+      `/api/sessions/${encodeURIComponent(sessionId)}?${params.toString()}`,
+    );
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        ...(res.code ? { code: res.code } : {}),
+        ...(res.circuitOpen ? { circuitOpen: true } : {}),
+        error: res.error,
+      };
+    }
+    const raw =
+      res.data && typeof res.data === "object" && !Array.isArray(res.data)
+        ? (res.data as Record<string, unknown>)
+        : {};
+    const leafId = typeof raw.leafId === "string" && raw.leafId.trim() ? raw.leafId.trim() : null;
+    const info =
+      raw.info && typeof raw.info === "object" && !Array.isArray(raw.info)
+        ? (raw.info as Record<string, unknown>)
+        : null;
+    return {
+      ok: true,
+      status: res.status,
+      data: {
+        sessionId: typeof raw.sessionId === "string" ? raw.sessionId : sessionId,
+        leafId,
+        info,
+        messages: normalizeSessionMessages(raw.context),
+      },
+    };
+  }
+
+  async renameSession(sessionId: string, name: string): Promise<PiWebResult<unknown>> {
+    return this.request<unknown>("PATCH", `/api/sessions/${encodeURIComponent(sessionId)}`, {
+      name,
+    });
+  }
+
+  async setSessionsUiState(
+    ids: string[],
+    patch: { archived?: boolean; pinned?: boolean },
+  ): Promise<PiWebResult<unknown>> {
+    if (ids.length === 0) return { ok: true, status: 200, data: { skipped: true } };
+    const body =
+      patch.archived !== undefined
+        ? { action: "set", ids, archived: patch.archived }
+        : { action: "set", ids, pinned: Boolean(patch.pinned) };
+    return this.request<unknown>("POST", "/api/sessions/ui-state", body);
+  }
+
+  async renameProject(projectKey: string, name: string | null): Promise<PiWebResult<unknown>> {
+    return this.request<unknown>("POST", "/api/sessions/ui-state", {
+      action: "rename-project",
+      projectKey,
+      name,
+    });
+  }
+
+  async listWorktrees(cwd: string): Promise<PiWebResult<unknown>> {
+    return this.request<unknown>("GET", `/api/worktrees?cwd=${encodeURIComponent(cwd)}`);
+  }
+
+  async createWorktree(cwd: string, branch: string): Promise<PiWebResult<WorktreeCreateResult>> {
+    const res = await this.request<unknown>("POST", "/api/worktrees", { cwd, branch });
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        data: res.data ? { path: null, raw: res.data } : undefined,
+        ...(res.code ? { code: res.code } : {}),
+        ...(res.circuitOpen ? { circuitOpen: true } : {}),
+        error: res.error,
+      };
+    }
+    const raw =
+      res.data && typeof res.data === "object" && !Array.isArray(res.data)
+        ? (res.data as Record<string, unknown>)
+        : {};
+    const wtObj =
+      raw.worktree && typeof raw.worktree === "object" && !Array.isArray(raw.worktree)
+        ? (raw.worktree as Record<string, unknown>)
+        : null;
+    const wtPath =
+      typeof raw.path === "string" && raw.path.trim()
+        ? raw.path.trim()
+        : typeof raw.worktreePath === "string" && raw.worktreePath.trim()
+          ? raw.worktreePath.trim()
+          : wtObj && typeof wtObj.path === "string" && wtObj.path.trim()
+            ? wtObj.path.trim()
+            : null;
+    return {
+      ok: true,
+      status: res.status,
+      data: {
+        path: wtPath,
+        ...(typeof raw.branch === "string" ? { branch: raw.branch } : {}),
+        raw: res.data,
+      },
+    };
+  }
+
+  async deleteWorktree(
+    cwd: string,
+    worktreePath: string,
+    force = false,
+  ): Promise<PiWebResult<WorktreeDeleteResult>> {
+    const body: Record<string, unknown> = { cwd, path: worktreePath };
+    if (force) body.force = true;
+    const res = await this.request<unknown>("DELETE", "/api/worktrees", body);
+    const raw =
+      res.data && typeof res.data === "object" && !Array.isArray(res.data)
+        ? (res.data as Record<string, unknown>)
+        : {};
+    if (!res.ok) {
+      const dirty = res.status === 409 && raw.dirty === true;
+      return {
+        ok: false,
+        status: res.status,
+        data: { success: false, dirty, error: res.error },
+        ...(res.code ? { code: res.code } : {}),
+        ...(res.circuitOpen ? { circuitOpen: true } : {}),
+        error: res.error,
+      };
+    }
+    return {
+      ok: true,
+      status: res.status,
+      data: { success: true },
     };
   }
 }

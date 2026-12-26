@@ -7,6 +7,7 @@
  */
 import {
   createNotificationLifecycle,
+  extractSessionIdFromNotification,
   notificationIdentity,
   stableNotificationIdentity,
 } from "../src/main/tabs/notification-lifecycle.ts";
@@ -229,6 +230,69 @@ check("稳定 identity 对不同原始 tag 不同", stableNotificationIdentity("
     reply === "suppressed:mute-id-1" && notifications.length === 0 && muted.size === 0,
     `reply=${reply} count=${notifications.length}`,
   );
+}
+
+/* ------------------------- Phase 2：tag sessionId 提取与后台补发去重 ------------------------- */
+{
+  check(
+    "extractSessionIdFromNotification 优先从 pi-session-complete tag 解析，再回退 tabPath",
+    extractSessionIdFromNotification("pi-session-complete:sess-B", "/?session=sess-A") === "sess-B" &&
+      extractSessionIdFromNotification("custom-tag", "/?session=sess-A") === "sess-A" &&
+      extractSessionIdFromNotification("", "/") === null,
+  );
+
+  const notifications = [];
+  const paths = [];
+  const seenSessions = [];
+  let globalMuted = false;
+  const life = createNotificationLifecycle({
+    createId: (() => {
+      let i = 0;
+      return () => `sys-${++i}-abcdefgh`;
+    })(),
+    createNotification: (opts) => {
+      const n = new FakeNotification(opts);
+      notifications.push(n);
+      return n;
+    },
+    isSenderValid: () => true,
+    findTabIdBySender: () => "tab-a",
+    findTabPathBySender: () => "/?session=sess-A",
+    isTabAlive: () => true,
+    showWindow: () => {},
+    activateTab: () => {},
+    activatePath: (p) => paths.push(p),
+    sendActivated: () => {},
+    isGlobalMuted: () => globalMuted,
+    shouldSuppress: (_p, ctx) => {
+      seenSessions.push(ctx.sessionId);
+      return ctx.sessionId === "sess-muted";
+    },
+  });
+
+  const tabId = life.create({ tabId: "tab-a" }, payload("pi-session-complete:sess-B", "B done"));
+  const supId = life.create({ tabId: "tab-a" }, payload("pi-session-complete:sess-muted", "muted"));
+  const supSysId = life.emitSystemNotification(payload("pi-session-complete:sess-B", "B alert"), "/?session=sess-B");
+  check(
+    "create 按 tag 解析 sessionId 传入 shouldSuppress 且复用同 tag 去重补发",
+    Boolean(tabId) &&
+      seenSessions[0] === "sess-B" &&
+      supId.startsWith("suppressed:") &&
+      Boolean(supSysId) &&
+      life.size === 1 &&
+      notifications[0].options.id === notifications[1].options.id &&
+      notifications[0].options.toastXml.includes(encodeURIComponent("/?session=sess-B")),
+    JSON.stringify({ seenSessions, tabId, supId, supSysId, size: life.size }),
+  );
+  life.handleActivation(`piweb-desktop&nid=${supSysId}`);
+  check(
+    "点击主进程补发的 Toast 直接导航到目标会话路径",
+    paths.at(-1) === "/?session=sess-B",
+    JSON.stringify(paths),
+  );
+  globalMuted = true;
+  const mutedSys = life.emitSystemNotification(payload("pi-session-complete:sess-C", "C"), "/?session=sess-C");
+  check("全局静音时 emitSystemNotification 返回 suppressed: 哨兵", mutedSys.startsWith("suppressed:"));
 }
 
 if (failed) process.exit(1);

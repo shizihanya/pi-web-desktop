@@ -21,7 +21,12 @@ import { openSettingsWindow } from "./settings-window";
 import { TabManager, type AssistantTabConfig } from "./tabs/tab-manager";
 import { AssistantService } from "./assistant/assistant-service";
 import { PiWebClient } from "./assistant/pi-web-client";
-import { assistantExcludedRoots, assistantWorkspaceDir, isAssistantDisabledByEnv } from "./assistant/types";
+import {
+  assistantExcludedRoots,
+  assistantTasksRootDir,
+  assistantWorkspaceDir,
+  isAssistantDisabledByEnv,
+} from "./assistant/types";
 import {
   findNotificationSenderTabId,
   isNotificationClickSender,
@@ -143,6 +148,24 @@ async function boot(): Promise<void> {
     onStatusChange: () => syncAssistantToTabs(),
     onCompat: (verdict) => tabs?.setAssistantCompat(verdict),
     onLog: (message) => manager?.log(message),
+    getSharedRunningSnapshot: () => tabs?.currentRunningSnapshot() ?? null,
+    isSessionOpenInAnyTab: (sessionId) => tabs?.isSessionOpenInAnyTab(sessionId) ?? false,
+    onOpenWorkerTab: (sessionId, opts) => {
+      showMainWindowIfPossible();
+      tabs?.openWorkerTab(sessionId, opts);
+    },
+    onNotifyHighPriority: (event) => {
+      notificationHost?.emitSystemNotification(
+        {
+          title: event.title,
+          body: event.body,
+          tag: event.tag,
+          silent: false,
+        },
+        event.targetPath,
+      );
+    },
+    onRefreshMainTab: (mainSessionId) => tabs?.refreshAssistantTabIfIdle(mainSessionId),
   });
 
   settingsService = new SettingsService({
@@ -183,6 +206,8 @@ async function boot(): Promise<void> {
       activateTab: (tabId) => tabs?.activate(tabId),
       activatePath: (path) => activateNotificationPath(path),
       isNotificationsEnabled: () => loadSettings().notificationsEnabled,
+      shouldSuppressNotification: (ctx) =>
+        assistantService?.shouldSuppressNotification(ctx.sessionId) === true,
       log: (message) => manager?.log(message),
     });
   }
@@ -520,6 +545,7 @@ async function showMainWindow(baseUrl: string): Promise<void> {
     onAssistantSessionBound: (sessionId) => {
       void assistantService?.bindMainSession(sessionId);
     },
+    resolveSessionScope: (sessionId) => assistantService?.sidebarScopeForSession(sessionId) ?? null,
     onTabCreated: (_tabId, wc) => draftWorkspace?.attach(wc as unknown as DraftContents),
     onTabClosed: (tabId) => {
       draftWorkspace?.onTabClosed(tabId);
@@ -740,6 +766,7 @@ function assistantTabConfig(): AssistantTabConfig {
     displayName: settings.displayName,
     mainSessionId: status?.mainSessionId ?? null,
     workspaceDir: status?.workspaceDir ?? assistantWorkspaceDir(appDataDir),
+    tasksRootDir: assistantTasksRootDir(appDataDir),
     hideAssistantInNormalTabs: settings.hideAssistantInNormalTabs,
     excludedRoots: enabled && settings.hideAssistantInNormalTabs ? assistantExcludedRoots(appDataDir) : [],
   };

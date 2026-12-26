@@ -1,0 +1,289 @@
+#!/usr/bin/env node
+/**
+ * PLAN-05 Phase 2 存储与 ControlServer 回归检查：
+ *  - AssistantStateStore / AssistantTaskStore / AssistantScheduleStore 原子写与损坏 JSON 容错；
+ *  - AssistantTaskStore 已完成任务上限裁剪（保留全部活跃任务）；
+ *  - assistant-control.json 生命周期（置于工作区外、stop() 后立即清理）；
+ *  - ControlServer 回环安全（Origin 403、缺失/错误 Token 401）、hooks 与 memory/schedule 工具。
+ *
+ *   npm run check:assistant-store
+ */
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  AssistantScheduleStore,
+  AssistantStateStore,
+  AssistantTaskStore,
+  readAssistantControlFile,
+} from "../src/main/assistant/stores.ts";
+import { ControlServer } from "../src/main/assistant/control-server.ts";
+import { PiWebClient } from "../src/main/assistant/pi-web-client.ts";
+import { WorkerMonitor } from "../src/main/assistant/worker-monitor.ts";
+import {
+  ASSISTANT_CALLBACK_MARKER,
+  DEFAULT_ASSISTANT_SETTINGS,
+  assistantControlFilePath,
+  assistantWorkspaceDir,
+} from "../src/main/assistant/types.ts";
+
+let failed = 0;
+function check(label, ok, detail = "") {
+  console.log(`${ok ? "✓" : "✗"} ${label}${ok || !detail ? "" : ` → ${detail}`}`);
+  if (!ok) failed += 1;
+}
+
+const tempRoot = mkdtempSync(join(tmpdir(), "pi-web-desktop-astore-"));
+try {
+  /* ------------------------- 1. 三类原子存储与裁剪 ------------------------- */
+  const stateStore = new AssistantStateStore(tempRoot);
+  stateStore.save({ version: 1, mainSessionId: "main-1", workspaceTrusted: true });
+  writeFileSync(stateStore.filePath, "{broken", "utf8");
+  check("AssistantStateStore 损坏 JSON 回落默认", stateStore.load().mainSessionId === null);
+
+  const taskStore = new AssistantTaskStore(tempRoot, { maxFinishedTasks: 3 });
+  const now = Date.now();
+  const tasks = [
+    {
+      id: "active-1",
+      title: "活跃任务",
+      goal: "g",
+      sessionId: "s-active",
+      cwd: tempRoot,
+      groupKind: "general",
+      groupRoot: tempRoot,
+      status: "running",
+      autoTurns: 1,
+      maxAutoTurns: 5,
+      lastKnownLeafId: null,
+      assistantPromptHashes: [],
+      adoptedFromManual: false,
+      createdAt: now,
+      updatedAt: now,
+    },
+    ...Array.from({ length: 6 }, (_, i) => ({
+      id: `done-${i}`,
+      title: `已完成-${i}`,
+      goal: "g",
+      sessionId: `s-done-${i}`,
+      cwd: tempRoot,
+      groupKind: "general",
+      groupRoot: tempRoot,
+      status: "completed",
+      autoTurns: 1,
+      maxAutoTurns: 5,
+      lastKnownLeafId: null,
+      assistantPromptHashes: [],
+      adoptedFromManual: false,
+      createdAt: now + i,
+      updatedAt: now + i * 100,
+    })),
+  ];
+  taskStore.save(tasks);
+  const loadedTasks = taskStore.load();
+  const doneIds = loadedTasks.filter((t) => t.status === "completed").map((t) => t.id);
+  check(
+    "AssistantTaskStore 保留全部活跃任务并按 updatedAt 倒序裁剪已完成任务",
+    loadedTasks.some((t) => t.id === "active-1") &&
+      doneIds.length === 3 &&
+      doneIds.includes("done-5") &&
+      doneIds.includes("done-4") &&
+      doneIds.includes("done-3") &&
+      !existsSync(`${taskStore.filePath}.tmp`),
+    JSON.stringify({ count: loadedTasks.length, doneIds }),
+  );
+  writeFileSync(taskStore.filePath, "not-json", "utf8");
+  check("AssistantTaskStore 损坏 JSON 安全返回空数组", taskStore.load().length === 0);
+
+  const scheduleStore = new AssistantScheduleStore(tempRoot);
+  scheduleStore.upsert({
+    id: "daily-digest",
+    name: "每日汇总",
+    cron: "0 9 * * *",
+    prompt: "汇总昨日进展",
+    enabled: true,
+    timeoutMs: 60_000,
+    missedPolicy: "run-once",
+  });
+  check(
+    "AssistantScheduleStore 原子写与恢复",
+    scheduleStore.list().length === 1 && scheduleStore.get("daily-digest")?.missedPolicy === "run-once",
+  );
+  check("AssistantScheduleStore delete 正常工作", scheduleStore.delete("daily-digest") && scheduleStore.list().length === 0);
+  writeFileSync(scheduleStore.filePath, "[bad", "utf8");
+  check("AssistantScheduleStore 损坏 JSON 安全返回空数组", scheduleStore.load().length === 0);
+
+  /* ------------------------- 2. ControlServer 生命周期与接口 ------------------------- */
+  let settings = { ...DEFAULT_ASSISTANT_SETTINGS, enabled: true, permissionMode: "ask" };
+  const workspaceDir = assistantWorkspaceDir(tempRoot);
+  const client = new PiWebClient({
+    getBaseUrl: () => "http://127.0.0.1:30141",
+    fetchImpl: async () => Response.json({}),
+  });
+  const monitor = new WorkerMonitor({
+    client,
+    taskStore,
+    stateStore,
+    dataDir: tempRoot,
+    getSettings: () => settings,
+    getMainSessionId: () => "main-1",
+  });
+  const control = new ControlServer({
+    dataDir: tempRoot,
+    workspaceDir,
+    client,
+    taskStore,
+    scheduleStore,
+    workerMonitor: monitor,
+    getSettings: () => settings,
+    getMainSessionId: () => "main-1",
+    preCompactExtractor: async () => "- 关键决定：保留双通道鉴权",
+  });
+
+  const info = await control.start();
+  const controlPath = assistantControlFilePath(tempRoot);
+  check(
+    "assistant-control.json 写在工作区外且字段完整",
+    existsSync(controlPath) &&
+      !existsSync(join(workspaceDir, "assistant-control.json")) &&
+      readAssistantControlFile(tempRoot)?.port === info.port &&
+      readAssistantControlFile(tempRoot)?.token === info.token,
+  );
+
+  const post = (path, body, headers = {}) =>
+    fetch(`http://127.0.0.1:${info.port}${path}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${info.token}`,
+        ...headers,
+      },
+      body: JSON.stringify(body),
+    });
+
+  const noAuthRes = await fetch(`http://127.0.0.1:${info.port}/health`);
+  const csrfRes = await post("/hooks/context-memory", {}, { Origin: "https://evil.example" });
+  check(
+    "ControlServer 拒绝无 Token (401) 与带 Origin 跨站请求 (403)",
+    noAuthRes.status === 401 && csrfRes.status === 403,
+    `noAuth=${noAuthRes.status} csrf=${csrfRes.status}`,
+  );
+
+  // ask 模式跨轮次确认全链路
+  await post("/hooks/user-turn", { sessionId: "main-1", prompt: "帮我跑测试" });
+  const guard1 = await (await post("/hooks/tool-guard", { sessionId: "main-1", toolName: "bash", input: { command: "npm test" } })).json();
+  const guardSame = await (await post("/hooks/tool-guard", { sessionId: "main-1", toolName: "bash", input: { command: "npm test" } })).json();
+  await post("/hooks/user-turn", { sessionId: "main-1", prompt: `${ASSISTANT_CALLBACK_MARKER} worker update` });
+  const guardAfterCb = await (await post("/hooks/tool-guard", { sessionId: "main-1", toolName: "bash", input: { command: "npm test" } })).json();
+  await post("/hooks/user-turn", { sessionId: "main-1", prompt: "可以，执行吧" });
+  const guardNext = await (await post("/hooks/tool-guard", { sessionId: "main-1", toolName: "bash", input: { command: "npm test" } })).json();
+  check(
+    "ControlServer /hooks/tool-guard 完整实现 ask 跨轮次核销",
+    guard1.allow === false &&
+      guard1.terminate === true &&
+      guardSame.allow === false &&
+      guardSame.sameTurnBlocked === true &&
+      guardAfterCb.allow === false &&
+      guardNext.allow === true &&
+      guardNext.approved === true,
+    JSON.stringify({ guard1, guardSame, guardAfterCb, guardNext }),
+  );
+
+  // memory_* + scratchpad + context-memory + 压缩归档
+  await post("/tools/memory_write", { path: "MEMORY.md", content: "- 用户偏好：中文简洁回复", mode: "overwrite" });
+  await post("/tools/scratchpad", { action: "set", content: "- [x] 已完成\n- [ ] 待检查通知" });
+  const traverseRes = await (await post("/tools/memory_write", { path: "../.pi/APPEND_SYSTEM.md", content: "hack" })).json();
+  const memCtx = await (await post("/hooks/context-memory", { sessionId: "main-1" })).json();
+  const memSearch = await (await post("/tools/memory_search", { query: "中文简洁" })).json();
+  check(
+    "memory_write 拦截越界路径且 context-memory 正常瞬态注入",
+    traverseRes.ok === false &&
+      memCtx.text.includes("中文简洁回复") &&
+      memCtx.text.includes("待检查通知") &&
+      !memCtx.text.includes("已完成") &&
+      memSearch.text.includes("MEMORY.md"),
+    JSON.stringify({ traverseRes, memCtx, memSearch }),
+  );
+
+  taskStore.upsert({
+    id: "t-comp",
+    title: "重构登录",
+    goal: "g",
+    sessionId: "s-comp",
+    cwd: tempRoot,
+    groupKind: "general",
+    groupRoot: tempRoot,
+    status: "running",
+    autoTurns: 0,
+    maxAutoTurns: 5,
+    lastKnownLeafId: null,
+    assistantPromptHashes: [],
+    adoptedFromManual: false,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  });
+  await post("/hooks/before-compact", { sessionId: "main-1", text: "TODO: 确认双通道鉴权细节" });
+  await post("/hooks/after-compact", { sessionId: "main-1", summary: "本次会话已完成 Phase 2 设计" });
+  const d = new Date();
+  const dailyFile = join(
+    workspaceDir,
+    "memory",
+    "daily",
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}.md`,
+  );
+  const dailyText = readFileSync(dailyFile, "utf8");
+  check(
+    "压缩前后钩子写入 daily/ 日志且包含活跃托管任务快照",
+    dailyText.includes("保留双通道鉴权") &&
+      dailyText.includes("本次会话已完成 Phase 2 设计") &&
+      dailyText.includes("t-comp"),
+    dailyText,
+  );
+
+  // schedule_* 工具 CRUD
+  const sUpsert = await (await post("/tools/schedule_upsert", { id: "s1", name: "早报", cron: "0 9 * * *", prompt: "生成早报" })).json();
+  const sList = await (await post("/tools/schedule_list", {})).json();
+  const sDel = await (await post("/tools/schedule_delete", { id: "s1" })).json();
+  check(
+    "schedule_upsert / schedule_list / schedule_delete 正常协作",
+    sUpsert.ok && sList.text.includes("早报") && sDel.ok,
+  );
+
+  // GET /events SSE 无气泡回调通道（401 / 403 / 推送 / stop 立即释放）
+  const sseNoAuth = await fetch(`http://127.0.0.1:${info.port}/events?sessionId=main-1`);
+  const sseCsrf = await fetch(`http://127.0.0.1:${info.port}/events?sessionId=main-1`, {
+    headers: { Authorization: `Bearer ${info.token}`, Origin: "https://evil.example" },
+  });
+  const sseAbort = new AbortController();
+  const sseRes = await fetch(`http://127.0.0.1:${info.port}/events?sessionId=main-1`, {
+    headers: { Authorization: `Bearer ${info.token}` },
+    signal: sseAbort.signal,
+  });
+  const reader = sseRes.body.getReader();
+  const dec = new TextDecoder();
+  await reader.read(); // : connected
+  const pushed = control.pushSessionCallback("main-1", "后台回调内容");
+  const frameChunk = await reader.read();
+  const frameText = dec.decode(frameChunk.value);
+  sseAbort.abort();
+  check(
+    "GET /events SSE 校验鉴权/Origin 并成功推送 assistant_callback",
+    sseNoAuth.status === 401 &&
+      sseCsrf.status === 403 &&
+      sseRes.status === 200 &&
+      pushed === true &&
+      frameText.includes("event: assistant_callback") &&
+      frameText.includes("后台回调内容"),
+    JSON.stringify({ s1: sseNoAuth.status, s2: sseCsrf.status, pushed, frameText }),
+  );
+
+  // stop() 清理 assistant-control.json（即使曾连过 SSE 也能立即结束）
+  await control.stop();
+  monitor.dispose();
+  check("ControlServer.stop() 后立即删除 assistant-control.json", !existsSync(controlPath));
+} finally {
+  rmSync(tempRoot, { recursive: true, force: true });
+}
+
+if (failed) process.exit(1);
+console.log("助手存储与控制服务检查通过");

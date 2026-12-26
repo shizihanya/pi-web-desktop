@@ -28,8 +28,14 @@ export interface NotificationLifecycleDeps<TNotification extends ToastNotificati
   sendActivated(sender: object, id: string): void;
   shouldSuppress?(
     payload: NotificationToastPayload,
-    ctx: { sender: object; tabId: string | null; tabPath: string | null },
+    ctx: {
+      sender: object | null;
+      tabId: string | null;
+      tabPath: string | null;
+      sessionId: string | null;
+    },
   ): boolean;
+  isGlobalMuted?(): boolean;
   maxRecords?: number;
   log?(message: string): void;
 }
@@ -38,12 +44,36 @@ interface NotificationRecord<TNotification extends ToastNotificationLike> {
   id: string;
   /** 原始业务 tag；空字符串表示无 tag */
   tagKey: string;
-  sender: object;
+  sender: object | null;
   tabId: string | null;
   tabPath: string | null;
   notification: TNotification;
   activated: boolean;
   closed: boolean;
+}
+
+/**
+ * 优先从通知 payload.tag 解析目标 sessionId（如 pi-session-complete:<UUID>），
+ * 避免页签停留在会话 A 而漏判后台触发通知的会话 B；再回退到 tabPath 中的 ?session=。
+ */
+export function extractSessionIdFromNotification(
+  tag: string,
+  tabPath: string | null,
+): string | null {
+  if (typeof tag === "string" && tag.trim()) {
+    const match = /^(?:pi-session-[a-z-]+|assistant-worker):([^\s]+)$/.exec(tag.trim());
+    if (match && match[1]) return match[1];
+  }
+  if (typeof tabPath === "string" && tabPath.trim()) {
+    try {
+      const url = new URL(tabPath, "http://127.0.0.1");
+      const sid = url.searchParams.get("session")?.trim();
+      if (sid) return sid;
+    } catch {
+      // 忽略非法路径
+    }
+  }
+  return null;
 }
 
 function readPayload(raw: unknown): NotificationToastPayload | null {
@@ -137,22 +167,20 @@ export function createNotificationLifecycle<TNotification extends ToastNotificat
       const targetPath = record.tabPath ?? fallbackPath;
       if (targetPath) deps.activatePath?.(targetPath);
     }
-    deps.sendActivated(record.sender, id);
+    if (record.sender) {
+      deps.sendActivated(record.sender, id);
+    }
 
     removeRecord(id, true, true);
   };
 
-  const create = (sender: object, rawPayload: unknown): string | null => {
-    if (!deps.isSenderValid(sender)) return null;
-    const payload = readPayload(rawPayload);
-    if (!payload) return null;
-
-    const id = deps.createId();
-    const tabId = deps.findTabIdBySender(sender);
-    const tabPath = deps.findTabPathBySender?.(sender) ?? null;
-    if (deps.shouldSuppress?.(payload, { sender, tabId, tabPath })) {
-      return `suppressed:${id}`;
-    }
+  const registerAndShow = (
+    sender: object | null,
+    payload: NotificationToastPayload,
+    id: string,
+    tabId: string | null,
+    targetPath: string | null,
+  ): string => {
     const tagKey = payload.tag;
     const previousId = tagKey ? tagIds.get(tagKey) ?? null : null;
     // 同 tag 替换旧记录，但不主动 close 旧 Notification 对象：
@@ -166,7 +194,7 @@ export function createNotificationLifecycle<TNotification extends ToastNotificat
       removeRecord(oldestId, false, false);
     }
 
-    const toastXml = buildNotificationToastXml(payload, id, tabPath);
+    const toastXml = buildNotificationToastXml(payload, id, targetPath);
     const notification = deps.createNotification({
       toastXml,
       id: tagKey ? stableNotificationIdentity(tagKey) : notificationIdentity(id),
@@ -177,7 +205,7 @@ export function createNotificationLifecycle<TNotification extends ToastNotificat
       tagKey,
       sender,
       tabId,
-      tabPath,
+      tabPath: targetPath,
       notification,
       activated: false,
       closed: false,
@@ -202,6 +230,39 @@ export function createNotificationLifecycle<TNotification extends ToastNotificat
       debug(`toast 创建 ${id} tab=${tabId ?? "none"}`);
     }
     return id;
+  };
+
+  const create = (sender: object, rawPayload: unknown): string | null => {
+    if (!deps.isSenderValid(sender)) return null;
+    const payload = readPayload(rawPayload);
+    if (!payload) return null;
+
+    const id = deps.createId();
+    const tabId = deps.findTabIdBySender(sender);
+    const tabPath = deps.findTabPathBySender?.(sender) ?? null;
+    const sessionId = extractSessionIdFromNotification(payload.tag, tabPath);
+    const effectivePath = sessionId ? `/?session=${encodeURIComponent(sessionId)}` : tabPath;
+    if (deps.isGlobalMuted?.()) {
+      return `suppressed:${id}`;
+    }
+    if (deps.shouldSuppress?.(payload, { sender, tabId, tabPath, sessionId })) {
+      return `suppressed:${id}`;
+    }
+    return registerAndShow(sender, payload, id, tabId, effectivePath);
+  };
+
+  /** 主进程补发 Toast（用于未打开页签的后台高优 Worker 告警），复用同一套 tag 去重与全局静音 */
+  const emitSystemNotification = (
+    rawPayload: unknown,
+    targetPath: string | null = null,
+  ): string | null => {
+    const payload = readPayload(rawPayload);
+    if (!payload) return null;
+    const id = deps.createId();
+    if (deps.isGlobalMuted?.()) {
+      return `suppressed:${id}`;
+    }
+    return registerAndShow(null, payload, id, null, targetPath);
   };
 
   const close = (sender: object, id: unknown): void => {
@@ -229,6 +290,7 @@ export function createNotificationLifecycle<TNotification extends ToastNotificat
 
   return {
     create,
+    emitSystemNotification,
     close,
     activate: activateRecord,
     handleActivation,

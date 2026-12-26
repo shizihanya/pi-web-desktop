@@ -50,13 +50,23 @@ check(
 check("all 不写入持久化标记", !isPersistedNonDefaultScope({ mode: "all" }) && !isPersistedNonDefaultScope(undefined));
 check("current/folder 写入持久化标记", isPersistedNonDefaultScope({ mode: "current" }));
 check(
-  "locked 标志规范化与等价比较",
-  normalizeSidebarScope({ mode: "folder", folderKey: "w", folderRoot: "w", locked: true }).locked === true &&
+  "locked 标志与 extraRoots 规范化、等价比较与持久化剥离",
+  normalizeSidebarScope({ mode: "folder", folderKey: "w", folderRoot: "w", locked: true, extraRoots: ["D:\\Tasks\\", "d:/tasks"] }).locked === true &&
+    normalizeSidebarScope({ mode: "folder", folderKey: "w", folderRoot: "w", locked: true, extraRoots: ["D:\\Tasks\\", "d:/tasks"] }).extraRoots?.length === 1 &&
     !sameSidebarScope(
       { mode: "folder", folderKey: "w", folderRoot: "w", locked: true },
       { mode: "folder", folderKey: "w", folderRoot: "w" },
     ) &&
-    toPersistedSidebarScope({ mode: "folder", folderKey: "w", folderRoot: "w", locked: true })?.locked === undefined,
+    !sameSidebarScope(
+      { mode: "folder", folderKey: "w", folderRoot: "w", locked: true, extraRoots: ["D:\\Tasks"] },
+      { mode: "folder", folderKey: "w", folderRoot: "w", locked: true },
+    ) &&
+    sameSidebarScope(
+      { mode: "folder", folderKey: "w", folderRoot: "w", locked: true, extraRoots: ["D:\\Tasks\\"] },
+      { mode: "folder", folderKey: "w", folderRoot: "w", locked: true, extraRoots: ["d:/tasks"] },
+    ) &&
+    toPersistedSidebarScope({ mode: "folder", folderKey: "w", folderRoot: "w", locked: true, extraRoots: ["D:\\Tasks"] })?.locked === undefined &&
+    toPersistedSidebarScope({ mode: "folder", folderKey: "w", folderRoot: "w", locked: true, extraRoots: ["D:\\Tasks"] })?.extraRoots === undefined,
 );
 check(
   "excludedRoots 去重规范化、等价比较与 withExcludedRoots",

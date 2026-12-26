@@ -56,7 +56,7 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
     "delete": true
   };
 
-  var config = { mode: "all", folderKey: "", folderRoot: "", folderName: "", locked: false, excludedRoots: [] };
+  var config = { mode: "all", folderKey: "", folderRoot: "", folderName: "", locked: false, extraRoots: [], excludedRoots: [] };
   var epoch = 0;
   var catalogBySession = Object.create(null);
   var foldersByKey = Object.create(null);
@@ -139,7 +139,7 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
     return baseName(root || key);
   }
 
-  function matchesTarget(candKey, candRoot, target) {
+  function matchesPrimaryTarget(candKey, candRoot, target) {
     if (!target) return false;
     var tKey = typeof target.key === "string" ? target.key.trim() : "";
     var tRoot = normPath(target.root || tKey);
@@ -149,6 +149,22 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
     if (tRoot && cRoot && tRoot === cRoot) return true;
     if (tRoot && cKey && tRoot === normPath(cKey)) return true;
     if (tKey && cRoot && normPath(tKey) === cRoot) return true;
+    return false;
+  }
+
+  function matchesTarget(candKey, candRoot, target) {
+    if (!target) return false;
+    if (matchesPrimaryTarget(candKey, candRoot, target)) return true;
+    var cKey = typeof candKey === "string" ? candKey.trim() : "";
+    var cRoot = normPath(candRoot || "");
+    if (config.mode === "folder" && Array.isArray(config.extraRoots) && config.extraRoots.length > 0) {
+      for (var i = 0; i < config.extraRoots.length; i += 1) {
+        var ex = config.extraRoots[i];
+        var prefix = ex.charAt(ex.length - 1) === "/" ? ex : ex + "/";
+        if (cRoot && (cRoot === ex || cRoot.indexOf(prefix) === 0)) return true;
+        if (cKey && (cKey === ex || cKey.indexOf(prefix) === 0)) return true;
+      }
+    }
     return false;
   }
 
@@ -189,8 +205,9 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
     var target = resolveTarget();
     var targetSig = targetSignature(target);
     var lockSig = config.locked ? "1" : "0";
+    var extraSig = config.mode === "folder" && Array.isArray(config.extraRoots) ? config.extraRoots.join("|") : "";
     var exclSig = hasActiveExclusion() ? config.excludedRoots.join("|") : "";
-    return config.mode + "#" + targetSig + "#" + lockSig + "#" + exclSig;
+    return config.mode + "#" + targetSig + "#" + lockSig + "#" + extraSig + "#" + exclSig;
   }
 
   function resolveCurrentFolder() {
@@ -638,7 +655,8 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
         ".pi-desktop-scope-item.is-disabled:hover{background:transparent;}" +
         ".pi-desktop-scope-check{display:inline-flex;flex:none;width:14px;height:14px;align-items:center;justify-content:center;color:var(--accent);}" +
         ".pi-desktop-scope-item-name{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}" +
-        ".pi-desktop-scope-item-meta{flex:none;color:var(--text-dim);font-size:11px;font-variant-numeric:tabular-nums;max-width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}";
+        ".pi-desktop-scope-item-meta{flex:none;color:var(--text-dim);font-size:11px;font-variant-numeric:tabular-nums;max-width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}" +
+        '.pi-desktop-scope-locked .session-tree-row[data-row-key="footer-open"]{display:none !important;}';
       document.head.appendChild(style);
     } catch (e) {}
   }
@@ -669,6 +687,7 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
         scopeLabelEl.classList.toggle("is-latin", /^[\x20-\x7e]+$/.test(label));
       }
       var isLocked = config.locked === true;
+      syncLockedRootClass();
       if (scopeBtn.classList && typeof scopeBtn.classList.toggle === "function") {
         scopeBtn.classList.toggle("is-locked", isLocked);
       }
@@ -1258,6 +1277,31 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
       var sk = stateKeys[j];
       nextState[sk] = sk === "projects" ? nextProjects : state[sk];
     }
+    if (config.locked === true && config.mode === "folder") {
+      var seenKeys = Object.create(null);
+      var primaryKeys = [];
+      var secondaryKeys = [];
+      var pushOrderKey = function (rawKey) {
+        if (typeof rawKey !== "string" || !rawKey || seenKeys[rawKey]) return;
+        var root =
+          (foldersByKey[rawKey] && typeof foldersByKey[rawKey].root === "string" ? foldersByKey[rawKey].root : "") ||
+          (state.projects[rawKey] && typeof state.projects[rawKey].root === "string" ? state.projects[rawKey].root : "");
+        if (!matchesTarget(rawKey, root, target)) return;
+        seenKeys[rawKey] = true;
+        if (matchesPrimaryTarget(rawKey, root, target)) primaryKeys.push(rawKey);
+        else secondaryKeys.push(rawKey);
+      };
+      if (Array.isArray(state.projectOrder)) {
+        for (var o = 0; o < state.projectOrder.length; o += 1) pushOrderKey(state.projectOrder[o]);
+      }
+      var npKeys = Object.keys(nextProjects);
+      for (var p = 0; p < npKeys.length; p += 1) pushOrderKey(npKeys[p]);
+      var fbKeys = Object.keys(foldersByKey);
+      for (var f = 0; f < fbKeys.length; f += 1) pushOrderKey(fbKeys[f]);
+      if (primaryKeys.length > 0) {
+        nextState.projectOrder = primaryKeys.concat(secondaryKeys);
+      }
+    }
     return nextState;
   }
 
@@ -1299,6 +1343,31 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
     for (var j = 0; j < stateKeys.length; j += 1) {
       var sk = stateKeys[j];
       nextState[sk] = sk === "projects" ? nextProjects : state[sk];
+    }
+    if (config.locked === true && config.mode === "folder") {
+      var seenKeys = Object.create(null);
+      var primaryKeys = [];
+      var secondaryKeys = [];
+      var pushOrderKey = function (rawKey) {
+        if (typeof rawKey !== "string" || !rawKey || seenKeys[rawKey]) return;
+        var root =
+          (foldersByKey[rawKey] && typeof foldersByKey[rawKey].root === "string" ? foldersByKey[rawKey].root : "") ||
+          (state.projects[rawKey] && typeof state.projects[rawKey].root === "string" ? state.projects[rawKey].root : "");
+        if (!matchesTarget(rawKey, root, target)) return;
+        seenKeys[rawKey] = true;
+        if (matchesPrimaryTarget(rawKey, root, target)) primaryKeys.push(rawKey);
+        else secondaryKeys.push(rawKey);
+      };
+      if (Array.isArray(state.projectOrder)) {
+        for (var o = 0; o < state.projectOrder.length; o += 1) pushOrderKey(state.projectOrder[o]);
+      }
+      var npKeys = Object.keys(nextProjects);
+      for (var p = 0; p < npKeys.length; p += 1) pushOrderKey(npKeys[p]);
+      var fbKeys = Object.keys(foldersByKey);
+      for (var f = 0; f < fbKeys.length; f += 1) pushOrderKey(fbKeys[f]);
+      if (primaryKeys.length > 0) {
+        nextState.projectOrder = primaryKeys.concat(secondaryKeys);
+      }
     }
     return nextState;
   }
@@ -1420,20 +1489,34 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
     };
   }
 
+  function syncLockedRootClass() {
+    try {
+      if (
+        document &&
+        document.documentElement &&
+        document.documentElement.classList &&
+        typeof document.documentElement.classList.toggle === "function"
+      ) {
+        document.documentElement.classList.toggle("pi-desktop-scope-locked", config.locked === true);
+      }
+    } catch (e) {}
+  }
+
   function setConfig(next) {
     if (!next || typeof next !== "object") return JSON.stringify(readStateObject());
     var prevRuleSig = filterRuleSignature();
     if (next.mode === "current") {
-      config = { mode: "current", folderKey: "", folderRoot: "", folderName: "", locked: false, excludedRoots: [] };
+      config = { mode: "current", folderKey: "", folderRoot: "", folderName: "", locked: false, extraRoots: [], excludedRoots: [] };
     } else if (next.mode === "folder") {
       var fk = typeof next.folderKey === "string" ? next.folderKey.trim() : "";
       var fr = typeof next.folderRoot === "string" ? next.folderRoot.trim() : "";
       var fn = typeof next.folderName === "string" ? next.folderName.trim() : "";
       var lk = next.locked === true;
+      var er = normExcludedList(next.extraRoots);
       if (!fk && !fr) {
-        config = { mode: "all", folderKey: "", folderRoot: "", folderName: "", locked: false, excludedRoots: [] };
+        config = { mode: "all", folderKey: "", folderRoot: "", folderName: "", locked: false, extraRoots: [], excludedRoots: [] };
       } else {
-        config = { mode: "folder", folderKey: fk || fr, folderRoot: fr || fk, folderName: fn, locked: lk, excludedRoots: [] };
+        config = { mode: "folder", folderKey: fk || fr, folderRoot: fr || fk, folderName: fn, locked: lk, extraRoots: er, excludedRoots: [] };
       }
     } else {
       config = {
@@ -1442,9 +1525,11 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
         folderRoot: "",
         folderName: "",
         locked: false,
+        extraRoots: [],
         excludedRoots: normExcludedList(next.excludedRoots)
       };
     }
+    syncLockedRootClass();
     if (config.locked === true) closePopover();
     var nextTarget = resolveTarget();
     var nextTargetSig = targetSignature(nextTarget);
@@ -1724,6 +1809,7 @@ export function buildSetSidebarScopeScript(scope: SidebarScope): string {
           folderRoot: scope.folderRoot,
           folderName: scope.folderName ?? "",
           locked: scope.locked === true,
+          extraRoots: Array.isArray(scope.extraRoots) ? scope.extraRoots : [],
         }
       : scope.mode === "all"
         ? {
