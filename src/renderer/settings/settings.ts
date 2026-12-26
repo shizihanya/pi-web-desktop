@@ -1,8 +1,12 @@
 import type {
+  AssistantModelOption,
+  AssistantModelOverride,
+  AssistantPermissionMode,
   LanAddress,
   PiUpdateProgress,
   PiWebUpdateProgress,
   SettingsView,
+  WorkerNotifyMode,
 } from "../../shared/types";
 
 if (new URLSearchParams(location.search).get("titlebar") === "overlay") {
@@ -20,6 +24,24 @@ const alwaysOnTop = el<HTMLInputElement>("always-on-top");
 const launchAtLogin = el<HTMLInputElement>("launch-at-login");
 const loginRow = el<HTMLLabelElement>("login-row");
 const restoreTabs = el<HTMLInputElement>("restore-tabs");
+const notificationsEnabled = el<HTMLInputElement>("notifications-enabled");
+const assistantStatusBox = el<HTMLDivElement>("assistant-status-box");
+const assistantStatusText = el<HTMLSpanElement>("assistant-status-text");
+const assistantRetryTrust = el<HTMLButtonElement>("assistant-retry-trust");
+const assistantEnabledRow = el<HTMLLabelElement>("assistant-enabled-row");
+const assistantEnabled = el<HTMLInputElement>("assistant-enabled");
+const assistantDisplayName = el<HTMLInputElement>("assistant-display-name");
+const assistantModelMode = el<HTMLSelectElement>("assistant-model-mode");
+const assistantRefreshModels = el<HTMLButtonElement>("assistant-refresh-models");
+const assistantModelCustomRow = el<HTMLDivElement>("assistant-model-custom-row");
+const assistantModelSelect = el<HTMLSelectElement>("assistant-model-select");
+const assistantThinkingLevel = el<HTMLSelectElement>("assistant-thinking-level");
+const assistantModelsNote = el<HTMLElement>("assistant-models-note");
+const assistantPermissionMode = el<HTMLSelectElement>("assistant-permission-mode");
+const assistantWorkerNotify = el<HTMLSelectElement>("assistant-worker-notify");
+const assistantMaxAutoTurns = el<HTMLInputElement>("assistant-max-auto-turns");
+const assistantHideNormal = el<HTMLInputElement>("assistant-hide-normal");
+const assistantBuiltinMemory = el<HTMLInputElement>("assistant-builtin-memory");
 const port = el<HTMLInputElement>("port");
 const portNote = el<HTMLElement>("port-note");
 const piwebInfo = el<HTMLElement>("piweb-info");
@@ -51,6 +73,10 @@ let passwordTouched = false;
 let updateRunning = false;
 let piUpdateRunning = false;
 let lastExplicitStatus = false;
+let assistantModels: AssistantModelOption[] = [];
+let assistantModelsLoaded = false;
+let assistantModelsError: string | null = null;
+let assistantSavedModel: AssistantModelOverride | null = null;
 
 const PHASE_LABEL: Record<SettingsView["server"]["phase"], string> = {
   idle: "未启动",
@@ -95,6 +121,158 @@ function activateSection(id: string): void {
 
   for (const item of sections) item.hidden = item.id !== id;
   contentScroll.scrollTop = sectionScroll.get(id) ?? 0;
+
+  if (id === "section-assistant" && (!assistantModelsLoaded || assistantModelsError)) {
+    void refreshAssistantModels();
+  }
+}
+
+function modelKey(provider: string, modelId: string): string {
+  return `${provider}\0${modelId}`;
+}
+
+function readSelectedModel(): AssistantModelOverride | null {
+  if (assistantModelMode.value !== "custom") return null;
+  const raw = assistantModelSelect.value;
+  if (!raw) return null;
+  const sep = raw.indexOf("\0");
+  if (sep <= 0) return null;
+  const provider = raw.slice(0, sep);
+  const modelId = raw.slice(sep + 1);
+  if (!provider || !modelId) return null;
+  const thinkingLevel = assistantThinkingLevel.value.trim() || undefined;
+  return thinkingLevel ? { provider, modelId, thinkingLevel } : { provider, modelId };
+}
+
+function sameModel(a: AssistantModelOverride | null, b: AssistantModelOverride | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.provider === b.provider &&
+    a.modelId === b.modelId &&
+    (a.thinkingLevel ?? "") === (b.thinkingLevel ?? "")
+  );
+}
+
+function renderThinkingOptions(preferred?: string): void {
+  const raw = assistantModelSelect.value;
+  const sep = raw.indexOf("\0");
+  const matched =
+    sep > 0
+      ? assistantModels.find(
+          (item) => item.provider === raw.slice(0, sep) && item.modelId === raw.slice(sep + 1),
+        )
+      : undefined;
+  const levels = matched?.thinkingLevels ?? [];
+  assistantThinkingLevel.replaceChildren();
+
+  const autoOpt = document.createElement("option");
+  autoOpt.value = "";
+  autoOpt.textContent = "默认思考强度";
+  assistantThinkingLevel.append(autoOpt);
+
+  const seen = new Set<string>([""]);
+  for (const level of levels) {
+    if (seen.has(level)) continue;
+    seen.add(level);
+    const opt = document.createElement("option");
+    opt.value = level;
+    opt.textContent = level;
+    assistantThinkingLevel.append(opt);
+  }
+
+  if (preferred && !seen.has(preferred)) {
+    const fallback = document.createElement("option");
+    fallback.value = preferred;
+    fallback.textContent = `${preferred}（已保存）`;
+    assistantThinkingLevel.append(fallback);
+  }
+
+  assistantThinkingLevel.value = preferred ?? "";
+}
+
+function renderAssistantModelOptions(targetModel: AssistantModelOverride | null): void {
+  assistantModelSelect.replaceChildren();
+  const seen = new Set<string>();
+  for (const item of assistantModels) {
+    const key = modelKey(item.provider, item.modelId);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const opt = document.createElement("option");
+    opt.value = key;
+    opt.textContent = `${item.providerName} · ${item.name}`;
+    assistantModelSelect.append(opt);
+  }
+
+  // 离线或已移除模型时保留当前保存值，避免打开设置页误清空配置
+  if (targetModel) {
+    const savedKey = modelKey(targetModel.provider, targetModel.modelId);
+    if (!seen.has(savedKey)) {
+      const opt = document.createElement("option");
+      opt.value = savedKey;
+      opt.textContent = `${targetModel.provider} · ${targetModel.modelId}（已保存）`;
+      assistantModelSelect.append(opt);
+    }
+    assistantModelSelect.value = savedKey;
+  } else if (assistantModelSelect.options.length > 0 && !assistantModelSelect.value) {
+    assistantModelSelect.selectedIndex = 0;
+  }
+
+  if (assistantModelsError) {
+    assistantModelsNote.textContent = `模型列表暂不可用：${assistantModelsError}`;
+  } else if (assistantModels.length > 0) {
+    assistantModelsNote.textContent = `已加载 ${assistantModels.length} 个可用模型。`;
+  } else {
+    assistantModelsNote.textContent = assistantModelsLoaded ? "未发现可用模型。" : "点击「刷新」加载可用模型。";
+  }
+
+  renderThinkingOptions(targetModel?.thinkingLevel);
+}
+
+async function refreshAssistantModels(): Promise<void> {
+  assistantRefreshModels.disabled = true;
+  assistantModelsNote.textContent = "正在加载可用模型…";
+  const currentChoice = readSelectedModel() ?? assistantSavedModel;
+  try {
+    const catalog = await window.piWebSettings.listAssistantModels();
+    assistantModels = catalog.models;
+    assistantModelsError = catalog.error ?? null;
+    assistantModelsLoaded = true;
+  } catch (error) {
+    assistantModels = [];
+    assistantModelsError = String(error);
+    assistantModelsLoaded = true;
+  } finally {
+    assistantRefreshModels.disabled = false;
+    renderAssistantModelOptions(currentChoice);
+  }
+}
+
+function renderAssistantStatus(next: SettingsView): void {
+  const st = next.assistantStatus;
+  if (st.disabledByEnv) {
+    assistantStatusBox.hidden = false;
+    assistantStatusBox.className = "assistant-status is-warn";
+    assistantStatusText.textContent = st.reason ?? "已由环境变量 PI_WEB_DESKTOP_DISABLE_ASSISTANT=1 禁用";
+    assistantRetryTrust.hidden = true;
+    return;
+  }
+  if (st.degraded) {
+    assistantStatusBox.hidden = false;
+    assistantStatusBox.className = "assistant-status is-err";
+    assistantStatusText.textContent = st.reason ?? "助手处于降级状态，不影响普通聊天。";
+    assistantRetryTrust.hidden = false;
+    return;
+  }
+  if (next.assistant.enabled && st.ready && !st.workspaceTrusted) {
+    assistantStatusBox.hidden = false;
+    assistantStatusBox.className = "assistant-status is-warn";
+    assistantStatusText.textContent = "助手专属工作区尚未完成信任授权。";
+    assistantRetryTrust.hidden = false;
+    return;
+  }
+  assistantStatusBox.hidden = true;
+  assistantRetryTrust.hidden = true;
 }
 
 function setStatus(text: string, kind: "ok" | "err" | "" = "", explicit = true): void {
@@ -109,12 +287,26 @@ function syncDirtyState(): void {
     Number(port.value) !== view.port ||
     remoteEnabled.checked !== view.remoteAccessEnabled ||
     (passwordTouched && password.value.trim().length > 0);
+  const selectedModel = readSelectedModel();
+  const parsedTurns = Math.trunc(Number(assistantMaxAutoTurns.value));
+  const clampedTurns = Number.isFinite(parsedTurns)
+    ? Math.min(20, Math.max(1, parsedTurns))
+    : view.assistant.maxAutoTurns;
   const dirty =
     restartChanged ||
     (closeBehavior.value === "quit" ? "quit" : "tray") !== view.closeBehavior ||
     alwaysOnTop.checked !== view.alwaysOnTop ||
     launchAtLogin.checked !== view.launchAtLogin ||
-    restoreTabs.checked !== view.restoreTabs;
+    restoreTabs.checked !== view.restoreTabs ||
+    notificationsEnabled.checked !== view.notificationsEnabled ||
+    assistantEnabled.checked !== view.assistant.enabled ||
+    (assistantDisplayName.value.trim() || "助手") !== view.assistant.displayName ||
+    !sameModel(selectedModel, view.assistant.model) ||
+    assistantPermissionMode.value !== view.assistant.permissionMode ||
+    assistantWorkerNotify.value !== view.assistant.workerNotifyMode ||
+    clampedTurns !== view.assistant.maxAutoTurns ||
+    assistantHideNormal.checked !== view.assistant.hideAssistantInNormalTabs ||
+    assistantBuiltinMemory.checked !== view.assistant.builtinMemoryEnabled;
 
   saveButton.classList.toggle("primary", !restartChanged);
   saveRestartButton.classList.toggle("primary", restartChanged);
@@ -164,6 +356,21 @@ function render(next: SettingsView): void {
   alwaysOnTop.checked = next.alwaysOnTop;
   launchAtLogin.checked = next.launchAtLogin;
   restoreTabs.checked = next.restoreTabs;
+  notificationsEnabled.checked = next.notificationsEnabled;
+  assistantSavedModel = next.assistant.model ? { ...next.assistant.model } : null;
+  assistantEnabled.checked = next.assistant.enabled;
+  assistantEnabled.disabled = next.assistantStatus.disabledByEnv;
+  assistantEnabledRow.classList.toggle("disabled", next.assistantStatus.disabledByEnv);
+  assistantDisplayName.value = next.assistant.displayName;
+  assistantModelMode.value = next.assistant.model ? "custom" : "default";
+  assistantModelCustomRow.hidden = !next.assistant.model;
+  renderAssistantModelOptions(assistantSavedModel);
+  assistantPermissionMode.value = next.assistant.permissionMode;
+  assistantWorkerNotify.value = next.assistant.workerNotifyMode;
+  assistantMaxAutoTurns.value = String(next.assistant.maxAutoTurns);
+  assistantHideNormal.checked = next.assistant.hideAssistantInNormalTabs;
+  assistantBuiltinMemory.checked = next.assistant.builtinMemoryEnabled;
+  renderAssistantStatus(next);
   port.value = String(next.port);
   portNote.textContent = `端口被占用时会自动尝试 ${next.portFallbackRange[0]}–${next.portFallbackRange[1]}。`;
 
@@ -201,12 +408,36 @@ function render(next: SettingsView): void {
 
 function collect(): Parameters<typeof window.piWebSettings.save>[0] {
   const passwordValue = password.value.trim();
+  const displayName = assistantDisplayName.value.trim() || "助手";
+  const maxTurnsRaw = Math.trunc(Number(assistantMaxAutoTurns.value));
+  const maxAutoTurns = Number.isFinite(maxTurnsRaw)
+    ? Math.min(20, Math.max(1, maxTurnsRaw))
+    : 5;
+  const permissionMode: AssistantPermissionMode =
+    assistantPermissionMode.value === "auto" || assistantPermissionMode.value === "ask"
+      ? assistantPermissionMode.value
+      : "smart";
+  const workerNotifyMode: WorkerNotifyMode =
+    assistantWorkerNotify.value === "all-turns" || assistantWorkerNotify.value === "silent"
+      ? assistantWorkerNotify.value
+      : "alerts-only";
   return {
     port: Number(port.value),
     closeBehavior: closeBehavior.value === "quit" ? "quit" : "tray",
     alwaysOnTop: alwaysOnTop.checked,
     launchAtLogin: launchAtLogin.checked,
     restoreTabs: restoreTabs.checked,
+    notificationsEnabled: notificationsEnabled.checked,
+    assistant: {
+      enabled: assistantEnabled.checked,
+      displayName,
+      model: readSelectedModel(),
+      permissionMode,
+      workerNotifyMode,
+      maxAutoTurns,
+      hideAssistantInNormalTabs: assistantHideNormal.checked,
+      builtinMemoryEnabled: assistantBuiltinMemory.checked,
+    },
     remoteAccess: {
       enabled: remoteEnabled.checked,
       // 没动过密码输入框就不传，避免把已保存的密码清掉
@@ -364,15 +595,65 @@ async function main(): Promise<void> {
     syncDirtyState();
   });
 
-  for (const field of [closeBehavior, alwaysOnTop, launchAtLogin, restoreTabs, port]) {
+  for (const field of [
+    closeBehavior,
+    alwaysOnTop,
+    launchAtLogin,
+    restoreTabs,
+    notificationsEnabled,
+    assistantEnabled,
+    assistantPermissionMode,
+    assistantWorkerNotify,
+    assistantHideNormal,
+    assistantBuiltinMemory,
+    assistantThinkingLevel,
+    port,
+  ]) {
     field.addEventListener("change", () => {
       lastExplicitStatus = false;
       syncDirtyState();
     });
   }
-  port.addEventListener("input", () => {
+  for (const field of [port, assistantDisplayName, assistantMaxAutoTurns]) {
+    field.addEventListener("input", () => {
+      lastExplicitStatus = false;
+      syncDirtyState();
+    });
+  }
+  assistantModelMode.addEventListener("change", () => {
+    const custom = assistantModelMode.value === "custom";
+    assistantModelCustomRow.hidden = !custom;
+    if (custom && (!assistantModelsLoaded || assistantModelsError)) {
+      void refreshAssistantModels();
+    } else if (custom) {
+      renderAssistantModelOptions(readSelectedModel() ?? assistantSavedModel);
+    }
     lastExplicitStatus = false;
     syncDirtyState();
+  });
+  assistantModelSelect.addEventListener("change", () => {
+    renderThinkingOptions(undefined);
+    lastExplicitStatus = false;
+    syncDirtyState();
+  });
+  assistantRefreshModels.addEventListener("click", () => {
+    void refreshAssistantModels();
+  });
+  assistantRetryTrust.addEventListener("click", async () => {
+    assistantRetryTrust.disabled = true;
+    setStatus("正在重试助手工作区授权…");
+    try {
+      const next = await window.piWebSettings.retryAssistantTrust();
+      render(next);
+      setStatus(
+        next.assistantStatus.ready ? "助手工作区授权已完成。" : next.assistantStatus.reason ?? "授权仍未完成。",
+        next.assistantStatus.ready ? "ok" : "err",
+      );
+    } catch (error) {
+      setStatus(`重试授权失败：${String(error)}`, "err");
+    } finally {
+      assistantRetryTrust.disabled = false;
+    }
   });
 
   password.addEventListener("input", () => {

@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
 import type {
+  AssistantModelsCatalog,
   LanAddress,
   PiUpdateProgress,
   PiUpdateResult,
@@ -24,6 +25,8 @@ const CH = {
   piWebUpdateEvent: "settings:piweb-update-event",
   updatePi: "settings:pi-update",
   piUpdateEvent: "settings:pi-update-event",
+  listAssistantModels: "settings:assistant-models",
+  retryAssistantTrust: "settings:assistant-retry-trust",
 } as const;
 
 const api: SettingsApi = {
@@ -47,6 +50,10 @@ const api: SettingsApi = {
     ipcRenderer.on(CH.piUpdateEvent, listener);
     return () => ipcRenderer.removeListener(CH.piUpdateEvent, listener);
   },
+  listAssistantModels: () =>
+    ipcRenderer.invoke(CH.listAssistantModels) as Promise<AssistantModelsCatalog>,
+  retryAssistantTrust: () =>
+    ipcRenderer.invoke(CH.retryAssistantTrust) as Promise<SettingsView>,
 };
 
 contextBridge.exposeInMainWorld("piWebSettings", api);

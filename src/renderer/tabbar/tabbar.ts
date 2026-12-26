@@ -109,6 +109,16 @@ function createIcon(tab: TabInfo): HTMLElement {
     spinner.className = "spinner";
     return spinner;
   }
+  if (tab.kind === "assistant") {
+    const icon = document.createElement("span");
+    icon.className = "tab-icon tab-assistant-icon";
+    icon.setAttribute("aria-hidden", "true");
+    icon.innerHTML =
+      '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round">' +
+      '<path d="M8 2 9.6 6.4 14 8 9.6 9.6 8 14 6.4 9.6 2 8 6.4 6.4Z" />' +
+      "</svg>";
+    return icon;
+  }
   if (tab.favicon) {
     const img = document.createElement("img");
     img.className = "tab-icon";
@@ -140,16 +150,20 @@ function createCrashReload(tab: TabInfo): HTMLElement {
 }
 
 function createTabElement(tab: TabInfo, active: boolean, index: number): HTMLElement {
+  const isAssistant = tab.kind === "assistant";
   const el = document.createElement("div");
   el.className = "tab";
   // 单栏时没有任何额外标记，和分屏功能加入之前完全一致
   if (active) el.classList.add("active");
-  if (tab.pinned) el.classList.add("pinned");
+  if (isAssistant) el.classList.add("is-assistant");
+  if (tab.pinned && !isAssistant) el.classList.add("pinned");
   el.dataset.id = tab.id;
+  el.dataset.kind = tab.kind ?? "normal";
   el.dataset.index = String(index);
   el.dataset.pinned = String(tab.pinned);
   el.dataset.loading = String(tab.loading);
   el.dataset.favicon = tab.favicon ?? "";
+  el.dataset.iconKind = tab.kind ?? "normal";
   el.dataset.status = tab.status;
   el.dataset.crashed = String(Boolean(tab.crashed));
   el.dataset.crashReason = tab.crashReason ?? "";
@@ -216,10 +230,13 @@ function createTabElement(tab: TabInfo, active: boolean, index: number): HTMLEle
 }
 
 function patchTabElement(el: HTMLElement, tab: TabInfo, active: boolean, index: number): void {
+  const isAssistant = tab.kind === "assistant";
   el.classList.toggle("active", active);
-  el.classList.toggle("pinned", tab.pinned);
+  el.classList.toggle("is-assistant", isAssistant);
+  el.classList.toggle("pinned", tab.pinned && !isAssistant);
   el.classList.toggle("crashed", Boolean(tab.crashed));
   el.classList.remove("dragging");
+  el.dataset.kind = tab.kind ?? "normal";
   el.dataset.index = String(index);
   el.dataset.pinned = String(tab.pinned);
 
@@ -239,9 +256,14 @@ function patchTabElement(el: HTMLElement, tab: TabInfo, active: boolean, index: 
   if (titleEl && titleEl.textContent !== fullTitle) titleEl.textContent = fullTitle;
 
   const favicon = tab.favicon ?? "";
-  if (el.dataset.loading !== String(tab.loading) || el.dataset.favicon !== favicon) {
+  if (
+    el.dataset.loading !== String(tab.loading) ||
+    el.dataset.favicon !== favicon ||
+    el.dataset.iconKind !== (tab.kind ?? "normal")
+  ) {
     el.dataset.loading = String(tab.loading);
     el.dataset.favicon = favicon;
+    el.dataset.iconKind = tab.kind ?? "normal";
     const oldIcon = el.firstElementChild;
     if (oldIcon) oldIcon.replaceWith(createIcon(tab));
   }

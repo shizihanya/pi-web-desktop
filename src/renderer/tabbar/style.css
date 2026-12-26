@@ -246,6 +246,21 @@ body {
   display: none;
 }
 
+.tab.is-assistant {
+  min-width: 84px;
+  max-width: 156px;
+}
+
+.tab.is-assistant .tab-close {
+  display: none;
+}
+
+.tab-assistant-icon {
+  display: grid;
+  place-items: center;
+  color: var(--accent);
+}
+
 /* 关闭按钮恒占槽位：隐藏/显示只改透明度，Tab 宽度不跳动；
    20px 命中区比原来的 18px 更好点，仍不挤占标题 */
 .tab-close {

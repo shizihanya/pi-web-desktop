@@ -2,6 +2,8 @@ import { app, BrowserWindow, clipboard, ipcMain } from "electron";
 import { randomInt } from "node:crypto";
 import {
   SETTINGS_IPC,
+  type AssistantModelsCatalog,
+  type AssistantRuntimeStatus,
   type LanAddress,
   type PiUpdateProgress,
   type PiUpdateResult,
@@ -12,6 +14,8 @@ import {
   type SettingsPatch,
   type SettingsView,
 } from "../shared/types";
+import { assistantWorkspaceDir, isAssistantDisabledByEnv, normalizeAssistantSettings } from "./assistant/types";
+import type { AssistantService } from "./assistant/assistant-service";
 import { dataDir, loadSettings, saveSettings, type AppSettings } from "./settings";
 import {
   REMOTE_ACCESS_KEY,
@@ -50,10 +54,11 @@ const IDLE_STATE: ServerState = {
 
 export interface SettingsServiceDeps {
   getServer: () => ServerManager | null;
+  getAssistant?: () => AssistantService | null;
   /** 重启服务 + 重建窗口（端口/绑定/安装路径变化时） */
   restartAll: () => Promise<void>;
-  /** 立即生效的设置（托盘行为、窗口置顶等） */
-  onChange: (settings: AppSettings) => void;
+  /** 立即生效的设置（托盘行为、窗口置顶、助手热同步等） */
+  onChange: (settings: AppSettings, previous: AppSettings) => void | Promise<void>;
 }
 
 export class SettingsService {
@@ -83,6 +88,23 @@ export class SettingsService {
       resolved = server?.getInstall() ?? null;
     }
 
+    const assistant = this.deps.getAssistant?.() ?? null;
+    const disabledByEnv = isAssistantDisabledByEnv();
+    const assistantStatus: AssistantRuntimeStatus = assistant
+      ? assistant.status()
+      : {
+          enabled: false,
+          disabledByEnv,
+          ready: false,
+          degraded: false,
+          workspaceTrusted: false,
+          mainSessionId: null,
+          workspaceDir: assistantWorkspaceDir(dataDir()),
+          reason: disabledByEnv
+            ? "已由环境变量 PI_WEB_DESKTOP_DISABLE_ASSISTANT=1 禁用"
+            : null,
+        };
+
     return {
       port: settings.port,
       portFallbackRange: settings.portFallbackRange,
@@ -90,6 +112,9 @@ export class SettingsService {
       launchAtLogin: settings.launchAtLogin,
       restoreTabs: settings.restoreTabs,
       alwaysOnTop: settings.alwaysOnTop,
+      notificationsEnabled: settings.notificationsEnabled,
+      assistant: settings.assistant,
+      assistantStatus,
       remoteAccessEnabled: settings.remoteAccess.enabled,
       hasPassword: hasSecret(REMOTE_ACCESS_KEY),
       piWebScriptPath: settings.piWebScriptPath,
@@ -418,6 +443,10 @@ export class SettingsService {
       launchAtLogin: patch.launchAtLogin,
       restoreTabs: patch.restoreTabs,
       alwaysOnTop: patch.alwaysOnTop,
+      notificationsEnabled: patch.notificationsEnabled,
+      assistant: patch.assistant
+        ? normalizeAssistantSettings(patch.assistant, before.assistant)
+        : undefined,
       piWebScriptPath: patch.piWebScriptPath,
       nodePath: patch.nodePath,
       remoteAccess: {
@@ -435,7 +464,7 @@ export class SettingsService {
       next.piWebScriptPath !== before.piWebScriptPath ||
       next.nodePath !== before.nodePath;
 
-    this.deps.onChange(next);
+    await this.deps.onChange(next, before);
 
     if (needsRestart && restart) {
       await this.deps.restartAll();
@@ -487,6 +516,25 @@ export class SettingsService {
         }
       }),
     );
+    ipcMain.handle(SETTINGS_IPC.listAssistantModels, async (): Promise<AssistantModelsCatalog> => {
+      const assistant = this.deps.getAssistant?.();
+      if (!assistant) {
+        return {
+          models: [],
+          defaultModel: null,
+          defaultThinkingLevel: null,
+          error: "助手服务尚未初始化",
+        };
+      }
+      return assistant.listModels();
+    });
+    ipcMain.handle(SETTINGS_IPC.retryAssistantTrust, async () => {
+      const assistant = this.deps.getAssistant?.();
+      if (assistant) {
+        await assistant.retryTrust();
+      }
+      return this.view();
+    });
   }
 
   private failure(message: string): SaveResult {

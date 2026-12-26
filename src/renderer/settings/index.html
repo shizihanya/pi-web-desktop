@@ -37,6 +37,19 @@
 
           <button
             class="nav-item"
+            id="nav-assistant"
+            type="button"
+            data-target="section-assistant"
+            aria-controls="section-assistant"
+          >
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+              <path d="M8 2.2 9.5 6.5 13.8 8 9.5 9.5 8 13.8 6.5 9.5 2.2 8 6.5 6.5Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
+            </svg>
+            <span>助手</span>
+          </button>
+
+          <button
+            class="nav-item"
             id="nav-service"
             type="button"
             data-target="section-service"
@@ -112,6 +125,139 @@
                   <span class="setting-title">启动时恢复上次的页签</span>
                 </span>
               </label>
+
+              <label class="setting-row check">
+                <input type="checkbox" id="notifications-enabled" />
+                <span class="setting-label">
+                  <span class="setting-title">启用桌面系统通知</span>
+                  <span class="setting-desc">关闭后静音全部系统 Toast 弹窗，页签内状态提示点仍保留。</span>
+                </span>
+              </label>
+            </div>
+          </section>
+
+          <section
+            class="settings-section"
+            id="section-assistant"
+            role="tabpanel"
+            aria-labelledby="nav-assistant"
+            hidden
+          >
+            <header class="section-head">
+              <h2>助手</h2>
+              <p>可选的全局个人协调页签：专属工作区逻辑隔离，复用主服务模型与登录态，关闭后不影响普通会话。</p>
+            </header>
+
+            <div class="settings-list">
+              <div class="assistant-status" id="assistant-status-box" hidden>
+                <span class="assistant-status-text" id="assistant-status-text"></span>
+                <button type="button" class="copy" id="assistant-retry-trust" hidden>重试授权</button>
+              </div>
+
+              <label class="setting-row check" id="assistant-enabled-row">
+                <input type="checkbox" id="assistant-enabled" />
+                <span class="setting-label">
+                  <span class="setting-title">启用全局助手</span>
+                  <span class="setting-desc">开启后在页签栏最左侧挂载专属固定页签，并自动初始化与信任数据目录下的 assistant-workspace 专属目录。</span>
+                </span>
+              </label>
+
+              <div class="setting-group">
+                <div class="group-title">身份与模型</div>
+
+                <label class="setting-row">
+                  <span class="setting-label">
+                    <span class="setting-title">自定义称呼</span>
+                    <span class="setting-desc">锁定显示在固定页签标题，并同步到助手提示词身份。</span>
+                  </span>
+                  <span class="setting-control">
+                    <input type="text" id="assistant-display-name" maxlength="24" placeholder="助手" />
+                  </span>
+                </label>
+
+                <label class="setting-row">
+                  <span class="setting-label">
+                    <span class="setting-title">模型策略</span>
+                    <span class="setting-desc">直接复用 pi-web 已接入模型与 OAuth 登录态；修改后在主对话空闲时热生效。</span>
+                  </span>
+                  <span class="setting-control">
+                    <select id="assistant-model-mode">
+                      <option value="default">跟随 pi-web 默认</option>
+                      <option value="custom">指定模型</option>
+                    </select>
+                    <button type="button" class="copy" id="assistant-refresh-models">刷新</button>
+                  </span>
+                </label>
+
+                <div class="setting-row" id="assistant-model-custom-row" hidden>
+                  <span class="setting-label">
+                    <span class="setting-title">指定模型与思考强度</span>
+                    <span class="setting-desc" id="assistant-models-note"></span>
+                  </span>
+                  <span class="setting-control assistant-model-controls">
+                    <select id="assistant-model-select" aria-label="指定模型"></select>
+                    <select id="assistant-thinking-level" aria-label="思考强度"></select>
+                  </span>
+                </div>
+              </div>
+
+              <div class="setting-group">
+                <div class="group-title">行为与通知</div>
+
+                <label class="setting-row">
+                  <span class="setting-label">
+                    <span class="setting-title">权限模式</span>
+                    <span class="setting-desc">仅影响助手专属工作区，普通开发项目零加载。</span>
+                  </span>
+                  <span class="setting-control">
+                    <select id="assistant-permission-mode">
+                      <option value="smart">智能询问（默认）</option>
+                      <option value="auto">全自动</option>
+                      <option value="ask">每次确认</option>
+                    </select>
+                  </span>
+                </label>
+
+                <label class="setting-row">
+                  <span class="setting-label">
+                    <span class="setting-title">Worker 通知策略</span>
+                    <span class="setting-desc">控制在后续阶段由助手托管的 Worker 会话何时打扰你。</span>
+                  </span>
+                  <span class="setting-control">
+                    <select id="assistant-worker-notify">
+                      <option value="alerts-only">仅异常 / 需确认 / 上限 / 接管（推荐）</option>
+                      <option value="all-turns">每轮完成都通知</option>
+                      <option value="silent">完全静默（仅助手汇总）</option>
+                    </select>
+                  </span>
+                </label>
+
+                <label class="setting-row">
+                  <span class="setting-label">
+                    <span class="setting-title">自动续推轮次上限</span>
+                    <span class="setting-desc">单个托管任务连续自动推进的最大轮数（1–20）。</span>
+                  </span>
+                  <span class="setting-control">
+                    <input type="number" id="assistant-max-auto-turns" min="1" max="20" />
+                  </span>
+                </label>
+
+                <label class="setting-row check">
+                  <input type="checkbox" id="assistant-hide-normal" />
+                  <span class="setting-label">
+                    <span class="setting-title">在普通页签隐藏助手与通用任务目录</span>
+                    <span class="setting-desc">普通页签处于「显示所有组」时自动隐藏 assistant-workspace 与 assistant-tasks/general。</span>
+                  </span>
+                </label>
+
+                <label class="setting-row check">
+                  <input type="checkbox" id="assistant-builtin-memory" />
+                  <span class="setting-label">
+                    <span class="setting-title">启用内置分层记忆</span>
+                    <span class="setting-desc">关闭后方便在 assistant-workspace 下用 --local 社区插件替换。</span>
+                  </span>
+                </label>
+              </div>
             </div>
           </section>
 

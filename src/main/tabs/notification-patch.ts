@@ -188,6 +188,11 @@ export const WINDOWS_NOTIFICATION_PATCH = String.raw`(() => {
           if (typeof id !== "string" || !id) {
             return fallbackNotification(finalTitle, options);
           }
+          if (id.indexOf("suppressed:") === 0) {
+            this.__id = id;
+            this.__closed = true;
+            return;
+          }
 
           this.__id = id;
           var self = this;

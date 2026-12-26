@@ -15,6 +15,7 @@ import type {
   SidebarFolderInfo,
   SidebarScope,
   TabInfo,
+  TabKind,
   TabStatus,
   TabsSnapshot,
   ThemeSnapshot,
@@ -76,6 +77,7 @@ import {
   DEFAULT_SIDEBAR_SCOPE,
   normalizeSidebarScope,
   sameSidebarScope,
+  withExcludedRoots,
 } from "./sidebar-scope-model";
 import {
   INITIAL_TAB_LIFECYCLE,
@@ -95,9 +97,11 @@ import { toSafeExternalUrl } from "../external-url";
 import {
   canCloseTab,
   clampActiveIndex,
+  isAssistantTab,
   moveTargetIndex,
   pinnedReorderIndex,
   resolveInsertIndex as computeInsertIndex,
+  stripAssistantFromPersistedTabs,
   toPersistedTabs,
 } from "./tab-model";
 import { loadTabs, saveTabs, type PersistedTabs } from "./tab-persistence";
@@ -124,6 +128,7 @@ interface Tab {
   title: string;
   favicon: string | null;
   pinned: boolean;
+  kind: TabKind;
   loading: boolean;
 
   /* ---------------- 当前选中对话的状态 ---------------- */
@@ -146,6 +151,15 @@ interface Tab {
   currentFolder: SidebarFolderInfo | null;
 }
 
+export interface AssistantTabConfig {
+  enabled: boolean;
+  displayName: string;
+  mainSessionId: string | null;
+  workspaceDir: string;
+  hideAssistantInNormalTabs: boolean;
+  excludedRoots: string[];
+}
+
 export interface TabManagerOptions {
   win: BrowserWindow;
   /** 形如 http://127.0.0.1:30141 */
@@ -165,6 +179,10 @@ export interface TabManagerOptions {
   onTabClosed?: (tabId: string) => void;
   /** 页签切换 / 会话切换 / 分屏焦点变化；在 notify() 里触发，调用方自行去重 */
   onTabContextChanged?: () => void;
+  /** 全局助手（PLAN-05）：开启时挂载最左专属固定页签并应用侧栏隔离规则 */
+  assistant?: AssistantTabConfig;
+  /** 助手页签发出首轮消息落盘并切换至 ?session=<id> 时回调绑定主会话 */
+  onAssistantSessionBound?: (sessionId: string) => void;
 }
 
 /**
@@ -292,6 +310,7 @@ export class TabManager {
   private readonly notifications: NotificationBridge;
   private readonly themes: ThemeManager;
   private readonly sidebarScopes: SidebarScopeManager;
+  private assistantConfig: AssistantTabConfig;
 
   /* ---------------- 状态监控：TabStatusManager 负责共享快照 / 选源 / 计算 ---------------- */
   private readonly statuses: TabStatusManager;
@@ -346,6 +365,14 @@ export class TabManager {
     if (!this.themeProbeEnabled) {
       this.compat.set("themeProbe", { level: "disabled", reason: "主题探测已由环境变量关闭" });
     }
+    this.assistantConfig = options.assistant ?? {
+      enabled: false,
+      displayName: "助手",
+      mainSessionId: null,
+      workspaceDir: "",
+      hideAssistantInNormalTabs: true,
+      excludedRoots: [],
+    };
     this.sidebarScopes = new SidebarScopeManager({
       enabled: this.sidebarScopeEnabled,
       onCompatibility: (verdict) => this.compat.set("sidebarScope", verdict),
@@ -463,22 +490,174 @@ export class TabManager {
     this.compat.set("composer", verdict);
   }
 
+  /** 把全局助手的兼容性结论接回现有的 CompatibilityTracker */
+  setAssistantCompat(verdict: CompatVerdict): void {
+    this.compat.set("assistant", verdict);
+  }
+
+  private assistantLockedScope(): SidebarScope {
+    const dir = this.assistantConfig.workspaceDir;
+    return {
+      mode: "folder",
+      folderKey: dir,
+      folderRoot: dir,
+      folderName: this.assistantConfig.displayName,
+      locked: true,
+    };
+  }
+
+  private assistantTabPath(): string {
+    if (this.assistantConfig.mainSessionId) {
+      return `/?session=${encodeURIComponent(this.assistantConfig.mainSessionId)}`;
+    }
+    if (this.assistantConfig.workspaceDir) {
+      return `/?cwd=${encodeURIComponent(this.assistantConfig.workspaceDir)}`;
+    }
+    return "/";
+  }
+
+  private effectiveSidebarScope(tab: Tab): SidebarScope {
+    if (isAssistantTab(tab)) {
+      return this.assistantLockedScope();
+    }
+    if (
+      this.assistantConfig.enabled &&
+      this.assistantConfig.hideAssistantInNormalTabs &&
+      this.assistantConfig.excludedRoots.length > 0
+    ) {
+      return withExcludedRoots(tab.sidebarScope, this.assistantConfig.excludedRoots);
+    }
+    return tab.sidebarScope;
+  }
+
+  /** 运行时同步助手启停、自定义称呼、mainSessionId 与普通页签隐藏规则 */
+  syncAssistant(config: AssistantTabConfig): void {
+    if (this.destroyed) return;
+    const prev = this.assistantConfig;
+    this.assistantConfig = {
+      ...config,
+      excludedRoots: [...config.excludedRoots],
+    };
+
+    const existingIndex = this.tabs.findIndex((tab) => isAssistantTab(tab));
+    if (config.enabled) {
+      if (existingIndex < 0) {
+        const id = this.createTab(this.assistantTabPath(), {
+          activate: true,
+          pinned: true,
+          kind: "assistant",
+          title: config.displayName,
+          group: 0,
+        });
+        if (id) {
+          const group0 = this.groups[0];
+          if (group0) {
+            group0.tabIds = [id, ...group0.tabIds.filter((tid) => tid !== id)];
+          }
+          this.notify();
+        }
+      } else {
+        const assistantTab = this.tabs[existingIndex];
+        assistantTab.title = config.displayName;
+        assistantTab.pinned = true;
+        if (existingIndex !== 0) {
+          this.tabs.splice(existingIndex, 1);
+          this.tabs.unshift(assistantTab);
+          this.reorderGroupsByTabs();
+        }
+        const currentSessionKey = sessionKeyFromPath(assistantTab.path);
+        const onSessionUrl = currentSessionKey.startsWith("session:");
+        const mainCleared =
+          !config.mainSessionId && Boolean(prev.mainSessionId) && onSessionUrl;
+        const mainFirstReady =
+          Boolean(config.mainSessionId) && !onSessionUrl;
+        // 1. 主会话刚从失效/未落盘状态被清空 → 回到 ?cwd=<workspaceDir> 直接开新对话；
+        // 2. 主会话首次就绪且当前停留在 ?cwd= → 切到 ?session=<mainSessionId>；
+        // 3. 若主会话由 null 绑定而来且页签当前已在 ?session= 上，不触发多余 loadURL。
+        if ((mainCleared || mainFirstReady) && !assistantTab.view.webContents.isDestroyed()) {
+          const target = this.toAbsolute(this.assistantTabPath());
+          if (target) {
+            assistantTab.path = this.toRelative(target);
+            void assistantTab.view.webContents.loadURL(target);
+          }
+        }
+        if (this.sidebarScopeEnabled && !assistantTab.view.webContents.isDestroyed()) {
+          void this.sidebarScopes.applyScope(
+            assistantTab.id,
+            assistantTab.view.webContents,
+            this.effectiveSidebarScope(assistantTab),
+          );
+        }
+        this.notify();
+      }
+    } else if (existingIndex >= 0) {
+      // 关闭助手时内部销毁页签但不触发 onTabClosed，保留草稿并自动折叠分屏
+      this.disposeTab(this.tabs[existingIndex], existingIndex, { keepDrafts: true });
+    }
+
+    const normalFilterChanged =
+      prev.enabled !== config.enabled ||
+      prev.hideAssistantInNormalTabs !== config.hideAssistantInNormalTabs ||
+      prev.excludedRoots.join("|") !== config.excludedRoots.join("|");
+    if (normalFilterChanged && this.sidebarScopeEnabled) {
+      for (const tab of this.tabs) {
+        if (isAssistantTab(tab) || tab.sidebarScope.mode !== "all") continue;
+        if (tab.view.webContents.isDestroyed()) continue;
+        void this.sidebarScopes.applyScope(
+          tab.id,
+          tab.view.webContents,
+          this.effectiveSidebarScope(tab),
+        );
+      }
+    }
+  }
+
   async init(): Promise<void> {
-    const persisted = this.options.restoreTabs ? loadTabs(this.options.dataDir) : null;
+    const rawPersisted = this.options.restoreTabs ? loadTabs(this.options.dataDir) : null;
+    const persisted =
+      rawPersisted && !this.assistantConfig.enabled
+        ? stripAssistantFromPersistedTabs(rawPersisted)
+        : rawPersisted;
+
     if (persisted && persisted.tabs.length > 0) {
       for (const tab of persisted.tabs) {
-        this.createTab(tab.path, {
+        const isAssistant = isAssistantTab(tab);
+        const path = isAssistant
+          ? !this.assistantConfig.mainSessionId || !sessionKeyFromPath(tab.path).startsWith("session:")
+            ? this.assistantTabPath()
+            : tab.path
+          : tab.path;
+        this.createTab(path, {
           activate: false,
-          pinned: tab.pinned,
-          title: tab.title,
-          sidebarScope: tab.sidebarScope,
+          pinned: isAssistant ? true : tab.pinned,
+          kind: isAssistant ? "assistant" : "normal",
+          title: isAssistant ? this.assistantConfig.displayName : tab.title,
+          sidebarScope: isAssistant ? undefined : tab.sidebarScope,
         });
       }
       const index = clampActiveIndex(persisted.activeIndex, this.tabs.length);
       this.activate(this.tabs[index].id);
       this.restoreLayout(persisted, index);
-    } else {
+    } else if (!this.assistantConfig.enabled) {
       this.createTab("/");
+    }
+
+    if (this.assistantConfig.enabled) {
+      const hasAssistant = this.tabs.some((tab) => isAssistantTab(tab));
+      if (!hasAssistant) {
+        const id = this.createTab(this.assistantTabPath(), {
+          activate: this.tabs.length === 0,
+          pinned: true,
+          kind: "assistant",
+          title: this.assistantConfig.displayName,
+          group: 0,
+        });
+        if (id && this.groups[0]) {
+          this.groups[0].tabIds = [id, ...this.groups[0].tabIds.filter((tid) => tid !== id)];
+          if (this.tabs.length === 1) this.activate(id);
+          else this.notify();
+        }
+      }
     }
     // 主题：事件驱动（页面 observer → console 信号）+ 5s 低频兜底轮询
     if (this.themeProbeEnabled) this.themes.start();
@@ -578,6 +757,7 @@ export class TabManager {
     options: {
       activate?: boolean;
       pinned?: boolean;
+      kind?: TabKind;
       index?: number;
       title?: string;
       /** 指定归属窗格（默认当前焦点窗格） */
@@ -589,6 +769,10 @@ export class TabManager {
     if (this.destroyed) return null;
     const url = this.toAbsolute(input);
     if (!url) return null;
+
+    const kind: TabKind = options.kind === "assistant" ? "assistant" : "normal";
+    const assistant = kind === "assistant";
+    const pinned = assistant ? true : options.pinned === true;
 
     const view = new WebContentsView({
       webPreferences: {
@@ -610,9 +794,12 @@ export class TabManager {
       id: randomUUID(),
       view,
       path: this.toRelative(url),
-      title: options.title?.trim() || "新页签",
+      title: assistant
+        ? this.assistantConfig.displayName
+        : options.title?.trim() || "新页签",
       favicon: null,
-      pinned: options.pinned === true,
+      pinned,
+      kind,
       loading: true,
       status: "idle",
       sessionId: null,
@@ -621,7 +808,9 @@ export class TabManager {
       pendingUnreadAt: null,
       seenUnreadAt: null,
       lifecycle: { ...INITIAL_TAB_LIFECYCLE },
-      sidebarScope: normalizeSidebarScope(options.sidebarScope ?? DEFAULT_SIDEBAR_SCOPE),
+      sidebarScope: assistant
+        ? this.assistantLockedScope()
+        : normalizeSidebarScope(options.sidebarScope ?? DEFAULT_SIDEBAR_SCOPE),
       currentFolder: null,
     };
 
@@ -654,7 +843,7 @@ export class TabManager {
     this.notifications.attach(wc);
     if (this.themeProbeEnabled) this.themes.attach(wc);
     if (this.sidebarScopeEnabled) {
-      this.sidebarScopes.attach(tab.id, wc, () => tab.sidebarScope);
+      this.sidebarScopes.attach(tab.id, wc, () => this.effectiveSidebarScope(tab));
     }
 
     // pi-web 的「在新标签页打开」/导出等都会走 window.open —— 这里接管成 App 内页签
@@ -675,6 +864,8 @@ export class TabManager {
     });
 
     wc.on("page-title-updated", (_event, title) => {
+      // 助手固定页签标题锁定为自定义称呼，不被网页 document.title（如切旁聊）覆盖
+      if (isAssistantTab(tab)) return;
       tab.title = cleanTitle(title) || tab.title;
       this.notify();
     });
@@ -712,7 +903,9 @@ export class TabManager {
         // realm 已重建：dom-ready / did-finish-load 会重装状态探测、通知、主题 observer，
         // 状态请求源下一轮重新选，服务本身不受影响。
         tab.loading = false;
-        tab.title = cleanTitle(wc.getTitle()) || "新页签";
+        tab.title = isAssistantTab(tab)
+          ? this.assistantConfig.displayName
+          : cleanTitle(wc.getTitle()) || "新页签";
         this.statuses.noteSourceClosed(tab.id);
         this.options.onDebug?.(`[lifecycle] 页面已恢复：${tab.path}`);
       }
@@ -750,7 +943,7 @@ export class TabManager {
     this.options.win.contentView.addChildView(view);
     view.setVisible(false);
 
-    const insertAt = computeInsertIndex(this.tabs, options.index, tab.pinned);
+    const insertAt = computeInsertIndex(this.tabs, options.index, tab.pinned, tab.kind);
     this.tabs.splice(insertAt, 0, tab);
     // 新页签属于一个窗格（默认当前焦点窗格），并排在该窗格页签条末尾
     const groupIndex = Math.min(
@@ -767,17 +960,17 @@ export class TabManager {
     return tab.id;
   }
 
-  /** 关闭页签；固定页签默认不允许关闭（需 force，比如右键菜单显式选择） */
+  /** 关闭页签；助手页签禁止关闭，普通固定页签需 force（比如右键菜单显式选择） */
   closeTab(id: string, force = false): void {
     const index = this.tabs.findIndex((tab) => tab.id === id);
     if (index < 0) return;
-    if (!canCloseTab(this.tabs[index].pinned, force)) return;
+    if (!canCloseTab(this.tabs[index].pinned, force, this.tabs[index].kind)) return;
     this.disposeTab(this.tabs[index], index);
   }
 
   closeOthers(id: string): void {
     for (const tab of [...this.tabs]) {
-      if (tab.id !== id && !tab.pinned) this.closeTab(tab.id);
+      if (tab.id !== id && !tab.pinned && !isAssistantTab(tab)) this.closeTab(tab.id);
     }
   }
 
@@ -785,7 +978,7 @@ export class TabManager {
     const index = this.tabs.findIndex((tab) => tab.id === id);
     if (index < 0) return;
     for (const tab of this.tabs.slice(index + 1)) {
-      if (!tab.pinned) this.closeTab(tab.id);
+      if (!tab.pinned && !isAssistantTab(tab)) this.closeTab(tab.id);
     }
   }
 
@@ -1283,6 +1476,7 @@ export class TabManager {
     const index = this.tabs.findIndex((tab) => tab.id === id);
     if (index < 0) return;
     const tab = this.tabs[index];
+    if (isAssistantTab(tab)) return;
     if (tab.pinned === pinned) return;
     this.tabs.splice(index, 1);
     tab.pinned = pinned;
@@ -1378,45 +1572,59 @@ export class TabManager {
         }),
       });
     }
+    const assistant = isAssistantTab(currentTab);
     const scopeItems = this.buildScopeMenuItems(currentTab);
-    const menu = Menu.buildFromTemplate([
-      { label: currentTab.pinned ? "取消固定" : "固定页签", click: () => this.setPinned(id, !currentTab.pinned) },
-      { type: "separator" },
-      ...splitItems,
-      ...(this.sidebarScopeEnabled
-        ? ([
-            { type: "separator" as const },
-            { label: "左侧分组显示范围", submenu: scopeItems },
-          ] as MenuItemConstructorOptions[])
-        : []),
+    const template: MenuItemConstructorOptions[] = [];
+    if (!assistant) {
+      template.push(
+        { label: currentTab.pinned ? "取消固定" : "固定页签", click: () => this.setPinned(id, !currentTab.pinned) },
+        { type: "separator" },
+      );
+    }
+    template.push(...splitItems);
+    if (this.sidebarScopeEnabled && !assistant) {
+      template.push(
+        { type: "separator" as const },
+        { label: "左侧分组显示范围", submenu: scopeItems },
+      );
+    }
+    template.push(
       { type: "separator" },
       {
         label: isCrashed(currentTab.lifecycle) ? "重新加载崩溃页面" : "重新加载",
         click: () => void this.reloadCrashed(id),
       },
       { label: "复制会话链接", click: () => clipboard.writeText(this.absoluteLink(currentTab.path)) },
-      { label: "在新页签打开", click: () => this.duplicateTab(id) },
-      { type: "separator" },
-      { label: "关闭页签", click: () => this.closeTab(id, true) },
+    );
+    if (!assistant) {
+      template.push(
+        { label: "在新页签打开", click: () => this.duplicateTab(id) },
+        { type: "separator" },
+        { label: "关闭页签", click: () => this.closeTab(id, true) },
+      );
+    } else {
+      template.push({ type: "separator" });
+    }
+    template.push(
       { label: "关闭其他页签", click: () => this.closeOthers(id) },
       { label: "关闭右侧页签", click: () => this.closeRight(id) },
-    ]);
-    menu.popup({ window: this.options.win, x: Math.round(x), y: Math.round(y) });
+    );
+    Menu.buildFromTemplate(template).popup({ window: this.options.win, x: Math.round(x), y: Math.round(y) });
   }
 
   /* ------------------------- 左侧对话分组筛选（PLAN-04） ------------------------- */
 
   async setSidebarScope(id: string, rawScope: SidebarScope): Promise<void> {
     const tab = this.tabs.find((item) => item.id === id);
-    if (!tab || !this.sidebarScopeEnabled) return;
+    if (!tab || !this.sidebarScopeEnabled || isAssistantTab(tab)) return;
     const next = normalizeSidebarScope(rawScope);
     if (sameSidebarScope(tab.sidebarScope, next)) {
-      await this.sidebarScopes.applyScope(tab.id, tab.view.webContents, next);
+      await this.sidebarScopes.applyScope(tab.id, tab.view.webContents, this.effectiveSidebarScope(tab));
       return;
     }
     tab.sidebarScope = next;
     this.scheduleSave();
-    await this.sidebarScopes.applyScope(tab.id, tab.view.webContents, next);
+    await this.sidebarScopes.applyScope(tab.id, tab.view.webContents, this.effectiveSidebarScope(tab));
   }
 
   async toggleSidebarScope(id?: string): Promise<void> {
@@ -1424,7 +1632,7 @@ export class TabManager {
     const targetId = id && this.tabs.some((item) => item.id === id) ? id : this.activeId;
     if (!targetId) return;
     const tab = this.tabs.find((item) => item.id === targetId);
-    if (!tab) return;
+    if (!tab || isAssistantTab(tab)) return;
     const next: SidebarScope =
       tab.sidebarScope.mode === "all" ? { mode: "current" } : { mode: "all" };
     await this.setSidebarScope(tab.id, next);
@@ -1503,10 +1711,16 @@ export class TabManager {
 
   /* ----------------------------- 内部 ----------------------------- */
 
-  private disposeTab(tab: Tab, index: number, options: { keepWindow?: boolean } = {}): void {
+  private disposeTab(
+    tab: Tab,
+    index: number,
+    options: { keepWindow?: boolean; keepDrafts?: boolean } = {},
+  ): void {
     // destroy()/回到启动页会带 keepWindow:true 逐个销毁视图，那不是「用户关页签」，
     // 绝不能清掉草稿，否则应用重启恢复就永远拿不到数据。
-    if (!options.keepWindow) this.options.onTabClosed?.(tab.id);
+    if (!options.keepDrafts) {
+      if (!options.keepWindow) this.options.onTabClosed?.(tab.id);
+    }
     this.tabs.splice(index, 1);
     this.lastViewBounds.delete(tab.id);
     tab.lifecycle = markDestroyed(tab.lifecycle);
@@ -1736,6 +1950,15 @@ export class TabManager {
     const current = tab.view.webContents.getURL();
     if (!current) return;
     tab.path = this.toRelative(current);
+    if (isAssistantTab(tab) && !this.assistantConfig.mainSessionId) {
+      const key = sessionKeyFromPath(tab.path);
+      if (key.startsWith("session:")) {
+        const boundId = key.slice("session:".length).trim();
+        if (boundId) {
+          this.options.onAssistantSessionBound?.(boundId);
+        }
+      }
+    }
   }
 
   private toInfo(tab: Tab): TabInfo {
@@ -1748,6 +1971,7 @@ export class TabManager {
       status: tab.status,
       crashed: isCrashed(tab.lifecycle),
       crashReason: tab.lifecycle.crashReason,
+      ...(isAssistantTab(tab) ? { kind: "assistant" as const } : {}),
     };
   }
 

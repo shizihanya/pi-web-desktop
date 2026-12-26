@@ -10,6 +10,7 @@
 import {
   CompatibilityTracker,
   aggregateSidebarScopeVerdicts,
+  evaluateAssistant,
   evaluateComposer,
   evaluateNotificationPatch,
   evaluateSidebarScope,
@@ -269,6 +270,15 @@ verdict(
   "degraded",
 );
 
+/* ------------------------- assistantCompatible ------------------------- */
+verdict("助手：环境变量禁用 → disabled", evaluateAssistant({ disabledByEnv: true }, { enabled: true }), "disabled");
+verdict("助手：开关关闭 → disabled", evaluateAssistant(null, { enabled: false }), "disabled");
+verdict("助手：等待初始化 → unverified", evaluateAssistant(null, { enabled: true }), "unverified");
+verdict("助手：鉴权异常 → degraded", evaluateAssistant({ authError: true, reason: "401" }, { enabled: true }), "degraded");
+verdict("助手：降级态 → degraded", evaluateAssistant({ degraded: true, reason: "busy" }, { enabled: true }), "degraded");
+verdict("助手：已就绪但未信任 → degraded", evaluateAssistant({ ready: true, workspaceTrusted: false }, { enabled: true }), "degraded");
+verdict("助手：已就绪且受信任 → compatible", evaluateAssistant({ ready: true, workspaceTrusted: true }, { enabled: true }), "compatible");
+
 /* ------------------------- 独立报告 / 去重 ------------------------- */
 const changes = [];
 const tracker = new CompatibilityTracker({
@@ -286,7 +296,8 @@ check(
     report.features.themeProbe.level === "degraded" &&
     report.features.notification.level === "disabled" &&
     report.features.composer.level === "unverified" &&
-    report.features.sidebarScope.level === "unverified",
+    report.features.sidebarScope.level === "unverified" &&
+    report.features.assistant.level === "disabled",
   JSON.stringify(report.features),
 );
 check("版本号只记录、不参与判定", report.piWebVersion === "0.17.0");
@@ -294,7 +305,7 @@ const before = changes.length;
 tracker.set("statusProbe", evaluateStatusProbe(snap(), session()));
 check(
   "结论未变化时不重复回调（避免刷日志）",
-  initial === 5 && changes.length === before,
+  initial === 6 && changes.length === before,
   `initial=${initial} before=${before} after=${changes.length}`,
 );
 

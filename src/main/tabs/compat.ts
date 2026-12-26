@@ -24,7 +24,8 @@ export type FeatureId =
   | "themeProbe"
   | "notification"
   | "composer"
-  | "sidebarScope";
+  | "sidebarScope"
+  | "assistant";
 
 /** compatible=契约校验通过；degraded=降级到兜底；unverified=还没有依据；disabled=该增强关闭 */
 export type CompatLevel = "compatible" | "degraded" | "unverified" | "disabled";
@@ -92,6 +93,16 @@ export interface SidebarScopeBridgeLike {
   unreadGuard?: boolean;
   channelGuard?: boolean;
   error?: string | null;
+}
+
+/** 全局助手 Assistant（PLAN-05）的兼容性与运行时状态 */
+export interface AssistantCompatLike {
+  disabledByEnv?: boolean;
+  ready?: boolean;
+  degraded?: boolean;
+  workspaceTrusted?: boolean;
+  authError?: boolean;
+  reason?: string | null;
 }
 
 /** 主题同步依赖的 CSS 变量（少于 3 个就认为没读到真实主题） */
@@ -291,6 +302,59 @@ export function aggregateSidebarScopeVerdicts(
   return { level: "unverified", reason: verdicts[0].reason };
 }
 
+/** 全局助手 Assistant（PLAN-05）独立兼容性评估 */
+export function evaluateAssistant(
+  input: AssistantCompatLike | null,
+  options: { enabled: boolean } = { enabled: true },
+): CompatVerdict {
+  if (input?.disabledByEnv) {
+    return {
+      level: "disabled",
+      reason: "全局助手已由环境变量 PI_WEB_DESKTOP_DISABLE_ASSISTANT=1 禁用",
+    };
+  }
+  if (!options.enabled) {
+    return {
+      level: "disabled",
+      reason: "全局助手未启用，普通页签与原生功能不受影响",
+    };
+  }
+  if (!input) {
+    return {
+      level: "unverified",
+      reason: "等待全局助手初始化",
+    };
+  }
+  if (input.authError) {
+    return {
+      level: "degraded",
+      reason: input.reason || "pi-web 鉴权失败（401/429），已熔断后台请求",
+    };
+  }
+  if (input.degraded) {
+    return {
+      level: "degraded",
+      reason: input.reason || "全局助手处于降级状态，不影响原生聊天",
+    };
+  }
+  if (input.ready && input.workspaceTrusted === false) {
+    return {
+      level: "degraded",
+      reason: input.reason || "助手工作区尚未信任，请在设置页重试授权",
+    };
+  }
+  if (input.ready) {
+    return {
+      level: "compatible",
+      reason: input.reason || "助手专属工作区已受信任，主会话就绪并开启自动压缩",
+    };
+  }
+  return {
+    level: "unverified",
+    reason: input.reason || "等待全局助手初始化",
+  };
+}
+
 /** 主进程里的轻量记录器：只在结论变化时回调，避免刷日志 */
 export class CompatibilityTracker {
   private readonly features = new Map<FeatureId, FeatureCompatibility>();
@@ -309,6 +373,7 @@ export class CompatibilityTracker {
     this.set("themeProbe", { level: "unverified", reason: "等待首次主题探测" });
     this.set("notification", { level: "unverified", reason: "等待页面注入检测" });
     this.set("sidebarScope", evaluateSidebarScope(null));
+    this.set("assistant", evaluateAssistant(null, { enabled: false }));
   }
 
   set(feature: FeatureId, verdict: CompatVerdict): void {

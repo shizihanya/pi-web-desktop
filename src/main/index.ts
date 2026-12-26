@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, nativeTheme, shell } from "electron";
+import { app, BrowserWindow, dialog, nativeTheme, session, shell } from "electron";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { trayIconPath, windowIconPath } from "./assets";
@@ -18,7 +18,10 @@ import { ServerManager } from "./server/server-manager";
 import { dataDir, loadSettings, logFilePath, type AppSettings } from "./settings";
 import { SettingsService } from "./settings-service";
 import { openSettingsWindow } from "./settings-window";
-import { TabManager } from "./tabs/tab-manager";
+import { TabManager, type AssistantTabConfig } from "./tabs/tab-manager";
+import { AssistantService } from "./assistant/assistant-service";
+import { PiWebClient } from "./assistant/pi-web-client";
+import { assistantExcludedRoots, assistantWorkspaceDir, isAssistantDisabledByEnv } from "./assistant/types";
 import {
   findNotificationSenderTabId,
   isNotificationClickSender,
@@ -64,6 +67,8 @@ let mainWindow: BrowserWindow | null = null;
 let mainWindowActivated = false;
 let manager: ServerManager | null = null;
 let tabs: TabManager | null = null;
+let piWebClient: PiWebClient | null = null;
+let assistantService: AssistantService | null = null;
 /** 桌面增强：独立输入工作区（与 TabManager 解耦，服务重启重建页签时保留草稿） */
 let draftWorkspace: DraftWorkspace | null = null;
 let tray: AppTray | null = null;
@@ -110,8 +115,39 @@ async function boot(): Promise<void> {
   manager.log(`[icon] 窗口图标：${windowIconPath() ?? "未找到（会回落到 electron 默认图标）"}`);
   manager.log(`[icon] 托盘图标：${trayIconPath() ?? "未找到"}`);
 
+  piWebClient = new PiWebClient({
+    getBaseUrl: () => manager?.getState().url ?? null,
+    getSessionCookie: async () => {
+      const baseUrl = manager?.getState().url;
+      if (!baseUrl) return null;
+      try {
+        const cookies = await session.fromPartition("persist:piweb").cookies.get({
+          url: baseUrl,
+          name: "pi_web_session",
+        });
+        return cookies[0]?.value ?? null;
+      } catch {
+        return null;
+      }
+    },
+    getPassword: () => readSecret(REMOTE_ACCESS_KEY),
+    onAuthCircuitOpen: (status, reason) => {
+      manager?.log(`[assistant] 鉴权熔断（HTTP ${status}）：${reason}`);
+    },
+  });
+
+  assistantService = new AssistantService({
+    dataDir: dataDir(),
+    client: piWebClient,
+    getSettings: () => loadSettings().assistant,
+    onStatusChange: () => syncAssistantToTabs(),
+    onCompat: (verdict) => tabs?.setAssistantCompat(verdict),
+    onLog: (message) => manager?.log(message),
+  });
+
   settingsService = new SettingsService({
     getServer: () => manager,
+    getAssistant: () => assistantService,
     restartAll,
     onChange: applyRuntimeSettings,
   });
@@ -146,6 +182,7 @@ async function boot(): Promise<void> {
       showWindow: () => showMainWindowIfPossible(),
       activateTab: (tabId) => tabs?.activate(tabId),
       activatePath: (path) => activateNotificationPath(path),
+      isNotificationsEnabled: () => loadSettings().notificationsEnabled,
       log: (message) => manager?.log(message),
     });
   }
@@ -225,10 +262,14 @@ async function boot(): Promise<void> {
     if (state.phase === "ready" && state.url) {
       if (lastReadyUrl && state.url !== lastReadyUrl) {
         manager?.log(`[ui] 服务地址变化 ${lastReadyUrl} → ${state.url}，重建窗口`);
+        piWebClient?.resetAuthCircuit();
         void showMainWindow(state.url);
       } else if (lastReadyUrl === state.url) {
         // 服务断过又恢复了（例如外部实例被关、我们接管重拉）：把页签刷一遍
         tabs?.reloadAll();
+        if (assistantService?.isEffectivelyEnabled()) {
+          void assistantService.ensureReady().then(() => syncAssistantToTabs());
+        }
       }
       lastReadyUrl = state.url;
       return;
@@ -445,6 +486,7 @@ async function showMainWindow(baseUrl: string): Promise<void> {
     manager?.log(`[ui] 服务地址变化 → ${baseUrl}，重建页签`);
     // 旧 WebContents 的增强监听在这里清；onTabsReplaced() 不再 detach，
     // 否则会把新 TabManager.init() 刚注册的 dom-ready 监听一起摘掉（只读探针无法重装）
+    piWebClient?.resetAuthCircuit();
     draftWorkspace?.detachAll();
     tabs?.destroy();
     tabs = null;
@@ -454,6 +496,14 @@ async function showMainWindow(baseUrl: string): Promise<void> {
   const win = ensureMainWindow();
   const settings = loadSettings();
   const appDataDir = dataDir();
+  if (assistantService?.isEffectivelyEnabled()) {
+    await Promise.race([
+      assistantService.ensureReady(),
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, 5_000).unref?.();
+      }),
+    ]);
+  }
   // 冷启动首帧就用上次缓存的主题色（没有缓存才退回系统明暗），不再闪一下浅色
   const cachedTheme = loadTheme(appDataDir);
 
@@ -466,6 +516,10 @@ async function showMainWindow(baseUrl: string): Promise<void> {
     onDebug: (message) => manager?.log(message),
     customTitleBar: customTitleBarEnabled(),
     initialTheme: cachedTheme,
+    assistant: assistantTabConfig(),
+    onAssistantSessionBound: (sessionId) => {
+      void assistantService?.bindMainSession(sessionId);
+    },
     onTabCreated: (_tabId, wc) => draftWorkspace?.attach(wc as unknown as DraftContents),
     onTabClosed: (tabId) => {
       draftWorkspace?.onTabClosed(tabId);
@@ -473,6 +527,9 @@ async function showMainWindow(baseUrl: string): Promise<void> {
     },
     onTabContextChanged: () => draftWorkspace?.refreshContext(),
   });
+  if (assistantService) {
+    tabs.setAssistantCompat(assistantService.compatVerdict());
+  }
 
   // 先让页签视图开始加载 pi-web，再把窗口自身的页面从启动页换成页签栏：
   // 同一个窗口、同一个任务栏图标，只是内容原地切换
@@ -673,8 +730,41 @@ async function restartAll(): Promise<void> {
   else showBootPage();
 }
 
-function applyRuntimeSettings(settings: AppSettings): void {
+function assistantTabConfig(): AssistantTabConfig {
+  const settings = loadSettings().assistant;
+  const appDataDir = dataDir();
+  const enabled = settings.enabled && !isAssistantDisabledByEnv();
+  const status = assistantService?.status();
+  return {
+    enabled,
+    displayName: settings.displayName,
+    mainSessionId: status?.mainSessionId ?? null,
+    workspaceDir: status?.workspaceDir ?? assistantWorkspaceDir(appDataDir),
+    hideAssistantInNormalTabs: settings.hideAssistantInNormalTabs,
+    excludedRoots: enabled && settings.hideAssistantInNormalTabs ? assistantExcludedRoots(appDataDir) : [],
+  };
+}
+
+function syncAssistantToTabs(): void {
+  if (!tabs) return;
+  tabs.syncAssistant(assistantTabConfig());
+  if (assistantService) {
+    tabs.setAssistantCompat(assistantService.compatVerdict());
+  }
+}
+
+async function applyRuntimeSettings(settings: AppSettings, previous: AppSettings): Promise<void> {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.setAlwaysOnTop(settings.alwaysOnTop);
+  if (
+    settings.remoteAccess.enabled !== previous.remoteAccess.enabled ||
+    settings.remoteAccess.passwordRef !== previous.remoteAccess.passwordRef
+  ) {
+    piWebClient?.resetAuthCircuit();
+  }
+  if (assistantService) {
+    await assistantService.onSettingsChanged(settings.assistant, previous.assistant);
+    syncAssistantToTabs();
+  }
   tray?.refresh();
 }
 
@@ -1243,6 +1333,7 @@ app.on("before-quit", (event) => {
   event.preventDefault();
   void (async () => {
     try {
+      assistantService?.dispose();
       draftWorkspace?.dispose();
       notificationHost?.dispose();
       notificationHost = null;

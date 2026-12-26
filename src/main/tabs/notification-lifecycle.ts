@@ -26,6 +26,10 @@ export interface NotificationLifecycleDeps<TNotification extends ToastNotificati
   activateTab(tabId: string): void;
   activatePath?(path: string): void;
   sendActivated(sender: object, id: string): void;
+  shouldSuppress?(
+    payload: NotificationToastPayload,
+    ctx: { sender: object; tabId: string | null; tabPath: string | null },
+  ): boolean;
   maxRecords?: number;
   log?(message: string): void;
 }
@@ -146,6 +150,9 @@ export function createNotificationLifecycle<TNotification extends ToastNotificat
     const id = deps.createId();
     const tabId = deps.findTabIdBySender(sender);
     const tabPath = deps.findTabPathBySender?.(sender) ?? null;
+    if (deps.shouldSuppress?.(payload, { sender, tabId, tabPath })) {
+      return `suppressed:${id}`;
+    }
     const tagKey = payload.tag;
     const previousId = tagKey ? tagIds.get(tagKey) ?? null : null;
     // 同 tag 替换旧记录，但不主动 close 旧 Notification 对象：

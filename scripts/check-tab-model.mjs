@@ -14,9 +14,11 @@ import {
   moveTargetIndex,
   pinnedReorderIndex,
   resolveInsertIndex,
+  stripAssistantFromPersistedTabs,
   toPersistedTabs,
 } from "../src/main/tabs/tab-model.ts";
 import { loadTabs, saveTabs } from "../src/main/tabs/tab-persistence.ts";
+import { fromPersistedTree, normalizeLayout, paneCount } from "../src/shared/split-model.ts";
 
 let failed = 0;
 function check(label, ok, detail = "") {
@@ -208,6 +210,119 @@ try {
   check("相对路径被补成 /?session=，字段缺失有默认值", normalized.tabs[0].path === "/?session=x" && normalized.tabs[0].pinned === false && normalized.tabs[0].title === "");
 } finally {
   rmSync(dir, { recursive: true, force: true });
+}
+
+/* ------------------------- 助手专属固定页签（PLAN-05 Phase 1） ------------------------- */
+{
+  const withAssistant = [
+    { pinned: true, kind: "assistant" },
+    { pinned: true },
+    { pinned: false },
+    { pinned: false },
+  ];
+  check("assistant 页签恒定插入下标 0", resolveInsertIndex(withAssistant, 3, true, "assistant") === 0);
+  check("普通固定页签不可插到 assistant 下标 0", resolveInsertIndex(withAssistant, 0, true, "normal") === 1);
+  check("assistant 页签不可被拖离下标 0", moveTargetIndex(withAssistant, 0, 3) === 0);
+  check("普通固定页签不可左移越过 assistant", moveTargetIndex(withAssistant, 1, 0) === 1);
+  check("普通页签不可左移进入固定区/assistant", moveTargetIndex(withAssistant, 2, 0) === 2);
+  check("canCloseTab 强制拒绝关闭 assistant 页签（含 force=true）", canCloseTab(true, true, "assistant") === false && canCloseTab(true, false, "assistant") === false);
+
+  const persistedWithAssistant = toPersistedTabs({
+    tabs: [
+      { id: "a0", path: "/?session=main", title: "助手", pinned: true, kind: "assistant", sidebarScope: { mode: "folder", folderKey: "w", folderRoot: "w", locked: true } },
+      { id: "n1", path: "/?session=1", title: "N1", pinned: true },
+      { id: "n2", path: "/?session=2", title: "N2", pinned: false },
+      { id: "n3", path: "/?session=3", title: "N3", pinned: false },
+    ],
+    activeId: "n3",
+    groups: [
+      { tabIds: ["a0", "n1"], activeId: "a0" },
+      { tabIds: ["n2", "n3"], activeId: "n3" },
+    ],
+    focused: 1,
+    layout: "columns",
+    tree: {
+      type: "split",
+      id: "s1",
+      direction: "horizontal",
+      ratio: 0.4,
+      children: [
+        { type: "pane", id: "p1", tabIds: ["a0", "n1"], activeId: "a0" },
+        { type: "pane", id: "p2", tabIds: ["n2", "n3"], activeId: "n3" },
+      ],
+    },
+    focusedPaneId: "p2",
+  });
+  check(
+    "toPersistedTabs 为 assistant 写入 kind 且不写入冗余 sidebarScope",
+    persistedWithAssistant.tabs[0].kind === "assistant" &&
+      persistedWithAssistant.tabs[0].pinned === true &&
+      persistedWithAssistant.tabs[0].sidebarScope === undefined &&
+      persistedWithAssistant.tabs[1].kind === undefined,
+  );
+
+  // 关闭助手：剔除 a0，下标 1→0、2→1、3→2，activeIndex 3→2，v1 split 与 v2 layout 无损重映射
+  const stripped = stripAssistantFromPersistedTabs(persistedWithAssistant);
+  check(
+    "stripAssistantFromPersistedTabs 正确重映射 activeIndex 与 v1 split",
+    stripped.tabs.length === 3 &&
+      stripped.tabs.map((t) => t.title).join(",") === "N1,N2,N3" &&
+      stripped.activeIndex === 2 &&
+      JSON.stringify(stripped.split?.groups) === "[[0],[1,2]]" &&
+      JSON.stringify(stripped.split?.active) === "[0,2]" &&
+      stripped.split?.focused === 1,
+    JSON.stringify(stripped),
+  );
+  const validIds = stripped.tabs.map((_, i) => `t${i}`);
+  const restoredTree = normalizeLayout(
+    fromPersistedTree(stripped.layout.root, (i) => validIds[i] ?? null),
+    validIds,
+  ).root;
+  check(
+    "v2 Split Tree 剔除 assistant 后无损恢复双窗格且无丢失页签",
+    paneCount(restoredTree) === 2 &&
+      restoredTree.type === "split" &&
+      restoredTree.children[0].type === "pane" &&
+      restoredTree.children[0].tabIds.join(",") === "t0" &&
+      restoredTree.children[1].type === "pane" &&
+      restoredTree.children[1].tabIds.join(",") === "t1,t2",
+    JSON.stringify(restoredTree),
+  );
+
+  // assistant 独占左侧窗格时剔除后折叠为单窗格
+  const soloPanePersisted = {
+    version: 2,
+    activeIndex: 0,
+    tabs: [
+      { path: "/?session=main", title: "助手", pinned: true, kind: "assistant" },
+      { path: "/?session=1", title: "N1", pinned: false },
+    ],
+    split: { groups: [[0], [1]], active: [0, 1], focused: 0, layout: "columns" },
+    layout: {
+      version: 2,
+      root: {
+        type: "split",
+        id: "s1",
+        direction: "horizontal",
+        ratio: 0.5,
+        children: [
+          { type: "pane", id: "p1", tabIds: [0], activeId: 0 },
+          { type: "pane", id: "p2", tabIds: [1], activeId: 1 },
+        ],
+      },
+      focusedPaneId: "p1",
+    },
+  };
+  const collapsed = stripAssistantFromPersistedTabs(soloPanePersisted);
+  check(
+    "assistant 独占窗格时剔除后自动折叠为单窗格且省略 split",
+    collapsed.tabs.length === 1 &&
+      collapsed.activeIndex === 0 &&
+      collapsed.split === undefined &&
+      collapsed.layout?.root.type === "pane" &&
+      JSON.stringify(collapsed.layout?.root.tabIds) === "[0]",
+    JSON.stringify(collapsed),
+  );
 }
 
 if (failed) process.exit(1);

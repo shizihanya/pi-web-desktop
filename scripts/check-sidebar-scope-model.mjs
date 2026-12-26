@@ -10,9 +10,12 @@ import { join } from "node:path";
 import {
   DEFAULT_SIDEBAR_SCOPE,
   isPersistedNonDefaultScope,
+  normalizeExcludedRoots,
   normalizeFolderPath,
   normalizeSidebarScope,
   sameSidebarScope,
+  toPersistedSidebarScope,
+  withExcludedRoots,
 } from "../src/main/tabs/sidebar-scope-model.ts";
 import { SIDEBAR_SCOPE_ACTION_PREFIX, SIDEBAR_SCOPE_READ_SCRIPT } from "../src/main/tabs/sidebar-scope-bridge.ts";
 import { SidebarScopeManager } from "../src/main/tabs/sidebar-scope-manager.ts";
@@ -46,6 +49,25 @@ check(
 );
 check("all 不写入持久化标记", !isPersistedNonDefaultScope({ mode: "all" }) && !isPersistedNonDefaultScope(undefined));
 check("current/folder 写入持久化标记", isPersistedNonDefaultScope({ mode: "current" }));
+check(
+  "locked 标志规范化与等价比较",
+  normalizeSidebarScope({ mode: "folder", folderKey: "w", folderRoot: "w", locked: true }).locked === true &&
+    !sameSidebarScope(
+      { mode: "folder", folderKey: "w", folderRoot: "w", locked: true },
+      { mode: "folder", folderKey: "w", folderRoot: "w" },
+    ) &&
+    toPersistedSidebarScope({ mode: "folder", folderKey: "w", folderRoot: "w", locked: true })?.locked === undefined,
+);
+check(
+  "excludedRoots 去重规范化、等价比较与 withExcludedRoots",
+  normalizeExcludedRoots(["D:\\Data\\Assistant\\", "d:/data/assistant", "", "D:\\Data\\General"]).length === 2 &&
+    sameSidebarScope(
+      withExcludedRoots({ mode: "all" }, ["D:\\A\\", "D:\\B"]),
+      withExcludedRoots({ mode: "all" }, ["d:/b", "d:/a"]),
+    ) &&
+    !sameSidebarScope({ mode: "all" }, withExcludedRoots({ mode: "all" }, ["D:\\A"])) &&
+    toPersistedSidebarScope(withExcludedRoots({ mode: "all" }, ["D:\\A"])) === undefined,
+);
 
 /* ---- 持久化兼容（tabs.json） ---- */
 const dir = mkdtempSync(join(tmpdir(), "pi-web-desktop-scope-"));

@@ -40,6 +40,23 @@ export function normalizeFolderPath(raw: string | null | undefined): string {
   return value;
 }
 
+/** 规范化并去重排除目录列表，保持稳定顺序。 */
+export function normalizeExcludedRoots(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    const norm = normalizeFolderPath(trimmed);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 /** 安全校验持久化或 IPC 传入的 SidebarScope，非法/缺失统一回落 all。 */
 export function normalizeSidebarScope(raw: unknown): SidebarScope {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -59,19 +76,45 @@ export function normalizeSidebarScope(raw: unknown): SidebarScope {
       typeof value.folderName === "string" && value.folderName.trim()
         ? value.folderName.trim()
         : undefined;
+    const locked = value.locked === true;
     return {
       mode: "folder",
       folderKey: resolvedKey,
       folderRoot: resolvedRoot,
       ...(folderName ? { folderName } : {}),
+      ...(locked ? { locked: true } : {}),
     };
   }
-  return { mode: "all" };
+  const excludedRoots = normalizeExcludedRoots(value.excludedRoots);
+  return excludedRoots.length > 0 ? { mode: "all", excludedRoots } : { mode: "all" };
+}
+
+export function withExcludedRoots(
+  scope: SidebarScope,
+  excludedRoots: readonly string[],
+): SidebarScope {
+  if (scope.mode !== "all") return scope;
+  const normalized = normalizeExcludedRoots(excludedRoots);
+  return normalized.length > 0 ? { mode: "all", excludedRoots: normalized } : { mode: "all" };
+}
+
+function sameExcludedRoots(a?: readonly string[], b?: readonly string[]): boolean {
+  const normA = normalizeExcludedRoots(a ?? []).map(normalizeFolderPath).sort();
+  const normB = normalizeExcludedRoots(b ?? []).map(normalizeFolderPath).sort();
+  if (normA.length !== normB.length) return false;
+  for (let i = 0; i < normA.length; i += 1) {
+    if (normA[i] !== normB[i]) return false;
+  }
+  return true;
 }
 
 export function sameSidebarScope(a: SidebarScope, b: SidebarScope): boolean {
   if (a.mode !== b.mode) return false;
+  if (a.mode === "all" && b.mode === "all") {
+    return sameExcludedRoots(a.excludedRoots, b.excludedRoots);
+  }
   if (a.mode !== "folder" || b.mode !== "folder") return true;
+  if (Boolean(a.locked) !== Boolean(b.locked)) return false;
   const keyA = normalizeFolderPath(a.folderKey || a.folderRoot);
   const keyB = normalizeFolderPath(b.folderKey || b.folderRoot);
   if (keyA !== keyB) return false;
@@ -80,9 +123,21 @@ export function sameSidebarScope(a: SidebarScope, b: SidebarScope): boolean {
   return rootA === rootB;
 }
 
-/** 只有非默认 all 时才写入 tabs.json，保持旧格式简洁且测试兼容。 */
+/** 只有非默认 all（不含运行时 excludedRoots / locked）时才写入 tabs.json。 */
 export function isPersistedNonDefaultScope(
   scope: SidebarScope | undefined,
 ): scope is SidebarScope {
   return Boolean(scope && scope.mode !== "all");
+}
+
+/** 持久化前剔除运行时锁定标志，避免下次关闭助手或改路径后遗留旧锁定态。 */
+export function toPersistedSidebarScope(scope: SidebarScope | undefined): SidebarScope | undefined {
+  if (!scope || scope.mode === "all") return undefined;
+  if (scope.mode === "current") return { mode: "current" };
+  return {
+    mode: "folder",
+    folderKey: scope.folderKey,
+    folderRoot: scope.folderRoot,
+    ...(scope.folderName ? { folderName: scope.folderName } : {}),
+  };
 }

@@ -335,6 +335,79 @@ const FEATURES = [
       { dir: ".next/static/chunks/app", pattern: /^page-.*\.js$/, needles: ["showNotification"] },
     ],
   },
+  {
+    id: "assistant",
+    label: "全局助手 Assistant（PLAN-05 Phase 1）",
+    ours: [
+      {
+        file: "src/main/assistant/pi-web-client.ts",
+        needles: [
+          "/api/agent/new",
+          "/api/agent/",
+          "/api/cwd/validate",
+          "/api/sessions/",
+          "/api/project-trust",
+          "/api/models?scope=all",
+          "pi_web_session",
+          "Authorization",
+          "429",
+        ],
+      },
+      {
+        file: "src/main/assistant/assistant-service.ts",
+        needles: [
+          "syncWorkspaceFiles",
+          "validateCwd",
+          "getSessionSummary",
+          "bindMainSession",
+          "getProjectTrust",
+          "trustProject",
+          "set_auto_compaction",
+          "PI_WEB_DESKTOP_DISABLE_ASSISTANT",
+        ],
+      },
+      {
+        file: "src/main/assistant/types.ts",
+        needles: [
+          "DEFAULT_ASSISTANT_SETTINGS",
+          "buildAppendSystemPrompt",
+          "isAssistantDisabledByEnv",
+        ],
+      },
+    ],
+    upstream: [
+      {
+        dir: ".next/server/app/api/cwd/validate",
+        pattern: /^route\.js$/,
+        needles: ["projectRoot", "projectKey"],
+      },
+      {
+        dir: ".next/server/app/api/agent/new",
+        pattern: /^route\.js$/,
+        needles: ["ensure_session", "sessionId"],
+      },
+      {
+        dir: ".next/server/app/api/agent/[id]",
+        pattern: /^route\.js$/,
+        needles: ["get_state", "systemPrompt"],
+      },
+      {
+        dir: ".next/server/app/api/project-trust",
+        pattern: /^route\.js$/,
+        needles: ["requiresTrust", "trust-not-required", "session-busy"],
+      },
+      {
+        dir: ".next/server/app/api/models",
+        pattern: /^route\.js$/,
+        needles: ["modelList", "thinkingLevels", "defaultModel"],
+      },
+      {
+        dir: ".next/server/app/api/sessions/[id]/fork",
+        pattern: /^route\.js$/,
+        needles: ["side"],
+      },
+    ],
+  },
 ];
 
 let failures = 0;

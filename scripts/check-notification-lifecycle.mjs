@@ -204,5 +204,32 @@ check("稳定 identity 对不同原始 tag 不同", stableNotificationIdentity("
   );
 }
 
+/* ------------------------- 通知总开关静音（suppressed: 哨兵） ------------------------- */
+{
+  const notifications = [];
+  const muted = createNotificationLifecycle({
+    createId: () => "mute-id-1",
+    createNotification: (opts) => {
+      const n = new FakeNotification(opts);
+      notifications.push(n);
+      return n;
+    },
+    isSenderValid: () => true,
+    findTabIdBySender: () => "tab-a",
+    findTabPathBySender: () => "/?session=a",
+    isTabAlive: () => true,
+    showWindow: () => {},
+    activateTab: () => {},
+    sendActivated: () => {},
+    shouldSuppress: () => true,
+  });
+  const reply = muted.create({ tabId: "tab-a" }, payload("pi-session-complete:a", "Muted"));
+  check(
+    "shouldSuppress=true 返回 suppressed:<id> 哨兵且不创建原生 Toast",
+    reply === "suppressed:mute-id-1" && notifications.length === 0 && muted.size === 0,
+    `reply=${reply} count=${notifications.length}`,
+  );
+}
+
 if (failed) process.exit(1);
 console.log("通知生命周期检查通过");

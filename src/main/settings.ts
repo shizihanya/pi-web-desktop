@@ -1,6 +1,8 @@
 import { app } from "electron";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { AssistantSettings } from "../shared/types";
+import { DEFAULT_ASSISTANT_SETTINGS, normalizeAssistantSettings } from "./assistant/types";
 
 export interface RemoteAccessSettings {
   enabled: boolean;
@@ -26,6 +28,8 @@ export interface AppSettings {
   launchAtLogin: boolean;
   restoreTabs: boolean;
   alwaysOnTop: boolean;
+  notificationsEnabled: boolean;
+  assistant: AssistantSettings;
   exportOpensInTab: boolean;
 }
 
@@ -40,6 +44,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   launchAtLogin: false,
   restoreTabs: true,
   alwaysOnTop: false,
+  notificationsEnabled: true,
+  assistant: { ...DEFAULT_ASSISTANT_SETTINGS },
   exportOpensInTab: false,
 };
 
@@ -119,6 +125,11 @@ function mergeSettings(base: AppSettings, patch: Partial<AppSettings>): AppSetti
   merged.portFallbackRange = normalizeRange(patch.portFallbackRange ?? base.portFallbackRange);
   merged.port = normalizePort(patch.port ?? base.port, base.port);
   merged.closeBehavior = merged.closeBehavior === "quit" ? "quit" : "tray";
+  merged.notificationsEnabled =
+    typeof merged.notificationsEnabled === "boolean"
+      ? merged.notificationsEnabled
+      : base.notificationsEnabled;
+  merged.assistant = normalizeAssistantSettings(patch.assistant, base.assistant);
   return merged;
 }
 

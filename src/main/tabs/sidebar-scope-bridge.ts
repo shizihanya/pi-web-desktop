@@ -56,7 +56,7 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
     "delete": true
   };
 
-  var config = { mode: "all", folderKey: "", folderRoot: "", folderName: "" };
+  var config = { mode: "all", folderKey: "", folderRoot: "", folderName: "", locked: false, excludedRoots: [] };
   var epoch = 0;
   var catalogBySession = Object.create(null);
   var foldersByKey = Object.create(null);
@@ -150,6 +150,47 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
     if (tRoot && cKey && tRoot === normPath(cKey)) return true;
     if (tKey && cRoot && normPath(tKey) === cRoot) return true;
     return false;
+  }
+
+  function normExcludedList(raw) {
+    if (!Array.isArray(raw)) return [];
+    var seen = Object.create(null);
+    var out = [];
+    for (var i = 0; i < raw.length; i += 1) {
+      var n = normPath(raw[i]);
+      if (n && !seen[n]) {
+        seen[n] = true;
+        out.push(n);
+      }
+    }
+    out.sort();
+    return out;
+  }
+
+  function isExcludedPath(candKey, candRoot) {
+    var list = config.excludedRoots;
+    if (!list || list.length === 0) return false;
+    var cKey = normPath(candKey || "");
+    var cRoot = normPath(candRoot || "");
+    for (var i = 0; i < list.length; i += 1) {
+      var ex = list[i];
+      var prefix = ex.charAt(ex.length - 1) === "/" ? ex : ex + "/";
+      if (cRoot && (cRoot === ex || cRoot.indexOf(prefix) === 0)) return true;
+      if (cKey && (cKey === ex || cKey.indexOf(prefix) === 0)) return true;
+    }
+    return false;
+  }
+
+  function hasActiveExclusion() {
+    return config.mode === "all" && Array.isArray(config.excludedRoots) && config.excludedRoots.length > 0;
+  }
+
+  function filterRuleSignature() {
+    var target = resolveTarget();
+    var targetSig = targetSignature(target);
+    var lockSig = config.locked ? "1" : "0";
+    var exclSig = hasActiveExclusion() ? config.excludedRoots.join("|") : "";
+    return config.mode + "#" + targetSig + "#" + lockSig + "#" + exclSig;
   }
 
   function resolveCurrentFolder() {
@@ -574,6 +615,9 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
         ".pi-desktop-scope-btn:hover{background:var(--bg-hover);color:var(--text);}" +
         ".pi-desktop-scope-btn:focus{outline:none;}" +
         ".pi-desktop-scope-btn:focus-visible{outline:2px solid var(--accent);outline-offset:-2px;}" +
+        ".pi-desktop-scope-btn.is-locked{cursor:default;opacity:0.86;}" +
+        ".pi-desktop-scope-btn.is-locked:hover{background:transparent;color:var(--text-muted);}" +
+        ".pi-desktop-scope-btn.is-locked .pi-desktop-scope-caret{display:none;}" +
         ".pi-desktop-scope-btn svg{flex:none;display:block;}" +
         ".pi-desktop-scope-icon{width:11px;height:11px;transform:translateY(1px);}" +
         ".pi-desktop-scope-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}" +
@@ -624,10 +668,19 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
       if (scopeLabelEl && scopeLabelEl.classList && typeof scopeLabelEl.classList.toggle === "function") {
         scopeLabelEl.classList.toggle("is-latin", /^[\x20-\x7e]+$/.test(label));
       }
-      var tip = "左侧对话分组：" + label + "（单击选择范围 · 右键快速切换全部/当前）";
+      var isLocked = config.locked === true;
+      if (scopeBtn.classList && typeof scopeBtn.classList.toggle === "function") {
+        scopeBtn.classList.toggle("is-locked", isLocked);
+      }
+      scopeBtn.disabled = isLocked;
+      var tip = isLocked
+        ? "左侧对话分组：" + label + "（已锁定）"
+        : "左侧对话分组：" + label + "（单击选择范围 · 右键快速切换全部/当前）";
       if (scopeBtn.title !== tip) scopeBtn.title = tip;
       if (typeof scopeBtn.setAttribute === "function") {
-        scopeBtn.setAttribute("aria-label", "左侧对话分组：" + label);
+        scopeBtn.setAttribute("aria-label", isLocked ? "左侧对话分组：" + label + "（已锁定）" : "左侧对话分组：" + label);
+        if (isLocked) scopeBtn.setAttribute("aria-disabled", "true");
+        else if (typeof scopeBtn.removeAttribute === "function") scopeBtn.removeAttribute("aria-disabled");
       }
     } catch (e) {}
   }
@@ -871,11 +924,13 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
       btn.addEventListener("click", function (ev) {
         if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        if (config.locked === true) return;
         togglePopover();
       });
       btn.addEventListener("contextmenu", function (ev) {
         if (ev && typeof ev.preventDefault === "function") ev.preventDefault();
         if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
+        if (config.locked === true) return;
         closePopover();
         emitScopeAction({ action: "toggle" });
       });
@@ -1121,6 +1176,91 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
     return out;
   }
 
+  function filterSessionsByExclusion(sessions, extraKeepId) {
+    var kept = Object.create(null);
+    var excludedRoots = Object.create(null);
+    var byId = Object.create(null);
+    var i;
+    for (i = 0; i < sessions.length; i += 1) {
+      var s = sessions[i];
+      if (!s || typeof s !== "object" || typeof s.id !== "string") continue;
+      byId[s.id] = s;
+      var root = typeof s.projectRoot === "string" && s.projectRoot ? s.projectRoot : s.cwd;
+      if (isExcludedPath(s.projectKey, root)) {
+        excludedRoots[s.id] = true;
+      } else {
+        kept[s.id] = true;
+      }
+    }
+    // 排除项下的派生子会话/旁聊一并排除（避免孤儿条目漏出）
+    for (var round = 0; round < sessions.length; round += 1) {
+      var changed = false;
+      for (i = 0; i < sessions.length; i += 1) {
+        var item = sessions[i];
+        if (!item || typeof item.id !== "string" || !kept[item.id]) continue;
+        var pid = parentIdOf(item);
+        if (pid && excludedRoots[pid]) {
+          delete kept[item.id];
+          excludedRoots[item.id] = true;
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+    if (extraKeepId && byId[extraKeepId]) {
+      var cursor = extraKeepId;
+      for (var depth = 0; depth < sessions.length && cursor; depth += 1) {
+        if (kept[cursor]) break;
+        kept[cursor] = true;
+        cursor = byId[cursor] ? parentIdOf(byId[cursor]) : null;
+      }
+    }
+    var out = [];
+    for (i = 0; i < sessions.length; i += 1) {
+      var row = sessions[i];
+      if (row && typeof row.id === "string" && kept[row.id]) out.push(row);
+    }
+    return out;
+  }
+
+  function filterSearchResultsByExclusion(results) {
+    var out = [];
+    for (var i = 0; i < results.length; i += 1) {
+      var item = results[i];
+      var s = item && item.session;
+      if (!s || typeof s !== "object") continue;
+      var root = typeof s.projectRoot === "string" && s.projectRoot ? s.projectRoot : s.cwd;
+      if (isExcludedPath(s.projectKey, root)) continue;
+      var mapped = typeof s.id === "string" ? catalogBySession[s.id] : null;
+      if (mapped && isExcludedPath(mapped.key, mapped.root)) continue;
+      out.push(item);
+    }
+    return out;
+  }
+
+  function filterUiStateProjectsByExclusion(state) {
+    if (!state || typeof state !== "object" || !state.projects || typeof state.projects !== "object") {
+      return state;
+    }
+    var nextProjects = {};
+    var keys = Object.keys(state.projects);
+    for (var i = 0; i < keys.length; i += 1) {
+      var key = keys[i];
+      var entry = state.projects[key];
+      var root = entry && typeof entry.root === "string" ? entry.root : "";
+      if (!isExcludedPath(key, root)) {
+        nextProjects[key] = entry;
+      }
+    }
+    var nextState = {};
+    var stateKeys = Object.keys(state);
+    for (var j = 0; j < stateKeys.length; j += 1) {
+      var sk = stateKeys[j];
+      nextState[sk] = sk === "projects" ? nextProjects : state[sk];
+    }
+    return nextState;
+  }
+
   function filterSearchResults(results, target) {
     var out = [];
     for (var i = 0; i < results.length; i += 1) {
@@ -1206,26 +1346,36 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
   function parseRequestMeta(input, init) {
     var urlStr = "";
     var method = "GET";
+    var cacheMode = "";
     try {
       if (typeof input === "string") {
         urlStr = input;
       } else if (input && typeof input.url === "string") {
         urlStr = input.url;
         if (typeof input.method === "string") method = input.method.toUpperCase();
+        if (typeof input.cache === "string") cacheMode = input.cache;
       } else if (input && typeof input.toString === "function") {
         urlStr = input.toString();
       }
       if (init && typeof init.method === "string") {
         method = init.method.toUpperCase();
       }
+      if (init && typeof init.cache === "string") {
+        cacheMode = init.cache;
+      }
       var parsed = new URL(urlStr, window.location.origin);
+      var isSidebarListRequest =
+        cacheMode === "no-store" ||
+        parsed.searchParams.has("summary") ||
+        parsed.searchParams.has("force");
       return {
         sameOrigin: parsed.origin === window.location.origin,
         pathname: parsed.pathname,
-        method: method
+        method: method,
+        isSidebarListRequest: isSidebarListRequest
       };
     } catch (e) {
-      return { sameOrigin: false, pathname: "", method: method };
+      return { sameOrigin: false, pathname: "", method: method, isSidebarListRequest: false };
     }
   }
 
@@ -1233,9 +1383,11 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
     syncScopeButton();
     var list = [];
     var keys = Object.keys(foldersByKey);
+    var excl = hasActiveExclusion();
     for (var i = 0; i < keys.length; i += 1) {
       var f = foldersByKey[keys[i]];
       if (!f) continue;
+      if (excl && isExcludedPath(f.key, f.root)) continue;
       list.push({
         key: f.key,
         root: f.root,
@@ -1270,26 +1422,35 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
 
   function setConfig(next) {
     if (!next || typeof next !== "object") return JSON.stringify(readStateObject());
-    var prevTargetSig = targetSignature(resolveTarget());
-    var prevMode = config.mode;
+    var prevRuleSig = filterRuleSignature();
     if (next.mode === "current") {
-      config = { mode: "current", folderKey: "", folderRoot: "", folderName: "" };
+      config = { mode: "current", folderKey: "", folderRoot: "", folderName: "", locked: false, excludedRoots: [] };
     } else if (next.mode === "folder") {
       var fk = typeof next.folderKey === "string" ? next.folderKey.trim() : "";
       var fr = typeof next.folderRoot === "string" ? next.folderRoot.trim() : "";
       var fn = typeof next.folderName === "string" ? next.folderName.trim() : "";
+      var lk = next.locked === true;
       if (!fk && !fr) {
-        config = { mode: "all", folderKey: "", folderRoot: "", folderName: "" };
+        config = { mode: "all", folderKey: "", folderRoot: "", folderName: "", locked: false, excludedRoots: [] };
       } else {
-        config = { mode: "folder", folderKey: fk || fr, folderRoot: fr || fk, folderName: fn };
+        config = { mode: "folder", folderKey: fk || fr, folderRoot: fr || fk, folderName: fn, locked: lk, excludedRoots: [] };
       }
     } else {
-      config = { mode: "all", folderKey: "", folderRoot: "", folderName: "" };
+      config = {
+        mode: "all",
+        folderKey: "",
+        folderRoot: "",
+        folderName: "",
+        locked: false,
+        excludedRoots: normExcludedList(next.excludedRoots)
+      };
     }
+    if (config.locked === true) closePopover();
     var nextTarget = resolveTarget();
     var nextTargetSig = targetSignature(nextTarget);
+    var nextRuleSig = filterRuleSignature();
     lastCurrentTargetSig = config.mode === "current" ? nextTargetSig : "";
-    if (prevMode !== config.mode || prevTargetSig !== nextTargetSig) {
+    if (prevRuleSig !== nextRuleSig) {
       bumpAndRefresh();
     }
     syncScopeButton();
@@ -1347,8 +1508,15 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
               if (config.mode === "current") {
                 lastCurrentTargetSig = targetSignature(rawTarget);
               }
+              // 助手锁定页签：对 # 会话引用选择器（无 cache:no-store / summary / force 的纯 fetch）
+              // 放行克隆的全量会话列表，不偏移 epoch、绝不调用 updateHiddenSessions 清空未读保护。
+              if (config.locked === true && config.mode === "folder" && !meta.isSidebarListRequest) {
+                return rebuildJsonResponse(res, data);
+              }
+              var excludeActive = hasActiveExclusion();
               var target = unreadGuardInstalled ? rawTarget : null;
-              if (!target) {
+              var applyExclude = unreadGuardInstalled && excludeActive;
+              if (!target && !applyExclude) {
                 updateHiddenSessions(data.sessions, null);
                 if (epoch === 0) return res;
               }
@@ -1380,6 +1548,25 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
                 var filteredSessions = filterSessions(data.sessions, target, extraKeep);
                 updateHiddenSessions(data.sessions, filteredSessions);
                 nextData.sessions = filteredSessions;
+              } else if (applyExclude) {
+                var extraKeepExcl = null;
+                if (!bootHydrated && bootSessionId) {
+                  for (var k = 0; k < data.sessions.length; k += 1) {
+                    var erow = data.sessions[k];
+                    if (erow && erow.id === bootSessionId) {
+                      var er = typeof erow.projectRoot === "string" && erow.projectRoot ? erow.projectRoot : erow.cwd;
+                      if (isExcludedPath(erow.projectKey, er)) {
+                        extraKeepExcl = bootSessionId;
+                        bootIncludedMismatch = true;
+                        scheduleBootRelease();
+                      }
+                      break;
+                    }
+                  }
+                }
+                var exclSessions = filterSessionsByExclusion(data.sessions, extraKeepExcl);
+                updateHiddenSessions(data.sessions, exclSessions);
+                nextData.sessions = exclSessions;
               }
               if (typeof data.sessionListVersion === "number" && epoch > 0) {
                 nextData.sessionListVersion = data.sessionListVersion + epoch * OFFSET_STEP;
@@ -1422,13 +1609,16 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
               }
               compat.searchApi = true;
               var target = resolveTarget();
-              if (!target) return res;
+              var excl = hasActiveExclusion();
+              if (!target && !excl) return res;
               var nextData = {};
               var keys = Object.keys(data);
               for (var i = 0; i < keys.length; i += 1) {
                 nextData[keys[i]] = data[keys[i]];
               }
-              nextData.results = filterSearchResults(data.results, target);
+              nextData.results = target
+                ? filterSearchResults(data.results, target)
+                : filterSearchResultsByExclusion(data.results);
               return rebuildJsonResponse(res, nextData);
             }).catch(function () {
               return res;
@@ -1448,8 +1638,13 @@ export const SIDEBAR_SCOPE_BRIDGE_SCRIPT = String.raw`(() => {
               updateFoldersFromUiState(data.state);
               scheduleStateSignal(false);
               var target = resolveTarget();
-              if (!target && epoch === 0) return res;
-              var nextState = target ? filterUiStateProjects(data.state, target) : data.state;
+              var excl = hasActiveExclusion();
+              if (!target && !excl && epoch === 0) return res;
+              var nextState = target
+                ? filterUiStateProjects(data.state, target)
+                : excl
+                  ? filterUiStateProjectsByExclusion(data.state)
+                  : data.state;
               if (typeof nextState.revision === "number" && epoch > 0) {
                 var clonedState = {};
                 var sKeys = Object.keys(nextState);
@@ -1528,8 +1723,14 @@ export function buildSetSidebarScopeScript(scope: SidebarScope): string {
           folderKey: scope.folderKey,
           folderRoot: scope.folderRoot,
           folderName: scope.folderName ?? "",
+          locked: scope.locked === true,
         }
-      : { mode: scope.mode };
+      : scope.mode === "all"
+        ? {
+            mode: "all",
+            excludedRoots: Array.isArray(scope.excludedRoots) ? scope.excludedRoots : [],
+          }
+        : { mode: scope.mode };
   return (
     "(() => { try { var b = window.__piDesktopSidebarScope; return b ? b.setConfig(" +
     JSON.stringify(payload) +

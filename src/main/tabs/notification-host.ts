@@ -15,6 +15,7 @@ export interface NotificationHostDeps {
   showWindow(): void;
   activateTab(tabId: string): void;
   activatePath(path: string): void;
+  isNotificationsEnabled?: () => boolean;
   toastActivatorClsid?: string;
   log?(message: string): void;
 }
@@ -88,6 +89,7 @@ export function installNotificationHost(deps: NotificationHostDeps): Notificatio
         webContents.send(NOTIFICATION_IPC.activatedEvent, { id });
       }
     },
+    shouldSuppress: () => deps.isNotificationsEnabled?.() === false,
     log: deps.log,
   });
 

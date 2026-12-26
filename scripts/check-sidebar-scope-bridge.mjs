@@ -772,5 +772,80 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
   );
 }
 
+/* ---- 11. PLAN-05 Phase 1：助手页签 locked 锁定 + # 选择器无损放行 + 未读保护 ---- */
+{
+  const UNREAD_KEY = "pi-web:unread-session-ids";
+  const sessionsWithAssistant = [
+    { id: "asst-main", projectKey: "d:/data/assistant-workspace", projectRoot: "D:\\data\\assistant-workspace", cwd: "D:\\data\\assistant-workspace" },
+    { id: "gen-1", projectKey: "d:/data/assistant-tasks/general", projectRoot: "D:\\data\\assistant-tasks\\general", cwd: "D:\\data\\assistant-tasks\\general" },
+    { id: "big-1", projectKey: "d:/data/assistant-tasks/20261226-refactor", projectRoot: "D:\\data\\assistant-tasks\\20261226-refactor", cwd: "D:\\data\\assistant-tasks\\20261226-refactor" },
+    { id: "proj-a", projectKey: "d:/proja", projectRoot: "D:\\projA", cwd: "D:\\projA" },
+  ];
+  const h = createHarness("http://127.0.0.1:30141/", { sessions: sessionsWithAssistant });
+  h.rawStorage.set(UNREAD_KEY, JSON.stringify({ "asst-main": 10, "proj-a": 20 }));
+  h.run(buildSetSidebarScopeScript({
+    mode: "folder",
+    folderKey: "D:\\data\\assistant-workspace",
+    folderRoot: "D:\\data\\assistant-workspace",
+    folderName: "助手",
+    locked: true,
+  }));
+
+  const btn = h.spacer?.querySelector(".pi-desktop-scope-btn");
+  check("locked=true 禁用筛选按钮且带 is-locked 类", btn.disabled === true && btn.classList.contains("is-locked"));
+  const beforeLogs = h.infoLogs().length;
+  btn.dispatch("click", { preventDefault() {}, stopPropagation() {} });
+  btn.dispatch("contextmenu", { preventDefault() {}, stopPropagation() {} });
+  check(
+    "locked=true 阻止弹出下拉菜单与右键 toggle 切换",
+    !h.body._children.some((c) => c?.classList?.contains?.("pi-desktop-scope-popover")) &&
+      !h.infoLogs().slice(beforeLogs).some((l) => l.includes('"action":"toggle"')),
+  );
+
+  // 侧栏列表请求（cache: no-store）仍严格只看 assistant-workspace
+  const sidebarData = await (await h.win.fetch("/api/sessions", { cache: "no-store" })).json();
+  check(
+    "locked=true 侧栏请求（no-store）严格过滤只看助手目录",
+    sidebarData.sessions.map((s) => s.id).join(",") === "asst-main",
+    JSON.stringify(sidebarData.sessions.map((s) => s.id)),
+  );
+
+  // # 会话引用选择器发出的纯 fetch("/api/sessions")：放行全量列表、不偏移版本、不清空 hiddenSessionIds
+  const refData = await (await h.win.fetch("/api/sessions")).json();
+  check(
+    "locked=true 纯 fetch('/api/sessions') 放行全量会话且不偏移 sessionListVersion",
+    refData.sessions.length === sessionsWithAssistant.length && refData.sessionListVersion === 42,
+    JSON.stringify({ count: refData.sessions.length, ver: refData.sessionListVersion }),
+  );
+  // 立即模拟上游裁剪写回未读集合：被隐藏的 proj-a 仍必须受到保护！
+  h.win.localStorage.setItem(UNREAD_KEY, JSON.stringify({ "asst-main": 10 }));
+  const savedUnread = JSON.parse(h.rawStorage.get(UNREAD_KEY));
+  check(
+    "# 选择器全量放行后未读保护集合未被清空（proj-a 仍在）",
+    savedUnread["proj-a"] === 20,
+    JSON.stringify(savedUnread),
+  );
+
+  // 普通页签 all 模式 excludedRoots 反向隐藏助手与通用任务目录，但不误杀独立大任务组
+  const hNormal = createHarness("http://127.0.0.1:30141/", { sessions: sessionsWithAssistant });
+  hNormal.run(buildSetSidebarScopeScript({
+    mode: "all",
+    excludedRoots: ["D:\\data\\assistant-workspace", "D:\\data\\assistant-tasks\\general"],
+  }));
+  const normalData = await (await hNormal.win.fetch("/api/sessions", { cache: "no-store" })).json();
+  check(
+    "普通页签 excludedRoots 隐藏 assistant-workspace 与 general，保留独立大任务组与普通项目",
+    normalData.sessions.map((s) => s.id).join(",") === "big-1,proj-a",
+    JSON.stringify(normalData.sessions.map((s) => s.id)),
+  );
+  const normalState = JSON.parse(hNormal.run(SIDEBAR_SCOPE_READ_SCRIPT));
+  check(
+    "普通页签下拉列表 folders 同步隐藏 excludedRoots",
+    !normalState.folders.some((f) => f.key.includes("assistant-workspace") || f.key.includes("general")) &&
+      normalState.folders.some((f) => f.key.includes("20261226-refactor")),
+    JSON.stringify(normalState.folders),
+  );
+}
+
 if (failed) process.exit(1);
 console.log("左侧对话分组筛选桥检查通过");

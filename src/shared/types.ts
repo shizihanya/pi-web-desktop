@@ -85,9 +85,73 @@ export type TabStatus = "idle" | "running" | "unread" | "awaiting";
 
 /** 左侧对话分组筛选范围（强绑定到顶部页签本身，不跨页签串味） */
 export type SidebarScope =
-  | { mode: "all" }
+  | { mode: "all"; excludedRoots?: string[] }
   | { mode: "current" }
-  | { mode: "folder"; folderKey: string; folderRoot: string; folderName?: string };
+  | { mode: "folder"; folderKey: string; folderRoot: string; folderName?: string; locked?: boolean };
+
+export type TabKind = "assistant" | "normal";
+
+export type AssistantPermissionMode = "auto" | "smart" | "ask";
+export type WorkerNotifyMode = "alerts-only" | "all-turns" | "silent";
+
+export interface AssistantModelOverride {
+  provider: string;
+  modelId: string;
+  thinkingLevel?: string;
+}
+
+export interface AssistantSettings {
+  enabled: boolean;
+  /** 自定义称呼，默认中文「助手」，锁定为固定页签标题 */
+  displayName: string;
+  /** null 表示跟随 pi-web 当前默认模型 */
+  model: AssistantModelOverride | null;
+  permissionMode: AssistantPermissionMode;
+  workerNotifyMode: WorkerNotifyMode;
+  /** 单任务连续自动续推安全阀上限，默认 5 */
+  maxAutoTurns: number;
+  /** 是否在普通开发页签的 all 模式下隐藏助手目录与通用任务目录 */
+  hideAssistantInNormalTabs: boolean;
+  /** 是否启用内置分层记忆模块（关闭后方便用 --local 插件替换） */
+  builtinMemoryEnabled: boolean;
+}
+
+export interface AssistantSettingsPatch {
+  enabled?: boolean;
+  displayName?: string;
+  model?: AssistantModelOverride | null;
+  permissionMode?: AssistantPermissionMode;
+  workerNotifyMode?: WorkerNotifyMode;
+  maxAutoTurns?: number;
+  hideAssistantInNormalTabs?: boolean;
+  builtinMemoryEnabled?: boolean;
+}
+
+export interface AssistantModelOption {
+  provider: string;
+  providerName: string;
+  modelId: string;
+  name: string;
+  thinkingLevels: string[];
+}
+
+export interface AssistantModelsCatalog {
+  models: AssistantModelOption[];
+  defaultModel: { provider: string; modelId: string } | null;
+  defaultThinkingLevel: string | null;
+  error?: string | null;
+}
+
+export interface AssistantRuntimeStatus {
+  enabled: boolean;
+  disabledByEnv: boolean;
+  ready: boolean;
+  degraded: boolean;
+  workspaceTrusted: boolean;
+  mainSessionId: string | null;
+  workspaceDir: string;
+  reason: string | null;
+}
 
 /** 从未过滤的 /api/sessions 与 /api/sessions/ui-state 汇总出的项目文件夹信息 */
 export interface SidebarFolderInfo {
@@ -107,6 +171,8 @@ export interface TabInfo {
   /** 渲染进程崩溃：页签保留、会话 URL 保留，提供显式重新加载入口（可选字段，老数据兼容） */
   crashed?: boolean;
   crashReason?: string | null;
+  /** 页签类型：缺省为 normal；assistant 为最左专属固定页签 */
+  kind?: TabKind;
 }
 
 export interface ThemeSnapshot {
@@ -370,6 +436,9 @@ export interface SettingsView {
   launchAtLogin: boolean;
   restoreTabs: boolean;
   alwaysOnTop: boolean;
+  notificationsEnabled: boolean;
+  assistant: AssistantSettings;
+  assistantStatus: AssistantRuntimeStatus;
   remoteAccessEnabled: boolean;
   hasPassword: boolean;
   piWebScriptPath: string | null;
@@ -388,6 +457,8 @@ export interface SettingsPatch {
   launchAtLogin?: boolean;
   restoreTabs?: boolean;
   alwaysOnTop?: boolean;
+  notificationsEnabled?: boolean;
+  assistant?: AssistantSettingsPatch;
   /** password 为空字符串表示不修改；传 null 表示清空 */
   remoteAccess?: { enabled: boolean; password?: string | null };
   piWebScriptPath?: string | null;
@@ -480,6 +551,10 @@ export interface SettingsApi {
   updatePi(): Promise<PiUpdateResult>;
   /** pi 更新流程的实时进度 / CLI 输出 */
   onPiUpdate(cb: (progress: PiUpdateProgress) => void): () => void;
+  /** 拉取 pi-web 已接入的模型列表供助手设置复用 */
+  listAssistantModels(): Promise<AssistantModelsCatalog>;
+  /** 重试助手专属工作区的项目信任授权 */
+  retryAssistantTrust(): Promise<SettingsView>;
 }
 
 export const SETTINGS_IPC = {
@@ -494,4 +569,6 @@ export const SETTINGS_IPC = {
   piWebUpdateEvent: "settings:piweb-update-event",
   updatePi: "settings:pi-update",
   piUpdateEvent: "settings:pi-update-event",
+  listAssistantModels: "settings:assistant-models",
+  retryAssistantTrust: "settings:assistant-retry-trust",
 } as const;

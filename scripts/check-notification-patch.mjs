@@ -273,5 +273,27 @@ check(
   `safe=${missingBridgeSafe} upstream=${missingBridgeUpstream} clicked=${noBridge.bridgeCalls.clicked}`,
 );
 
+/* ------------------------- suppressed: 哨兵静音 ------------------------- */
+const suppressedRealm = makeRealm();
+suppressedRealm.win.__piDesktopNotificationBridge = {
+  clicked: () => {},
+  create: () => "suppressed:mute-001",
+  close: () => {},
+  onActivated: () => () => {},
+};
+apply(PATCH);
+let suppressedShowCount = 0;
+const nMuted = new suppressedRealm.win.Notification("应被静音", { body: "x", tag: "t-mute" });
+nMuted.onshow = () => { suppressedShowCount += 1; };
+await new Promise((r) => setTimeout(r, 15));
+check(
+  "主进程返回 suppressed:<id> 哨兵时绝不回落 OriginalNotification 且不触发 onshow",
+  suppressedRealm.nativeCreated.length === 0 &&
+    nMuted.__id === "suppressed:mute-001" &&
+    nMuted.__closed === true &&
+    suppressedShowCount === 0,
+  `native=${suppressedRealm.nativeCreated.length} id=${nMuted.__id} show=${suppressedShowCount}`,
+);
+
 if (failed) process.exit(1);
 console.log("通知补丁检查通过");
