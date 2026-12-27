@@ -433,9 +433,10 @@ export interface AssistantState {
 - 内置可选定时模板：`memory-sleep-review`（吸收 `pi-sleep-agent`，汇总近期日志生成 `MEMORY.md` 合并提案投递主对话待用户确认）。
 - `src/main/index.ts`：统一退出入口（托盘退出 / `closeBehavior: "quit"` 关窗 / `IPC.quit`）检测活跃托管任务并按 `managed` 状态弹窗二次确认；启动时触发 `WorkerMonitor.reconcileOnBoot()` 处理 `interrupted` 任务。
 
-### Phase 4：外部接入与进阶打磨（按需）
-- 联动现有全局 Jira Skill 写入待拆解任务、按需增加 IM 摘要导入工具。
-- 如未来累积千级跨年笔记导致关键词搜索瓶颈，仅替换 `memory_search` 底层索引实现，保持工具契约不变。
+### Phase 4：内核补齐、桌面体验增强与外部通道（分级按需推进，详见 §十一）
+- **Phase 4A（必做 / 内功补齐）**：一次性延时任务（`once`）与无事静默巡检（`[NO_ALERT]`）、`memory_search` 多词相关性检索与压缩前轻量抽取接线、一次性 `general` Worker 自动归档、`smart/ask` 高危命令硬拦截与只读白名单。
+- **Phase 4B（推荐选做 / 桌面增强）**：跨代码仓活跃 Worker 轻量状态入口、主/后台角色化分层模型路由、全局唤醒热键与快捷投喂。
+- **Phase 4C（远期可选 / 外部接入）**：本地入站 Webhook 事件触发器、手机 IM（飞书/企微/Telegram）双向桥接、多仓早晚报与工单巡检配方模板。
 
 ### 文件级改造总表
 
@@ -503,3 +504,37 @@ export interface AssistantState {
 4. **辅助会话角色感知（`[Session Role]`）**：在 `/hooks/context-memory` 中仅对 `assistant-workspace` 内 `sessionId !== mainSessionId` 的辅助/旁聊会话瞬态注入角色说明（仍受 2KB UTF-8 预算约束，主对话零改动保住 Prompt Cache），使其能调用扩展工具但不会误认自己为主对话。
 5. **完整同源会话链接（`sessionUrl`）与展开提示词指纹归一化**：后台回调与工具返回统一输出完整同源 URL（`http://127.0.0.1:<port>/?session=<id>`），经桌面端 `setWindowOpenHandler` 在新页签打开并自动绑定对应任务组 `SidebarScope`，避开上游 Markdown 将裸 `/...` 误判为本地文件打开右侧预览报错；`hashPromptText` 对 `#session:` 与 `/skill:` 展开前后文本做统一归一化，防止误触发 `human_takeover`。
 6. **设置页轻量定时任务管理区与优雅退出收尾**：「设置 → 助手」底部提供定时任务列表、新建/编辑（含 `memory-sleep-review` 睡眠蒸馏模板防重复拼接）、启停、删除与立即运行（运行中自动轮询刷新状态）；退出确认仅针对后台活跃 Worker 与运行中定时任务（不拦截主对话自身交互思考），并在退出时通过 `AssistantService.shutdown()` 限时等待在途定时任务完成 `abortSession` 与自动归档请求。
+
+---
+
+## 十一、后续功能优化与扩展路线图（Phase 4 分级规划）
+
+在对标社区主流个人常驻 Bot（OpenClaw、Claude Cowork、Raycast Agents、Block Goose）并复盘前三阶段实测反馈后，后续优化严格按**必要性与投入产出比**分为三档推进，并明确划定不做边界。
+
+### 11.1 第一档：必做 / 核心内功补齐（Phase 4A —— 低成本高收益，补齐现有闭环缺口）
+
+| 编号 | 优化项 | 解决的真实痛点 | 核心改造范围 |
+| --- | --- | --- | --- |
+| **4A-1** | **一次性延时提醒（`once`）与无事静默巡检（`[NO_ALERT]`）** | ① 目前仅支持 5 字段周期 Cron（≥1 分钟），缺少“20 分钟后提醒我/检查构建”的原生一次性定时器；<br>② 周期巡检无异常时也会每轮唤醒主对话并弹系统 Toast 造成打扰；<br>③ 设置页手写 Cron 门槛高。 | `scheduler.ts`、`stores.ts`、`control-server.ts`、`settings/*`：支持 `kind: "cron" \| "once"`（`runAt` / `delaySeconds`，触发后自动停用/清理）与 `notifyOn: "always" \| "alert-only"`（识别 `[NO_ALERT]` 仅静默归档）；设置页增加常用频率预设与下次触发时间实时预览。 |
+| **4A-2** | **记忆检索增强、压缩抽取接线与一次性 Worker 自动归档** | ① `memory_search` 仅做单字符串 `.includes`，带空格多词检索极易 0 命中；<br>② `preCompactExtractor` 尚未在主进程注入轻量抽取实现，实际只走了正则关键词兜底；<br>③ 一次性通用调研 Worker 完工后长期堆积在 `assistant-tasks/general`。 | `control-server.ts`、`index.ts`、`worker-monitor.ts`：`memory_search` 升级为多词分词相关性打分 + 近期日期加权（纯内存零新数据库）；接入 ≤15s 超时 Fail-Open 的轻量无头压缩前抽取；新增一次性任务汇总后自动归档能力（`ephemeral` / `worker_complete`）。 |
+| **4A-3** | **细粒度命令护栏（高危硬熔断 + 只读免批）** | `smart` 模式对 Shell 命令全靠提示词自觉，而 `ask` 模式连 `git status` 等纯只读命令也逐条拦截确认，日常开启成本高。 | `types.ts`（`evaluateToolCallGuard`）：`smart` 模式下命中高危破坏性命令特征（如 `git push --force`、`git reset --hard`、递归强制删除等）自动升级为 `ask` 跨轮次确认；`ask` 模式下允许基础只读探测命令免批放行。 |
+
+### 11.2 第二档：推荐选做 / 桌面宿主体验增强（Phase 4B —— 视日常高频痛感按需挑做）
+
+| 编号 | 优化项 | 价值说明 | 核心改造范围 |
+| --- | --- | --- | --- |
+| **4B-1** | **跨代码仓活跃 Worker 轻量状态入口** | `groupKind: "repo"` 的代码仓 Worker 归属各仓库组，不在助手页签侧栏展示；在顶部栏/助手页签旁或托盘菜单增加轻量活跃任务胶囊/列表，突出显示 `waiting_input` 橙点并支持一键右侧分屏跳转或中止。 | `tabbar/*`、`tray.ts`、`worker-monitor.ts`（复用已有状态，不建独立重型看板窗口） |
+| **4B-2** | **角色化分层模型路由（Tiered Model Routing）** | 主对话保留强推理旗舰模型做拆解与汇总；设置页支持可选配置「后台轻量模型」，默认供定时巡检、压缩前抽取及通用轻调研 Worker 使用，显著降低 Token 成本与响应延迟。 | `settings/*`、`assistant-service.ts`、`scheduler.ts`、`worker-monitor.ts` |
+| **4B-3** | **全局唤醒热键与剪贴板/截图速投** | 发挥 Electron 托盘常驻优势，注册可选全局快捷键（如 `Alt+Space`）一键唤起窗口、切至最左助手固定页签并聚焦原生输入框，支持快速投喂剪贴板文本或截图。 | `index.ts`（`globalShortcut`）、`settings/*`、`tab-manager.ts` |
+
+### 11.3 第三档：远期可选 / 外部通道与事件驱动（Phase 4C —— 有跨端或自动化诉求时开启）
+
+- **4C-1 本地入站 Webhook 事件触发器**：提供可选的带独立 Token 鉴权回环/局域网 Webhook 端点，支持本地 Git Hooks、CI 脚本或监控告警主动 `POST` 事件唤醒助手（从纯时间轮询升级为事件驱动）。
+- **4C-2 移动端轻量 IM 桥接（Channels）**：可选对接飞书 / 企业微信 / Telegram / Bark，将高优阻塞事件（Worker `waiting_input`、巡检异常）推送至手机，并支持手机简短回复完成确认或派发任务。
+- **4C-3 开箱即用协调配方模板**：内置「多仓库今日 Git 提交 + 待办早晚报」「联动全局 Jira/GitHub Skill 工单巡检拆解」等一键创建模板。
+
+### 11.4 明确不做项（Out of Scope —— 坚守 `AGENTS.md` 边界）
+
+- **不引入新的数据库或重型存储引擎**：不引入 SQLite、本地向量数据库或常驻 Embedding 子进程，坚持版本化 JSON 原子写与 Markdown 文件记忆。
+- **不做重型可视化编排 UI**：不做节点连线工作流画布（DAG Workflow Builder）或独立的多 Agent 群聊看板窗口，坚持「助手对话即控制面 + 普通 `pi-web` 会话即执行面」。
+- **不侵入上游也不替代原生开发**：所有增强保持在桌面宿主与 `assistant-workspace` 专属目录内实现，随时可一键关闭降级。
