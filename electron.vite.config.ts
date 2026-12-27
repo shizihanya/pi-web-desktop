@@ -5,6 +5,9 @@ export default defineConfig({
   main: {
     build: {
       outDir: "out/main",
+      externalizeDeps: {
+        exclude: ["croner"],
+      },
       rollupOptions: {
         input: { index: resolve(__dirname, "src/main/index.ts") },
         external: ["electron"],

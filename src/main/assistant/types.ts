@@ -12,6 +12,10 @@ import type {
   AssistantModelsCatalog,
   AssistantPermissionMode,
   AssistantRuntimeStatus,
+  AssistantSchedule,
+  AssistantScheduleActionResult,
+  AssistantScheduleListItem,
+  AssistantScheduleUpsertInput,
   AssistantSettings,
   AssistantSettingsPatch,
   WorkerNotifyMode,
@@ -23,6 +27,10 @@ export type {
   AssistantModelsCatalog,
   AssistantPermissionMode,
   AssistantRuntimeStatus,
+  AssistantSchedule,
+  AssistantScheduleActionResult,
+  AssistantScheduleListItem,
+  AssistantScheduleUpsertInput,
   AssistantSettings,
   AssistantSettingsPatch,
   WorkerNotifyMode,
@@ -105,21 +113,6 @@ export interface PendingToolApproval {
   canonicalArgsHash: string;
   issuedUserTurnSeq: number;
   expiresAt: number;
-}
-
-export interface AssistantSchedule {
-  id: string;
-  name: string;
-  cron: string;
-  prompt: string;
-  enabled: boolean;
-  timeoutMs: number;
-  missedPolicy: "skip" | "run-once";
-  template?: "custom" | "memory-sleep-review";
-  model?: AssistantModelOverride | null;
-  lastRunAt?: number;
-  nextRunAt?: number;
-  lastStatus?: "ok" | "failed" | "timeout" | "skipped";
 }
 
 export interface AssistantControlInfo {
@@ -651,5 +644,39 @@ export function buildAssistantPiSettings(settings: AssistantSettings): Record<st
     defaultProvider: settings.model.provider,
     defaultModel: settings.model.modelId,
     ...(settings.model.thinkingLevel ? { defaultThinkingLevel: settings.model.thinkingLevel } : {}),
+  };
+}
+
+export interface QuitConfirmPrompt {
+  title: string;
+  message: string;
+  detail: string;
+  buttons: [string, string];
+}
+
+export function buildQuitConfirmPrompt(params: {
+  activeWorkers: number;
+  activeSchedules: number;
+  serverManaged: boolean;
+}): QuitConfirmPrompt | null {
+  const workers = Math.max(0, Math.trunc(params.activeWorkers));
+  const schedules = Math.max(0, Math.trunc(params.activeSchedules));
+  const total = workers + schedules;
+  if (total <= 0) return null;
+
+  const message = params.serverManaged
+    ? `仍有 ${total} 个任务正在运行，退出将中断本应用托管的 pi-web 服务与任务，确定退出吗？`
+    : `仍有 ${total} 个受托管任务正在跟进，退出将停止助手后台盯梢与定时任务（外部 pi-web 会话本身继续运行），确定退出吗？`;
+
+  const breakdown: string[] = [];
+  if (workers > 0) breakdown.push(`${workers} 个托管 Worker 任务`);
+  if (schedules > 0) breakdown.push(`${schedules} 个正在执行的定时任务`);
+  const detail = `含 ${breakdown.join("、")}。对话历史、记忆与规则会保留，下次启动自动对账。`;
+
+  return {
+    title: "确认退出 Pi Web Desktop",
+    message,
+    detail,
+    buttons: ["取消", "仍要退出"],
   };
 }

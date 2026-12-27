@@ -149,7 +149,10 @@ function appendPromptHash(hashes: string[], prompt: string): string[] {
   return next.slice(-MAX_PROMPT_HASHES);
 }
 
-function formatCallbackMessage(events: WorkerCallbackEvent[]): string {
+function formatCallbackMessage(
+  events: WorkerCallbackEvent[],
+  formatSessionUrl: (sessionId: string) => string,
+): string {
   const lines: string[] = [
     `${ASSISTANT_CALLBACK_MARKER} 收到 ${events.length} 条托管 Worker 状态更新：`,
   ];
@@ -166,9 +169,9 @@ function formatCallbackMessage(events: WorkerCallbackEvent[]): string {
     );
     if (ev.note) lines.push(`  说明：${ev.note}`);
     if (ev.summary) lines.push(`  摘要：${ev.summary.replace(/\n+/g, "\n  ")}`);
-    lines.push(`  链接：/?session=${encodeURIComponent(ev.sessionId)}`);
+    lines.push(`  链接：${formatSessionUrl(ev.sessionId)}`);
   }
-  lines.push("请评估是否继续通过 worker_send 推进，或向用户汇总并等待决定。");
+  lines.push("请评估是否继续通过 worker_send 推进，或向用户汇总并等待决定（展示给用户时请保留完整 http 链接）。");
   return lines.join("\n");
 }
 
@@ -1015,7 +1018,7 @@ export class WorkerMonitor {
     this.flushing = true;
     const batch = this.pendingCallbacks.splice(0);
     try {
-      const message = formatCallbackMessage(batch);
+      const message = formatCallbackMessage(batch, (id) => this.options.client.sessionUrl(id));
       this.callbackTurnActive = true;
       this.orchestratedInCallbackTurn = false;
       const deliveredHidden = this.options.deliverHiddenCallback
@@ -1105,7 +1108,7 @@ export class WorkerMonitor {
         });
         result.completed.push(task.id);
         notices.push(
-          `- [重启前已完成] ${task.title} (taskId=${task.id})：${summary.slice(0, 160)} — /?session=${encodeURIComponent(task.sessionId)}`,
+          `- [重启前已完成] ${task.title} (taskId=${task.id})：${summary.slice(0, 160)} — ${this.options.client.sessionUrl(task.sessionId)}`,
         );
       } else {
         this.options.taskStore.update(task.id, {
@@ -1115,7 +1118,7 @@ export class WorkerMonitor {
         });
         result.interrupted.push(task.id);
         notices.push(
-          `- [中断未完成] ${task.title} (taskId=${task.id})：重启期间中断，未自动重跑 — /?session=${encodeURIComponent(task.sessionId)}`,
+          `- [中断未完成] ${task.title} (taskId=${task.id})：重启期间中断，未自动重跑 — ${this.options.client.sessionUrl(task.sessionId)}`,
         );
       }
     }

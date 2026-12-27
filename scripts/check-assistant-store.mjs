@@ -23,6 +23,7 @@ import { WorkerMonitor } from "../src/main/assistant/worker-monitor.ts";
 import {
   ASSISTANT_CALLBACK_MARKER,
   DEFAULT_ASSISTANT_SETTINGS,
+  L1_MEMORY_MAX_BYTES,
   assistantControlFilePath,
   assistantWorkspaceDir,
 } from "../src/main/assistant/types.ts";
@@ -194,15 +195,21 @@ try {
   await post("/tools/scratchpad", { action: "set", content: "- [x] 已完成\n- [ ] 待检查通知" });
   const traverseRes = await (await post("/tools/memory_write", { path: "../.pi/APPEND_SYSTEM.md", content: "hack" })).json();
   const memCtx = await (await post("/hooks/context-memory", { sessionId: "main-1" })).json();
+  const otherCtx = await (await post("/hooks/context-memory", { sessionId: "other-chat-1" })).json();
   const memSearch = await (await post("/tools/memory_search", { query: "中文简洁" })).json();
   check(
-    "memory_write 拦截越界路径且 context-memory 正常瞬态注入",
+    "memory_write 拦截越界路径且 context-memory 仅对非主对话注入角色提示并控字节预算",
     traverseRes.ok === false &&
       memCtx.text.includes("中文简洁回复") &&
       memCtx.text.includes("待检查通知") &&
       !memCtx.text.includes("已完成") &&
+      !memCtx.text.includes("[Session Role]") &&
+      otherCtx.text.includes("[Session Role]") &&
+      otherCtx.text.includes("other-chat-1") &&
+      otherCtx.text.includes("main-1") &&
+      Buffer.byteLength(otherCtx.text, "utf8") <= L1_MEMORY_MAX_BYTES &&
       memSearch.text.includes("MEMORY.md"),
-    JSON.stringify({ traverseRes, memCtx, memSearch }),
+    JSON.stringify({ traverseRes, memCtx, otherCtx, memSearch }),
   );
 
   taskStore.upsert({

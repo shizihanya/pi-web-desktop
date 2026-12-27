@@ -30,11 +30,18 @@ import {
   type AssistantTaskStore,
 } from "./stores.ts";
 import {
+  DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT,
+  MEMORY_SLEEP_REVIEW_TEMPLATE_ID,
+  validateCronExpression,
+} from "./scheduler.ts";
+import {
+  L1_MEMORY_MAX_BYTES,
   ToolApprovalRegistry,
   buildL1MemoryInjection,
   evaluateToolCallGuard,
   hashCanonicalArgs,
   isAssistantMemoryPath,
+  truncateUtf8ByLineBoundary,
   type AssistantControlInfo,
   type AssistantSchedule,
   type AssistantSettings,
@@ -462,13 +469,27 @@ export class ControlServer {
       }
 
       if (url.pathname === "/hooks/context-memory") {
+        const sessionId = typeof body.sessionId === "string" ? body.sessionId.trim() : "";
+        const mainSessionId = this.options.getMainSessionId();
+        const rolePrefix =
+          mainSessionId && sessionId && sessionId !== "default" && sessionId !== mainSessionId
+            ? `[Session Role]\n当前是助手目录内的独立辅助/旁聊会话（sessionId=${sessionId}），不是助手主对话（主对话 sessionId=${mainSessionId}）。本会话仍可调用助手工具与记忆，但后台 Worker 回调与定时任务结果统一推送回主对话。`
+            : "";
+
         if (!this.options.getSettings().builtinMemoryEnabled) {
-          sendJson(res, 200, { ok: true, text: "" });
+          sendJson(res, 200, { ok: true, text: rolePrefix });
           return;
         }
         const memMd = safeReadText(join(this.memoryRoot(), "MEMORY.md"));
         const scratchMd = safeReadText(join(this.memoryRoot(), "SCRATCHPAD.md"));
-        const text = buildL1MemoryInjection(memMd, scratchMd);
+        const memoryText = buildL1MemoryInjection(memMd, scratchMd);
+        const text = rolePrefix
+          ? truncateUtf8ByLineBoundary(
+              memoryText ? `${rolePrefix}\n\n${memoryText}` : rolePrefix,
+              L1_MEMORY_MAX_BYTES,
+              "\n...(L1 记忆已按 2KB 预算截断，按需调用 memory_read 查看完整内容)",
+            ).text
+          : memoryText;
         sendJson(res, 200, { ok: true, text });
         return;
       }
@@ -728,7 +749,7 @@ export class ControlServer {
         if (!res.ok || !res.task) return { ok: false, text: res.error ?? "创建 Worker 失败" };
         return {
           ok: true,
-          text: `已后台派发 Worker：${res.task.title}\ntaskId=${res.task.id}\nsessionId=${res.task.sessionId}\ncwd=${res.task.cwd}\n链接：/?session=${encodeURIComponent(res.task.sessionId)}\n提示：任务已在后台异步运行，请直接简短告知用户并结束本轮，等待系统自动回调结果（勿用 bash/worker_read 轮询等待）。`,
+          text: `已后台派发 Worker：${res.task.title}\ntaskId=${res.task.id}\nsessionId=${res.task.sessionId}\ncwd=${res.task.cwd}\n链接：${this.options.client.sessionUrl(res.task.sessionId)}\n提示：任务已在后台异步运行，请直接简短告知用户并结束本轮，等待系统自动回调结果（展示给用户时请保留完整 http 链接，勿用 bash/worker_read 轮询等待）。`,
           details: res.task,
         };
       }
@@ -819,19 +840,50 @@ export class ControlServer {
           typeof args.id === "string" && args.id.trim()
             ? args.id.trim()
             : `sched-${randomUUID().slice(0, 8)}`;
-        const name = typeof args.name === "string" && args.name.trim() ? args.name.trim() : id;
-        const cron = typeof args.cron === "string" ? args.cron.trim() : "";
-        const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
-        if (!cron || !prompt) {
-          return { ok: false, text: "错误：cron 与 prompt 不能为空" };
-        }
         const existing = this.options.scheduleStore.get(id);
+        const template: "custom" | "memory-sleep-review" | undefined =
+          args.template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID || args.template === "custom"
+            ? args.template
+            : existing?.template;
+        const name =
+          typeof args.name === "string" && args.name.trim()
+            ? args.name.trim()
+            : existing?.name ||
+              (template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID ? "睡眠记忆蒸馏" : id);
+        const cron = typeof args.cron === "string" ? args.cron.trim() : "";
+        const rawPrompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+        const prompt =
+          rawPrompt ||
+          (template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID ? DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT : "");
+        if (!cron || !prompt) {
+          return {
+            ok: false,
+            text:
+              template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID
+                ? "错误：cron 不能为空"
+                : "错误：cron 与 prompt 不能为空",
+          };
+        }
+        const cronCheck = validateCronExpression(cron);
+        if (!cronCheck.valid) {
+          return { ok: false, text: `错误：${cronCheck.error}` };
+        }
+        const enabled = typeof args.enabled === "boolean" ? args.enabled : existing?.enabled ?? true;
+        const provider = typeof args.provider === "string" ? args.provider.trim() : "";
+        const modelId = typeof args.modelId === "string" ? args.modelId.trim() : "";
+        const thinkingLevel = typeof args.thinkingLevel === "string" ? args.thinkingLevel.trim() : "";
+        const model =
+          provider && modelId
+            ? { provider, modelId, ...(thinkingLevel ? { thinkingLevel } : {}) }
+            : args.model === null
+              ? null
+              : existing?.model;
         const schedule: AssistantSchedule = {
           id,
           name,
           cron,
           prompt,
-          enabled: typeof args.enabled === "boolean" ? args.enabled : existing?.enabled ?? true,
+          enabled,
           timeoutMs:
             typeof args.timeoutMs === "number" ? args.timeoutMs : existing?.timeoutMs ?? 600_000,
           missedPolicy:
@@ -840,15 +892,19 @@ export class ControlServer {
               : args.missedPolicy === "skip"
                 ? "skip"
                 : existing?.missedPolicy ?? "skip",
-          ...(args.template === "memory-sleep-review" || args.template === "custom"
-            ? { template: args.template }
-            : existing?.template
-              ? { template: existing.template }
-              : {}),
+          ...(template ? { template } : {}),
+          ...(model !== undefined ? { model } : {}),
+          ...(existing?.lastRunAt !== undefined ? { lastRunAt: existing.lastRunAt } : {}),
+          ...(existing?.lastStatus !== undefined ? { lastStatus: existing.lastStatus } : {}),
+          ...(enabled && cronCheck.nextRunAt ? { nextRunAt: cronCheck.nextRunAt } : {}),
         };
         const saved = this.options.scheduleStore.upsert(schedule);
         this.options.onScheduleChanged?.();
-        return { ok: true, text: `已保存定时任务：${saved.name} (id=${saved.id}, cron="${saved.cron}")`, details: saved };
+        return {
+          ok: true,
+          text: `已保存定时任务：${saved.name} (id=${saved.id}, cron="${saved.cron}"${saved.nextRunAt ? `, next=${new Date(saved.nextRunAt).toISOString()}` : ""})`,
+          details: saved,
+        };
       }
 
       case "schedule_delete": {

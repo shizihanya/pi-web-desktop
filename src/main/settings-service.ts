@@ -4,6 +4,9 @@ import {
   SETTINGS_IPC,
   type AssistantModelsCatalog,
   type AssistantRuntimeStatus,
+  type AssistantScheduleActionResult,
+  type AssistantScheduleListItem,
+  type AssistantScheduleUpsertInput,
   type LanAddress,
   type PiUpdateProgress,
   type PiUpdateResult,
@@ -535,6 +538,39 @@ export class SettingsService {
       }
       return this.view();
     });
+    ipcMain.handle(SETTINGS_IPC.listAssistantSchedules, (): AssistantScheduleListItem[] => {
+      return this.deps.getAssistant?.()?.listSchedules() ?? [];
+    });
+    ipcMain.handle(
+      SETTINGS_IPC.upsertAssistantSchedule,
+      (_event, input: AssistantScheduleUpsertInput): AssistantScheduleActionResult => {
+        const assistant = this.deps.getAssistant?.();
+        if (!assistant) {
+          return { ok: false, error: "助手服务尚未初始化", schedules: [] };
+        }
+        return assistant.upsertSchedule(input);
+      },
+    );
+    ipcMain.handle(
+      SETTINGS_IPC.deleteAssistantSchedule,
+      (_event, id: string): AssistantScheduleActionResult => {
+        const assistant = this.deps.getAssistant?.();
+        if (!assistant) {
+          return { ok: false, error: "助手服务尚未初始化", schedules: [] };
+        }
+        return assistant.deleteSchedule(String(id ?? ""));
+      },
+    );
+    ipcMain.handle(
+      SETTINGS_IPC.runAssistantScheduleNow,
+      (_event, id: string): AssistantScheduleActionResult => {
+        const assistant = this.deps.getAssistant?.();
+        if (!assistant) {
+          return { ok: false, error: "助手服务尚未初始化", schedules: [] };
+        }
+        return assistant.runScheduleNow(String(id ?? ""));
+      },
+    );
   }
 
   private failure(message: string): SaveResult {

@@ -553,17 +553,20 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
   registerControlTool(
     "schedule_upsert",
     "创建或更新定时任务",
-    "创建或修改一条主进程常驻定时任务规则。",
+    "创建或修改一条主进程常驻定时任务规则（标准 5 字段 cron；template=memory-sleep-review 时可省略 prompt）。",
     "Create or update a scheduled assistant task",
     Type.Object({
       id: Type.Optional(Type.String()),
       name: Type.String(),
       cron: Type.String(),
-      prompt: Type.String(),
+      prompt: Type.Optional(Type.String({ description: "template=memory-sleep-review 时可省略" })),
       enabled: Type.Optional(Type.Boolean()),
       timeoutMs: Type.Optional(Type.Number()),
       missedPolicy: Type.Optional(Type.Union([Type.Literal("skip"), Type.Literal("run-once")])),
       template: Type.Optional(Type.Union([Type.Literal("custom"), Type.Literal("memory-sleep-review")])),
+      provider: Type.Optional(Type.String({ description: "可选：指定模型 provider" })),
+      modelId: Type.Optional(Type.String({ description: "可选：指定模型 modelId" })),
+      thinkingLevel: Type.Optional(Type.String({ description: "可选：指定 thinkingLevel" })),
     }),
   );
 

@@ -12,6 +12,8 @@ export interface IpcContext {
   manager: ServerManager;
   /** 服务就绪后的回调（首次启动 / 手动重试都走这里） */
   onReady: (url: string) => void;
+  /** 统一退出入口（覆盖活跃任务二次确认） */
+  onQuit?: () => void | Promise<void>;
 }
 
 export function registerIpc(context: IpcContext): void {
@@ -35,8 +37,9 @@ export function registerIpc(context: IpcContext): void {
     await shell.openPath(dataDir());
   });
 
-  ipcMain.handle(IPC.quit, () => {
-    app.quit();
+  ipcMain.handle(IPC.quit, async () => {
+    if (context.onQuit) await context.onQuit();
+    else app.quit();
   });
 
   manager.onState((state) => {

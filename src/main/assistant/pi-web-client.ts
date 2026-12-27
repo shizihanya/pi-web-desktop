@@ -333,6 +333,21 @@ export class PiWebClient {
     this.authCircuitReason = null;
   }
 
+  baseUrl(): string | null {
+    return this.getBaseUrl();
+  }
+
+  /**
+   * 构造带协议的完整同源会话 URL（如 http://127.0.0.1:30141/?session=<id>）。
+   * 避免 pi-web Markdown 渲染器把相对路径 /?session=... 误判为本地文件并打开右侧预览面板。
+   */
+  sessionUrl(sessionId: string): string {
+    const rel = `/?session=${encodeURIComponent(sessionId)}`;
+    const base = this.getBaseUrl()?.trim();
+    if (!base) return rel;
+    return `${base.replace(/\/+$/, "")}${rel}`;
+  }
+
   private async buildHeaders(hasJsonBody: boolean): Promise<Record<string, string>> {
     const headers: Record<string, string> = {};
     if (hasJsonBody) {
@@ -647,6 +662,7 @@ export class PiWebClient {
 
   async createAndPromptSession(
     params: CreateAndPromptParams,
+    options?: { timeoutMs?: number; signal?: AbortSignal },
   ): Promise<PiWebResult<EnsureSessionResponse>> {
     const body: Record<string, unknown> = {
       cwd: params.cwd,
@@ -659,7 +675,7 @@ export class PiWebClient {
     }
     if (params.thinkingLevel) body.thinkingLevel = params.thinkingLevel;
     if (params.toolNames) body.toolNames = params.toolNames;
-    return this.request<EnsureSessionResponse>("POST", "/api/agent/new", body);
+    return this.request<EnsureSessionResponse>("POST", "/api/agent/new", body, options);
   }
 
   /**

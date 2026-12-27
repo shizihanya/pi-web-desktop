@@ -337,7 +337,7 @@ const FEATURES = [
   },
   {
     id: "assistant",
-    label: "全局助手 Assistant（PLAN-05 Phase 1 & 2）",
+    label: "全局助手 Assistant（PLAN-05 Phase 1–3）",
     ours: [
       {
         file: "src/main/assistant/pi-web-client.ts",
@@ -356,6 +356,7 @@ const FEATURES = [
           "pi_web_session",
           "Authorization",
           "429",
+          "sessionUrl",
         ],
       },
       {
@@ -371,6 +372,10 @@ const FEATURES = [
           "PI_WEB_DESKTOP_DISABLE_ASSISTANT",
           "controlServer",
           "workerMonitor",
+          "scheduler",
+          "activeTaskSummary",
+          "listSchedules",
+          "upsertSchedule",
           "reconcileOnBoot",
         ],
       },
@@ -384,6 +389,7 @@ const FEATURES = [
           "ToolApprovalRegistry",
           "buildL1MemoryInjection",
           "resolveWorkerDirectory",
+          "buildQuitConfirmPrompt",
         ],
       },
       {
@@ -406,6 +412,7 @@ const FEATURES = [
           "/hooks/after-compact",
           "/tools/",
           "timingSafeEqual",
+          "validateCronExpression",
         ],
       },
       {
@@ -430,6 +437,33 @@ const FEATURES = [
           "reconcileOnBoot",
           "shouldSuppressSessionNotification",
         ],
+      },
+      {
+        file: "src/main/assistant/scheduler.ts",
+        needles: [
+          "AssistantScheduler",
+          "validateCronExpression",
+          "memory-sleep-review",
+          "buildMemorySleepReviewPrompt",
+          "triggerNow",
+        ],
+      },
+      {
+        file: "src/preload/settings.ts",
+        needles: [
+          "listAssistantSchedules",
+          "upsertAssistantSchedule",
+          "deleteAssistantSchedule",
+          "runAssistantScheduleNow",
+        ],
+      },
+      {
+        file: "electron.vite.config.ts",
+        needles: ["externalizeDeps", "croner"],
+      },
+      {
+        file: "src/main/index.ts",
+        needles: ["requestQuit", "buildQuitConfirmPrompt", "activeTaskSummary"],
       },
     ],
     upstream: [

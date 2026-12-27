@@ -1,6 +1,9 @@
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
 import type {
   AssistantModelsCatalog,
+  AssistantScheduleActionResult,
+  AssistantScheduleListItem,
+  AssistantScheduleUpsertInput,
   LanAddress,
   PiUpdateProgress,
   PiUpdateResult,
@@ -27,6 +30,10 @@ const CH = {
   piUpdateEvent: "settings:pi-update-event",
   listAssistantModels: "settings:assistant-models",
   retryAssistantTrust: "settings:assistant-retry-trust",
+  listAssistantSchedules: "settings:assistant-schedules-list",
+  upsertAssistantSchedule: "settings:assistant-schedules-upsert",
+  deleteAssistantSchedule: "settings:assistant-schedules-delete",
+  runAssistantScheduleNow: "settings:assistant-schedules-run-now",
 } as const;
 
 const api: SettingsApi = {
@@ -54,6 +61,14 @@ const api: SettingsApi = {
     ipcRenderer.invoke(CH.listAssistantModels) as Promise<AssistantModelsCatalog>,
   retryAssistantTrust: () =>
     ipcRenderer.invoke(CH.retryAssistantTrust) as Promise<SettingsView>,
+  listAssistantSchedules: () =>
+    ipcRenderer.invoke(CH.listAssistantSchedules) as Promise<AssistantScheduleListItem[]>,
+  upsertAssistantSchedule: (input: AssistantScheduleUpsertInput) =>
+    ipcRenderer.invoke(CH.upsertAssistantSchedule, input) as Promise<AssistantScheduleActionResult>,
+  deleteAssistantSchedule: (id: string) =>
+    ipcRenderer.invoke(CH.deleteAssistantSchedule, id) as Promise<AssistantScheduleActionResult>,
+  runAssistantScheduleNow: (id: string) =>
+    ipcRenderer.invoke(CH.runAssistantScheduleNow, id) as Promise<AssistantScheduleActionResult>,
 };
 
 contextBridge.exposeInMainWorld("piWebSettings", api);

@@ -1,4 +1,4 @@
-import { app, Menu, type MenuItemConstructorOptions } from "electron";
+import { Menu, type MenuItemConstructorOptions } from "electron";
 import type { SplitPreset } from "../shared/split";
 
 export interface MenuContext {
@@ -18,6 +18,7 @@ export interface MenuContext {
   showServerStatus: () => void;
   checkUpdates: () => void;
   showAbout: () => void;
+  quit: () => void;
 }
 
 /**
@@ -34,7 +35,7 @@ export function installAppMenu(context: MenuContext): void {
         { type: "separator" },
         { label: "设置…", click: () => context.openSettings() },
         { type: "separator" },
-        { label: "退出", click: () => app.quit() },
+        { label: "退出", click: () => context.quit() },
       ],
     },
     {

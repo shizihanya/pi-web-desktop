@@ -11,6 +11,7 @@
  * 本模块不 import electron，可被回归脚本使用临时目录 + mock PiWebClient 直接验证。
  */
 
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { SidebarScope } from "../../shared/types.ts";
@@ -19,8 +20,16 @@ import { normalizeFolderPath } from "../tabs/sidebar-scope-model.ts";
 import { ControlServer } from "./control-server.ts";
 import { ASSISTANT_EXTENSION_FILENAME, buildAssistantExtensionSource } from "./extension-template.ts";
 import { isBusyAgentState, type PiWebClient, type SessionSummaryInfo } from "./pi-web-client.ts";
+import {
+  AssistantScheduler,
+  DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT,
+  MEMORY_SLEEP_REVIEW_TEMPLATE_ID,
+  validateCronExpression,
+  type ScheduleNotificationEvent,
+} from "./scheduler.ts";
 import { AssistantScheduleStore, AssistantStateStore, AssistantTaskStore } from "./stores.ts";
 import {
+  DEFAULT_SCHEDULE_TIMEOUT_MS,
   assistantControlFilePath,
   assistantTasksGeneralDir,
   assistantWorkspaceDir,
@@ -31,6 +40,10 @@ import {
   type AssistantControlInfo,
   type AssistantModelsCatalog,
   type AssistantRuntimeStatus,
+  type AssistantSchedule,
+  type AssistantScheduleActionResult,
+  type AssistantScheduleListItem,
+  type AssistantScheduleUpsertInput,
   type AssistantSettings,
 } from "./types.ts";
 import {
@@ -54,6 +67,7 @@ export interface AssistantServiceOptions {
   isSessionOpenInAnyTab?: (sessionId: string) => boolean;
   onOpenWorkerTab?: (sessionId: string, options?: { splitRight?: boolean }) => boolean | void;
   onNotifyHighPriority?: (event: WorkerAlertNotification) => void;
+  onNotifyScheduleResult?: (event: ScheduleNotificationEvent) => void;
   onRefreshMainTab?: (mainSessionId: string) => void;
   onScheduleChanged?: () => void;
   onRunScheduleNow?: (scheduleId: string) => Promise<{ ok: boolean; message?: string; error?: string }>;
@@ -63,6 +77,8 @@ export interface AssistantServiceOptions {
     signal: AbortSignal;
   }) => Promise<string | null>;
   startControlServer?: boolean;
+  startScheduler?: boolean;
+  schedulerPollIntervalMs?: number;
   workerPollIntervalMs?: number;
   workerMicroBatchMs?: number;
   approvalTtlMs?: number;
@@ -97,12 +113,14 @@ export class AssistantService {
   readonly taskStore: AssistantTaskStore;
   readonly scheduleStore: AssistantScheduleStore;
   readonly workerMonitor: WorkerMonitor;
+  readonly scheduler: AssistantScheduler;
   readonly controlServer: ControlServer;
 
   private readonly options: AssistantServiceOptions;
   private readonly env: Record<string, string | undefined>;
   private readonly busyRetryMs: number;
   private readonly startControlServerEnabled: boolean;
+  private readonly startSchedulerEnabled: boolean;
   private currentStatus: AssistantRuntimeStatus;
   private lastCompat: CompatVerdict;
   private serialChain: Promise<unknown> = Promise.resolve();
@@ -121,11 +139,24 @@ export class AssistantService {
     this.env = options.env ?? process.env;
     this.busyRetryMs = Math.max(20, options.busyRetryMs ?? 2_000);
     this.startControlServerEnabled = options.startControlServer !== false;
+    this.startSchedulerEnabled = options.startScheduler !== false;
     this.workspaceDir = assistantWorkspaceDir(options.dataDir);
     this.tasksGeneralDir = assistantTasksGeneralDir(options.dataDir);
     this.store = new AssistantStateStore(options.dataDir);
     this.taskStore = new AssistantTaskStore(options.dataDir);
     this.scheduleStore = new AssistantScheduleStore(options.dataDir);
+    const deliverHiddenCallback = async (sessionId: string, message: string): Promise<boolean> => {
+      if (this.controlServer.pushSessionCallback(sessionId, message)) return true;
+      // 会话可能已空闲回收：先 get_state 唤醒扩展并短暂等待 SSE 连接
+      await options.client.sendAgentCommand(sessionId, { type: "get_state" });
+      for (let i = 0; i < 8; i += 1) {
+        if (this.controlServer.hasEventClient(sessionId)) {
+          return this.controlServer.pushSessionCallback(sessionId, message);
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      return false;
+    };
     this.workerMonitor = new WorkerMonitor({
       client: options.client,
       taskStore: this.taskStore,
@@ -138,20 +169,22 @@ export class AssistantService {
       onNotifyHighPriority: options.onNotifyHighPriority,
       onRefreshMainTab: options.onRefreshMainTab,
       onLog: options.onLog,
-      deliverHiddenCallback: async (sessionId, message) => {
-        if (this.controlServer.pushSessionCallback(sessionId, message)) return true;
-        // 会话可能已空闲回收：先 get_state 唤醒扩展并短暂等待 SSE 连接
-        await options.client.sendAgentCommand(sessionId, { type: "get_state" });
-        for (let i = 0; i < 8; i += 1) {
-          if (this.controlServer.hasEventClient(sessionId)) {
-            return this.controlServer.pushSessionCallback(sessionId, message);
-          }
-          await new Promise((r) => setTimeout(r, 50));
-        }
-        return false;
-      },
+      deliverHiddenCallback,
       pollIntervalMs: options.workerPollIntervalMs,
       microBatchMs: options.workerMicroBatchMs,
+    });
+    this.scheduler = new AssistantScheduler({
+      client: options.client,
+      scheduleStore: this.scheduleStore,
+      workspaceDir: this.workspaceDir,
+      getSettings: options.getSettings,
+      getMainSessionId: () => this.currentStatus.mainSessionId,
+      getSharedRunningSnapshot: options.getSharedRunningSnapshot,
+      deliverHiddenCallback,
+      onNotify: options.onNotifyScheduleResult,
+      onRefreshMainTab: options.onRefreshMainTab,
+      onLog: options.onLog,
+      pollIntervalMs: options.schedulerPollIntervalMs,
     });
     this.controlServer = new ControlServer({
       dataDir: options.dataDir,
@@ -163,8 +196,13 @@ export class AssistantService {
       getSettings: options.getSettings,
       getMainSessionId: () => this.currentStatus.mainSessionId,
       onOpenWorkerTab: options.onOpenWorkerTab,
-      onScheduleChanged: options.onScheduleChanged,
-      onRunScheduleNow: options.onRunScheduleNow,
+      onScheduleChanged: () => {
+        this.scheduler.sync();
+        options.onScheduleChanged?.();
+      },
+      onRunScheduleNow:
+        options.onRunScheduleNow ??
+        (async (scheduleId) => this.scheduler.triggerNow(scheduleId)),
       preCompactExtractor: options.preCompactExtractor,
       onLog: options.onLog,
       approvalTtlMs: options.approvalTtlMs,
@@ -213,8 +251,128 @@ export class AssistantService {
     return this.controlServer.getInfo();
   }
 
+  activeTaskSummary(): { workers: number; schedules: number; total: number } {
+    if (!this.isEffectivelyEnabled()) {
+      return { workers: 0, schedules: 0, total: 0 };
+    }
+    const workers = this.workerMonitor.activeTaskCount();
+    const schedules = this.scheduler.activeRunCount();
+    return { workers, schedules, total: workers + schedules };
+  }
+
   activeManagedTaskCount(): number {
-    return this.workerMonitor.activeTaskCount();
+    return this.activeTaskSummary().total;
+  }
+
+  listSchedules(): AssistantScheduleListItem[] {
+    return this.scheduleStore.list().map((item) => ({
+      ...item,
+      running: this.scheduler.isRunning(item.id),
+    }));
+  }
+
+  upsertSchedule(input: AssistantScheduleUpsertInput): AssistantScheduleActionResult {
+    const id =
+      typeof input.id === "string" && input.id.trim()
+        ? input.id.trim()
+        : `sched-${randomUUID().slice(0, 8)}`;
+    const existing = this.scheduleStore.get(id);
+    const template: "custom" | "memory-sleep-review" | undefined =
+      input.template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID || input.template === "custom"
+        ? input.template
+        : existing?.template;
+    const name =
+      typeof input.name === "string" && input.name.trim()
+        ? input.name.trim()
+        : existing?.name ||
+          (template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID ? "睡眠记忆蒸馏" : id);
+    const cron = typeof input.cron === "string" ? input.cron.trim() : "";
+    const rawPrompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
+    const prompt =
+      rawPrompt ||
+      (template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID ? DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT : "");
+
+    if (!cron) {
+      return { ok: false, error: "cron 表达式不能为空", schedules: this.listSchedules() };
+    }
+    if (!prompt) {
+      return { ok: false, error: "请填写任务提示词", schedules: this.listSchedules() };
+    }
+    const cronCheck = validateCronExpression(cron);
+    if (!cronCheck.valid) {
+      return { ok: false, error: cronCheck.error, schedules: this.listSchedules() };
+    }
+
+    const enabled = typeof input.enabled === "boolean" ? input.enabled : existing?.enabled ?? true;
+    const model = input.model !== undefined ? input.model : existing?.model;
+    const schedule: AssistantSchedule = {
+      id,
+      name,
+      cron,
+      prompt,
+      enabled,
+      timeoutMs:
+        typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs)
+          ? input.timeoutMs
+          : existing?.timeoutMs ?? DEFAULT_SCHEDULE_TIMEOUT_MS,
+      missedPolicy:
+        input.missedPolicy === "run-once"
+          ? "run-once"
+          : input.missedPolicy === "skip"
+            ? "skip"
+            : existing?.missedPolicy ?? "skip",
+      ...(template ? { template } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(existing?.lastRunAt !== undefined ? { lastRunAt: existing.lastRunAt } : {}),
+      ...(existing?.lastStatus !== undefined ? { lastStatus: existing.lastStatus } : {}),
+      ...(enabled && cronCheck.nextRunAt ? { nextRunAt: cronCheck.nextRunAt } : {}),
+    };
+    const saved = this.scheduleStore.upsert(schedule);
+    this.scheduler.sync();
+    this.options.onScheduleChanged?.();
+    return {
+      ok: true,
+      message: `已保存定时任务「${saved.name}」`,
+      schedules: this.listSchedules(),
+    };
+  }
+
+  deleteSchedule(id: string): AssistantScheduleActionResult {
+    const cleanId = id.trim();
+    if (!cleanId) {
+      return { ok: false, error: "定时任务 ID 不能为空", schedules: this.listSchedules() };
+    }
+    const deleted = this.scheduleStore.delete(cleanId);
+    if (deleted) {
+      this.scheduler.sync();
+      this.options.onScheduleChanged?.();
+    }
+    return {
+      ok: deleted,
+      ...(deleted ? { message: "已删除定时任务" } : { error: `未找到定时任务：${cleanId}` }),
+      schedules: this.listSchedules(),
+    };
+  }
+
+  runScheduleNow(id: string): AssistantScheduleActionResult {
+    const cleanId = id.trim();
+    if (!cleanId) {
+      return { ok: false, error: "定时任务 ID 不能为空", schedules: this.listSchedules() };
+    }
+    if (!this.isEffectivelyEnabled() || !this.currentStatus.ready) {
+      return {
+        ok: false,
+        error: "请先启用并等待全局助手就绪后再运行定时任务",
+        schedules: this.listSchedules(),
+      };
+    }
+    const res = this.scheduler.triggerNow(cleanId);
+    return {
+      ok: res.ok,
+      ...(res.message ? { message: res.message } : {}),
+      ...(res.error ? { error: res.error } : {}),
+      schedules: this.listSchedules(),
+    };
   }
 
   shouldSuppressNotification(sessionId: string | null): boolean {
@@ -281,6 +439,7 @@ export class AssistantService {
       if (isAssistantDisabledByEnv(this.env) || !next.enabled) {
         this.clearRetryTimer();
         this.resetPendingHotSync();
+        this.scheduler.stop();
         this.workerMonitor.stop();
         await this.controlServer.stop();
         const saved = this.store.load();
@@ -463,6 +622,7 @@ export class AssistantService {
     this.disposed = true;
     this.clearRetryTimer();
     this.resetPendingHotSync();
+    this.scheduler.dispose();
     this.workerMonitor.dispose();
     this.controlServer.cleanupControlFileSync();
     void this.controlServer.stop();
@@ -477,6 +637,7 @@ export class AssistantService {
     if (disabledByEnv || !settings.enabled) {
       this.clearRetryTimer();
       this.resetPendingHotSync();
+      this.scheduler.stop();
       this.workerMonitor.stop();
       await this.controlServer.stop();
       this.updateState(
@@ -500,6 +661,7 @@ export class AssistantService {
     }
 
     if (this.options.client.isAuthCircuitOpen()) {
+      this.scheduler.stop();
       this.workerMonitor.stop();
       const info = this.options.client.authCircuitInfo();
       this.markDegraded(info.reason ?? "鉴权已熔断，请检查登录状态或密码后重试");
@@ -687,6 +849,9 @@ export class AssistantService {
       },
     );
     this.workerMonitor.start();
+    if (this.startSchedulerEnabled) {
+      this.scheduler.start();
+    }
     if (!this.bootReconciled) {
       this.bootReconciled = true;
       void this.workerMonitor.reconcileOnBoot().catch((error: unknown) => {
@@ -837,6 +1002,7 @@ export class AssistantService {
     mainSessionId = this.currentStatus.mainSessionId,
     workspaceTrusted = this.currentStatus.workspaceTrusted,
   ): void {
+    this.scheduler.stop();
     this.workerMonitor.stop();
     this.options.onLog?.(`[assistant] 降级：${reason}`);
     this.updateState(

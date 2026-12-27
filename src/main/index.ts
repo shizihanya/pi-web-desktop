@@ -25,6 +25,7 @@ import {
   assistantExcludedRoots,
   assistantTasksRootDir,
   assistantWorkspaceDir,
+  buildQuitConfirmPrompt,
   isAssistantDisabledByEnv,
 } from "./assistant/types";
 import {
@@ -82,6 +83,7 @@ let notificationHost: NotificationHostHandle | null = null;
 let pendingNotificationPath: string | null = null;
 let bootsOnce = false;
 let quitting = false;
+let quitConfirmPromise: Promise<boolean> | null = null;
 let lastReadyUrl: string | null = null;
 let autoShortcutWatcher: ReturnType<typeof watchAutoShortcuts> | null = null;
 
@@ -165,6 +167,17 @@ async function boot(): Promise<void> {
         event.targetPath,
       );
     },
+    onNotifyScheduleResult: (event) => {
+      notificationHost?.emitSystemNotification(
+        {
+          title: event.title,
+          body: event.body,
+          tag: event.tag,
+          silent: false,
+        },
+        event.targetPath,
+      );
+    },
     onRefreshMainTab: (mainSessionId) => tabs?.refreshAssistantTabIfIdle(mainSessionId),
   });
 
@@ -175,7 +188,13 @@ async function boot(): Promise<void> {
     onChange: applyRuntimeSettings,
   });
 
-  registerIpc({ manager, onReady: (url) => void showMainWindow(url) });
+  registerIpc({
+    manager,
+    onReady: (url) => void showMainWindow(url),
+    onQuit: async () => {
+      await requestQuit();
+    },
+  });
   registerTabIpc(() => tabs, () => {
     openSettingsWindow(mainWindow);
   });
@@ -247,8 +266,7 @@ async function boot(): Promise<void> {
     openLog: () => void shell.openPath(logFilePath()),
     openSettings: () => openSettingsWindow(mainWindow),
     quit: () => {
-      quitting = true;
-      app.quit();
+      void requestQuit();
     },
   });
   tray.create();
@@ -279,6 +297,7 @@ async function boot(): Promise<void> {
     showServerStatus: () => void showServerStatus(),
     checkUpdates: () => void checkPiWebUpdates(),
     showAbout: () => void showAbout(),
+    quit: () => void requestQuit(),
   });
 
   manager.onState((state) => {
@@ -454,6 +473,11 @@ function ensureMainWindow(): BrowserWindow {
       event.preventDefault();
       win.hide();
       tray.showMinimizeBalloon();
+      return;
+    }
+    if ((assistantService?.activeManagedTaskCount() ?? 0) > 0) {
+      event.preventDefault();
+      void requestQuit();
     }
   });
   win.on("closed", () => {
@@ -1341,19 +1365,74 @@ function runSelftest(): void {
 
 /* ----------------------------- 退出 ----------------------------- */
 
+function requestQuit(): Promise<boolean> {
+  if (quitting) return Promise.resolve(true);
+  if (quitConfirmPromise) return quitConfirmPromise;
+
+  const active = assistantService?.activeTaskSummary() ?? {
+    workers: 0,
+    schedules: 0,
+    total: 0,
+  };
+  const prompt = buildQuitConfirmPrompt({
+    activeWorkers: active.workers,
+    activeSchedules: active.schedules,
+    serverManaged: manager?.getState().managed ?? false,
+  });
+
+  if (!prompt) {
+    quitting = true;
+    app.quit();
+    return Promise.resolve(true);
+  }
+
+  const parent =
+    mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : undefined;
+  const dialogOptions: Electron.MessageBoxOptions = {
+    type: "warning",
+    title: prompt.title,
+    message: prompt.message,
+    detail: prompt.detail,
+    buttons: [...prompt.buttons],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true,
+  };
+
+  quitConfirmPromise = (
+    parent ? dialog.showMessageBox(parent, dialogOptions) : dialog.showMessageBox(dialogOptions)
+  )
+    .then((result) => {
+      if (result.response === 1) {
+        quitting = true;
+        app.quit();
+        return true;
+      }
+      return false;
+    })
+    .finally(() => {
+      quitConfirmPromise = null;
+    });
+  return quitConfirmPromise;
+}
+
 app.on("window-all-closed", () => {
   if (quitting) {
     app.quit();
     return;
   }
   if (loadSettings().closeBehavior === "tray" && tray?.exists) return; // 托盘常驻
-  quitting = true;
-  app.quit();
+  void requestQuit();
 });
 
 let cleanupDone = false;
 app.on("before-quit", (event) => {
   if (cleanupDone || !manager) return;
+  if (!quitting && (assistantService?.activeManagedTaskCount() ?? 0) > 0) {
+    event.preventDefault();
+    void requestQuit();
+    return;
+  }
   quitting = true;
   autoShortcutWatcher?.close();
   autoShortcutWatcher = null;

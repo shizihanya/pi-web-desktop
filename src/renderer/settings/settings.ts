@@ -2,6 +2,7 @@ import type {
   AssistantModelOption,
   AssistantModelOverride,
   AssistantPermissionMode,
+  AssistantScheduleListItem,
   LanAddress,
   PiUpdateProgress,
   PiWebUpdateProgress,
@@ -42,6 +43,18 @@ const assistantWorkerNotify = el<HTMLSelectElement>("assistant-worker-notify");
 const assistantMaxAutoTurns = el<HTMLInputElement>("assistant-max-auto-turns");
 const assistantHideNormal = el<HTMLInputElement>("assistant-hide-normal");
 const assistantBuiltinMemory = el<HTMLInputElement>("assistant-builtin-memory");
+const schedNewBtn = el<HTMLButtonElement>("assistant-schedule-new");
+const schedRefreshBtn = el<HTMLButtonElement>("assistant-schedule-refresh");
+const schedForm = el<HTMLDivElement>("assistant-schedule-form");
+const schedName = el<HTMLInputElement>("sched-name");
+const schedTemplate = el<HTMLSelectElement>("sched-template");
+const schedCron = el<HTMLInputElement>("sched-cron");
+const schedMissed = el<HTMLSelectElement>("sched-missed");
+const schedPromptLabel = el<HTMLSpanElement>("sched-prompt-label");
+const schedPrompt = el<HTMLTextAreaElement>("sched-prompt");
+const schedCancelBtn = el<HTMLButtonElement>("sched-cancel");
+const schedSaveBtn = el<HTMLButtonElement>("sched-save");
+const schedList = el<HTMLUListElement>("assistant-schedules-list");
 const port = el<HTMLInputElement>("port");
 const portNote = el<HTMLElement>("port-note");
 const piwebInfo = el<HTMLElement>("piweb-info");
@@ -77,6 +90,9 @@ let assistantModels: AssistantModelOption[] = [];
 let assistantModelsLoaded = false;
 let assistantModelsError: string | null = null;
 let assistantSavedModel: AssistantModelOverride | null = null;
+let assistantSchedules: AssistantScheduleListItem[] = [];
+let editingScheduleId: string | null = null;
+let scheduleBusy = false;
 
 const PHASE_LABEL: Record<SettingsView["server"]["phase"], string> = {
   idle: "未启动",
@@ -122,8 +138,217 @@ function activateSection(id: string): void {
   for (const item of sections) item.hidden = item.id !== id;
   contentScroll.scrollTop = sectionScroll.get(id) ?? 0;
 
-  if (id === "section-assistant" && (!assistantModelsLoaded || assistantModelsError)) {
-    void refreshAssistantModels();
+  if (id === "section-assistant") {
+    if (!assistantModelsLoaded || assistantModelsError) {
+      void refreshAssistantModels();
+    }
+    void refreshAssistantSchedules();
+  }
+}
+
+const SCHEDULE_STATUS_LABEL: Record<NonNullable<AssistantScheduleListItem["lastStatus"]>, string> = {
+  ok: "成功",
+  failed: "失败",
+  timeout: "超时",
+  skipped: "已跳过",
+};
+
+function formatScheduleTime(ts?: number): string {
+  if (typeof ts !== "number" || !Number.isFinite(ts)) return "—";
+  const d = new Date(ts);
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function updateScheduleTemplateHint(): void {
+  const isSleep = schedTemplate.value === "memory-sleep-review";
+  schedPromptLabel.textContent = isSleep ? "补充要求（留空使用睡眠蒸馏默认提示词）" : "任务提示词";
+  schedPrompt.placeholder = isSleep
+    ? "留空即可自动读取近期 daily/ 日志生成 MEMORY.md 更新提案…"
+    : "定时触发时在后台临时会话中执行的指令…";
+  if (isSleep) {
+    if (!schedName.value.trim()) schedName.value = "睡眠记忆蒸馏";
+    if (!schedCron.value.trim()) schedCron.value = "0 23 * * *";
+  }
+}
+
+function openScheduleForm(item?: AssistantScheduleListItem): void {
+  editingScheduleId = item?.id ?? null;
+  schedName.value = item?.name ?? "";
+  schedTemplate.value = item?.template === "memory-sleep-review" ? "memory-sleep-review" : "custom";
+  schedCron.value = item?.cron ?? "";
+  schedMissed.value = item?.missedPolicy === "run-once" ? "run-once" : "skip";
+  schedPrompt.value = item?.prompt ?? "";
+  updateScheduleTemplateHint();
+  schedForm.hidden = false;
+  schedName.focus();
+}
+
+function closeScheduleForm(): void {
+  editingScheduleId = null;
+  schedForm.hidden = true;
+}
+
+function renderAssistantSchedules(list: AssistantScheduleListItem[]): void {
+  assistantSchedules = list;
+  schedList.replaceChildren();
+  if (list.length === 0) {
+    const empty = document.createElement("li");
+    empty.className = "schedule-empty";
+    empty.textContent = "暂无定时任务。可点击右上角「新建任务」或在助手对话中直接添加。";
+    schedList.append(empty);
+    return;
+  }
+
+  for (const item of list) {
+    const li = document.createElement("li");
+    li.className = `schedule-item${item.enabled ? "" : " is-disabled"}`;
+
+    const head = document.createElement("div");
+    head.className = "schedule-item-head";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "schedule-item-title-wrap";
+
+    const toggle = document.createElement("input");
+    toggle.type = "checkbox";
+    toggle.checked = item.enabled;
+    toggle.title = item.enabled ? "停用该定时任务" : "启用该定时任务";
+    toggle.disabled = scheduleBusy;
+    toggle.addEventListener("change", () => {
+      void withScheduleBusy(async () => {
+        const res = await window.piWebSettings.upsertAssistantSchedule({
+          id: item.id,
+          name: item.name,
+          cron: item.cron,
+          prompt: item.prompt,
+          enabled: toggle.checked,
+          timeoutMs: item.timeoutMs,
+          missedPolicy: item.missedPolicy,
+          template: item.template,
+        });
+        renderAssistantSchedules(res.schedules);
+        setStatus(
+          res.ok ? (toggle.checked ? `已启用「${item.name}」` : `已停用「${item.name}」`) : res.error ?? "更新失败",
+          res.ok ? "ok" : "err",
+        );
+      });
+    });
+
+    const name = document.createElement("span");
+    name.className = "schedule-item-name";
+    name.textContent = item.name;
+    name.title = `${item.name} (${item.id})`;
+    titleWrap.append(toggle, name);
+
+    if (item.template === "memory-sleep-review") {
+      const badge = document.createElement("span");
+      badge.className = "schedule-badge is-template";
+      badge.textContent = "睡眠蒸馏";
+      titleWrap.append(badge);
+    }
+    if (item.running) {
+      const badge = document.createElement("span");
+      badge.className = "schedule-badge is-running";
+      badge.textContent = "运行中";
+      titleWrap.append(badge);
+    } else if (!item.enabled) {
+      const badge = document.createElement("span");
+      badge.className = "schedule-badge";
+      badge.textContent = "已停用";
+      titleWrap.append(badge);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "schedule-item-actions";
+
+    const runBtn = document.createElement("button");
+    runBtn.type = "button";
+    runBtn.className = "copy";
+    runBtn.textContent = "立即运行";
+    runBtn.disabled = scheduleBusy || item.running;
+    runBtn.addEventListener("click", () => {
+      void withScheduleBusy(async () => {
+        const res = await window.piWebSettings.runAssistantScheduleNow(item.id);
+        renderAssistantSchedules(res.schedules);
+        setStatus(res.ok ? res.message ?? `已触发「${item.name}」` : res.error ?? "触发失败", res.ok ? "ok" : "err");
+      });
+    });
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "copy";
+    editBtn.textContent = "编辑";
+    editBtn.disabled = scheduleBusy;
+    editBtn.addEventListener("click", () => openScheduleForm(item));
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "copy";
+    delBtn.textContent = "删除";
+    delBtn.disabled = scheduleBusy;
+    delBtn.addEventListener("click", () => {
+      void withScheduleBusy(async () => {
+        const res = await window.piWebSettings.deleteAssistantSchedule(item.id);
+        renderAssistantSchedules(res.schedules);
+        if (editingScheduleId === item.id) closeScheduleForm();
+        setStatus(res.ok ? res.message ?? `已删除「${item.name}」` : res.error ?? "删除失败", res.ok ? "ok" : "err");
+      });
+    });
+
+    actions.append(runBtn, editBtn, delBtn);
+    head.append(titleWrap, actions);
+
+    const meta = document.createElement("div");
+    meta.className = "schedule-item-meta";
+    const cronCode = document.createElement("code");
+    cronCode.textContent = item.cron;
+    const nextSpan = document.createElement("span");
+    nextSpan.textContent = `下次：${item.enabled ? formatScheduleTime(item.nextRunAt) : "—"}`;
+    const lastSpan = document.createElement("span");
+    const lastStatusLabel = item.lastStatus ? SCHEDULE_STATUS_LABEL[item.lastStatus] : "未执行";
+    lastSpan.textContent = `上次：${lastStatusLabel}${item.lastRunAt ? `（${formatScheduleTime(item.lastRunAt)}）` : ""}`;
+    const missedSpan = document.createElement("span");
+    missedSpan.textContent = item.missedPolicy === "run-once" ? "漏跑补跑 1 次" : "漏跑跳过";
+    meta.append(cronCode, nextSpan, lastSpan, missedSpan);
+
+    const promptPreview = document.createElement("div");
+    promptPreview.className = "schedule-item-prompt";
+    promptPreview.textContent = item.prompt.replace(/\s+/g, " ").trim();
+    promptPreview.title = item.prompt;
+
+    li.append(head, meta, promptPreview);
+    schedList.append(li);
+  }
+}
+
+async function withScheduleBusy(fn: () => Promise<void>): Promise<void> {
+  if (scheduleBusy) return;
+  scheduleBusy = true;
+  schedNewBtn.disabled = true;
+  schedRefreshBtn.disabled = true;
+  schedSaveBtn.disabled = true;
+  try {
+    await fn();
+  } catch (error) {
+    setStatus(`定时任务操作失败：${String(error)}`, "err");
+  } finally {
+    scheduleBusy = false;
+    schedNewBtn.disabled = false;
+    schedRefreshBtn.disabled = false;
+    schedSaveBtn.disabled = false;
+  }
+}
+
+async function refreshAssistantSchedules(): Promise<void> {
+  schedRefreshBtn.disabled = true;
+  try {
+    const list = await window.piWebSettings.listAssistantSchedules();
+    renderAssistantSchedules(list);
+  } catch (error) {
+    setStatus(`读取定时任务失败：${String(error)}`, "err");
+  } finally {
+    schedRefreshBtn.disabled = false;
   }
 }
 
@@ -560,6 +785,9 @@ async function save(withRestart: boolean): Promise<void> {
       : await window.piWebSettings.save(collect());
 
     render(result.view);
+    if (activeSectionId === "section-assistant") {
+      void refreshAssistantSchedules();
+    }
     if (!result.ok) {
       setStatus(result.message ?? "保存失败", "err");
       return;
@@ -645,6 +873,7 @@ async function main(): Promise<void> {
     try {
       const next = await window.piWebSettings.retryAssistantTrust();
       render(next);
+      void refreshAssistantSchedules();
       setStatus(
         next.assistantStatus.ready ? "助手工作区授权已完成。" : next.assistantStatus.reason ?? "授权仍未完成。",
         next.assistantStatus.ready ? "ok" : "err",
@@ -654,6 +883,35 @@ async function main(): Promise<void> {
     } finally {
       assistantRetryTrust.disabled = false;
     }
+  });
+  schedNewBtn.addEventListener("click", () => openScheduleForm());
+  schedRefreshBtn.addEventListener("click", () => void refreshAssistantSchedules());
+  schedTemplate.addEventListener("change", () => updateScheduleTemplateHint());
+  schedCancelBtn.addEventListener("click", () => closeScheduleForm());
+  schedSaveBtn.addEventListener("click", () => {
+    const template =
+      schedTemplate.value === "memory-sleep-review" ? "memory-sleep-review" : "custom";
+    const existing = editingScheduleId
+      ? assistantSchedules.find((s) => s.id === editingScheduleId)
+      : undefined;
+    void withScheduleBusy(async () => {
+      const res = await window.piWebSettings.upsertAssistantSchedule({
+        ...(editingScheduleId ? { id: editingScheduleId } : {}),
+        name: schedName.value.trim(),
+        cron: schedCron.value.trim(),
+        prompt: schedPrompt.value.trim(),
+        missedPolicy: schedMissed.value === "run-once" ? "run-once" : "skip",
+        template,
+        ...(existing ? { enabled: existing.enabled } : {}),
+      });
+      renderAssistantSchedules(res.schedules);
+      if (res.ok) {
+        closeScheduleForm();
+        setStatus(res.message ?? "定时任务已保存。", "ok");
+      } else {
+        setStatus(res.error ?? "保存定时任务失败。", "err");
+      }
+    });
   });
 
   password.addEventListener("input", () => {

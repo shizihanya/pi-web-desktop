@@ -258,6 +258,54 @@
                   </span>
                 </label>
               </div>
+
+              <div class="setting-group" id="assistant-schedules-group">
+                <div class="group-head">
+                  <span class="group-title">定时任务</span>
+                  <div class="group-actions">
+                    <button type="button" class="copy" id="assistant-schedule-new">新建任务</button>
+                    <button type="button" class="copy" id="assistant-schedule-refresh">刷新</button>
+                  </div>
+                </div>
+                <p class="note">由主进程常驻按 5 字段 cron 执行，完成后自动归档并推送摘要至主对话（也可直接在助手对话中管理）；此处修改立即生效。</p>
+
+                <div class="schedule-form" id="assistant-schedule-form" hidden>
+                  <div class="schedule-form-grid">
+                    <label class="schedule-field">
+                      <span>名称</span>
+                      <input type="text" id="sched-name" maxlength="48" placeholder="例如：早间汇总" />
+                    </label>
+                    <label class="schedule-field">
+                      <span>模板</span>
+                      <select id="sched-template">
+                        <option value="custom">自定义任务</option>
+                        <option value="memory-sleep-review">睡眠记忆蒸馏（提案）</option>
+                      </select>
+                    </label>
+                    <label class="schedule-field">
+                      <span>Cron（5 字段）</span>
+                      <input type="text" id="sched-cron" placeholder="0 9 * * *" />
+                    </label>
+                    <label class="schedule-field">
+                      <span>漏跑策略</span>
+                      <select id="sched-missed">
+                        <option value="skip">跳过（等下一轮）</option>
+                        <option value="run-once">补跑最多 1 次</option>
+                      </select>
+                    </label>
+                  </div>
+                  <label class="schedule-field">
+                    <span id="sched-prompt-label">任务提示词</span>
+                    <textarea id="sched-prompt" rows="3" placeholder="定时触发时在后台临时会话中执行的指令…"></textarea>
+                  </label>
+                  <div class="schedule-form-actions">
+                    <button type="button" class="copy" id="sched-cancel">取消</button>
+                    <button type="button" class="copy primary" id="sched-save">保存任务</button>
+                  </div>
+                </div>
+
+                <ul class="schedule-list" id="assistant-schedules-list"></ul>
+              </div>
             </div>
           </section>
 

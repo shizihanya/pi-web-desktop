@@ -159,7 +159,8 @@ try {
       cbPrompts[0].streamingBehavior === "followUp" &&
       cbPrompts[0].message.startsWith(ASSISTANT_CALLBACK_MARKER) &&
       cbPrompts[0].message.includes("子任务A") &&
-      cbPrompts[0].message.includes("子任务B"),
+      cbPrompts[0].message.includes("子任务B") &&
+      cbPrompts[0].message.includes(`http://127.0.0.1:30141/?session=${c1.task.sessionId}`),
     JSON.stringify(cbPrompts),
   );
   check(
@@ -315,7 +316,12 @@ try {
       boot.interrupted.includes("boot-cut") &&
       taskStore.get("boot-cut")?.status === "interrupted" &&
       sentPrompts.filter((p) => p.sid === "b-cut").length === 0 &&
-      sentPrompts.some((p) => p.sid === "main-session" && p.message.includes("中断未完成")),
+      sentPrompts.some(
+        (p) =>
+          p.sid === "main-session" &&
+          p.message.includes("中断未完成") &&
+          p.message.includes("http://127.0.0.1:30141/?session=b-cut"),
+      ),
     JSON.stringify({ boot, sentPrompts }),
   );
 

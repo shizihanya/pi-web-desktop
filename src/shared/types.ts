@@ -160,6 +160,44 @@ export interface AssistantRuntimeStatus {
   reason: string | null;
 }
 
+export interface AssistantSchedule {
+  id: string;
+  name: string;
+  cron: string;
+  prompt: string;
+  enabled: boolean;
+  timeoutMs: number;
+  missedPolicy: "skip" | "run-once";
+  template?: "custom" | "memory-sleep-review";
+  model?: AssistantModelOverride | null;
+  lastRunAt?: number;
+  nextRunAt?: number;
+  lastStatus?: "ok" | "failed" | "timeout" | "skipped";
+}
+
+export interface AssistantScheduleListItem extends AssistantSchedule {
+  running: boolean;
+}
+
+export interface AssistantScheduleUpsertInput {
+  id?: string;
+  name: string;
+  cron: string;
+  prompt?: string;
+  enabled?: boolean;
+  timeoutMs?: number;
+  missedPolicy?: "skip" | "run-once";
+  template?: "custom" | "memory-sleep-review";
+  model?: AssistantModelOverride | null;
+}
+
+export interface AssistantScheduleActionResult {
+  ok: boolean;
+  message?: string;
+  error?: string;
+  schedules: AssistantScheduleListItem[];
+}
+
 /** 从未过滤的 /api/sessions 与 /api/sessions/ui-state 汇总出的项目文件夹信息 */
 export interface SidebarFolderInfo {
   key: string;
@@ -562,6 +600,11 @@ export interface SettingsApi {
   listAssistantModels(): Promise<AssistantModelsCatalog>;
   /** 重试助手专属工作区的项目信任授权 */
   retryAssistantTrust(): Promise<SettingsView>;
+  /** 助手定时任务管理（独立原子落盘到 assistant-schedules.json） */
+  listAssistantSchedules(): Promise<AssistantScheduleListItem[]>;
+  upsertAssistantSchedule(input: AssistantScheduleUpsertInput): Promise<AssistantScheduleActionResult>;
+  deleteAssistantSchedule(id: string): Promise<AssistantScheduleActionResult>;
+  runAssistantScheduleNow(id: string): Promise<AssistantScheduleActionResult>;
 }
 
 export const SETTINGS_IPC = {
@@ -578,4 +621,8 @@ export const SETTINGS_IPC = {
   piUpdateEvent: "settings:pi-update-event",
   listAssistantModels: "settings:assistant-models",
   retryAssistantTrust: "settings:assistant-retry-trust",
+  listAssistantSchedules: "settings:assistant-schedules-list",
+  upsertAssistantSchedule: "settings:assistant-schedules-upsert",
+  deleteAssistantSchedule: "settings:assistant-schedules-delete",
+  runAssistantScheduleNow: "settings:assistant-schedules-run-now",
 } as const;

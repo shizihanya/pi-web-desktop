@@ -907,7 +907,14 @@ export class TabManager {
     wc.setWindowOpenHandler(({ url: target }) => {
       const absolute = this.toAbsolute(target);
       if (absolute) {
-        this.createTab(absolute, { activate: true });
+        let scope: SidebarScope | undefined;
+        try {
+          const sid = new URL(absolute).searchParams.get("session")?.trim();
+          if (sid) scope = this.options.resolveSessionScope?.(sid) ?? undefined;
+        } catch {
+          // ignore
+        }
+        this.createTab(absolute, { activate: true, ...(scope ? { sidebarScope: scope } : {}) });
       } else if (target && target !== "about:blank") {
         this.openExternalSafely(target);
       }
