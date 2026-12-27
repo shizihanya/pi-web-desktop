@@ -48,8 +48,14 @@ const schedRefreshBtn = el<HTMLButtonElement>("assistant-schedule-refresh");
 const schedForm = el<HTMLDivElement>("assistant-schedule-form");
 const schedName = el<HTMLInputElement>("sched-name");
 const schedTemplate = el<HTMLSelectElement>("sched-template");
+const schedPreset = el<HTMLSelectElement>("sched-preset");
+const schedCronField = el<HTMLLabelElement>("sched-cron-field");
 const schedCron = el<HTMLInputElement>("sched-cron");
+const schedDelayField = el<HTMLLabelElement>("sched-delay-field");
+const schedDelayMinutes = el<HTMLInputElement>("sched-delay-minutes");
+const schedNotifyOn = el<HTMLSelectElement>("sched-notify-on");
 const schedMissed = el<HTMLSelectElement>("sched-missed");
+const schedPreviewNote = el<HTMLDivElement>("sched-preview-note");
 const schedPromptLabel = el<HTMLSpanElement>("sched-prompt-label");
 const schedPrompt = el<HTMLTextAreaElement>("sched-prompt");
 const schedCancelBtn = el<HTMLButtonElement>("sched-cancel");
@@ -94,6 +100,12 @@ let assistantSchedules: AssistantScheduleListItem[] = [];
 let editingScheduleId: string | null = null;
 let scheduleBusy = false;
 let schedulePollTimer: ReturnType<typeof setTimeout> | null = null;
+let schedulePreviewTimer: ReturnType<typeof setTimeout> | null = null;
+let schedulePreviewSeq = 0;
+let scheduleDelayTouched = false;
+let scheduleCronTouched = false;
+
+const KNOWN_CRON_PRESETS = new Set(["0 9 * * *", "0 9 * * 1-5", "0 23 * * *", "*/30 * * * *"]);
 
 const SLEEP_REVIEW_DEFAULT_PROMPT = [
   "执行一次记忆睡眠蒸馏（只生成提案，禁止直接修改或覆盖 MEMORY.md）：",
@@ -195,6 +207,7 @@ const SCHEDULE_STATUS_LABEL: Record<NonNullable<AssistantScheduleListItem["lastS
   failed: "失败",
   timeout: "超时",
   skipped: "已跳过",
+  silent: "静默无异常",
 };
 
 function formatScheduleTime(ts?: number): string {
@@ -202,6 +215,98 @@ function formatScheduleTime(ts?: number): string {
   const d = new Date(ts);
   const pad = (n: number): string => String(n).padStart(2, "0");
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function isOnceScheduleMode(): boolean {
+  return schedPreset.value === "once:delay";
+}
+
+function syncScheduleModeVisibility(): void {
+  const once = isOnceScheduleMode();
+  schedCronField.hidden = once;
+  schedDelayField.hidden = !once;
+}
+
+function scheduleTriggerPreviewRefresh(): void {
+  if (schedulePreviewTimer !== null) {
+    clearTimeout(schedulePreviewTimer);
+  }
+  schedulePreviewTimer = setTimeout(() => {
+    schedulePreviewTimer = null;
+    void refreshScheduleTriggerPreview();
+  }, 120);
+}
+
+async function refreshScheduleTriggerPreview(): Promise<void> {
+  if (schedForm.hidden) return;
+  const seq = ++schedulePreviewSeq;
+  const once = isOnceScheduleMode();
+  const existing = editingScheduleId
+    ? assistantSchedules.find((s) => s.id === editingScheduleId)
+    : undefined;
+
+  try {
+    if (once) {
+      if (existing?.kind === "once" && !scheduleDelayTouched) {
+        if (!existing.enabled) {
+          schedPreviewNote.textContent = "该一次性任务当前已停用（修改延时分钟数后保存可重新启用）";
+          schedPreviewNote.classList.remove("is-err");
+          return;
+        }
+        if (typeof existing.runAt === "number" && existing.runAt > Date.now()) {
+          schedPreviewNote.textContent = `原定一次性触发时间：${formatScheduleTime(existing.runAt)}（未修改延时将保持原精确时间）`;
+          schedPreviewNote.classList.remove("is-err");
+          return;
+        }
+      }
+
+      const mins = Number(schedDelayMinutes.value);
+      if (!Number.isFinite(mins) || mins <= 0) {
+        schedPreviewNote.textContent = "延时分钟数需大于 0";
+        schedPreviewNote.classList.add("is-err");
+        return;
+      }
+      const res = await window.piWebSettings.previewAssistantSchedule({
+        kind: "once",
+        delaySeconds: Math.round(mins * 60),
+      });
+      if (seq !== schedulePreviewSeq) return;
+      if (res.valid && res.nextRunAt) {
+        const reEnableHint = existing && !existing.enabled ? "保存后将自动启用，" : "";
+        schedPreviewNote.textContent = `一次性触发预览：${formatScheduleTime(res.nextRunAt)}（${reEnableHint}执行后自动停用）`;
+        schedPreviewNote.classList.remove("is-err");
+      } else {
+        schedPreviewNote.textContent = res.error ?? "触发时间无效";
+        schedPreviewNote.classList.add("is-err");
+      }
+      return;
+    }
+
+    const cronVal = schedCron.value.trim();
+    if (!cronVal) {
+      schedPreviewNote.textContent = "请输入 5 字段 Cron 表达式（分 时 日 月 周）";
+      schedPreviewNote.classList.remove("is-err");
+      return;
+    }
+    const res = await window.piWebSettings.previewAssistantSchedule({
+      kind: "cron",
+      cron: cronVal,
+    });
+    if (seq !== schedulePreviewSeq) return;
+    if (res.valid) {
+      schedPreviewNote.textContent = res.nextRunAt
+        ? `预计下次触发：${formatScheduleTime(res.nextRunAt)}`
+        : "表达式合法（暂无下次触发时间）";
+      schedPreviewNote.classList.remove("is-err");
+    } else {
+      schedPreviewNote.textContent = res.error ?? "无效的 Cron 表达式";
+      schedPreviewNote.classList.add("is-err");
+    }
+  } catch (error) {
+    if (seq !== schedulePreviewSeq) return;
+    schedPreviewNote.textContent = `预览失败：${String(error)}`;
+    schedPreviewNote.classList.add("is-err");
+  }
 }
 
 function updateScheduleTemplateHint(): void {
@@ -212,25 +317,53 @@ function updateScheduleTemplateHint(): void {
     : "定时触发时在后台临时会话中执行的指令…";
   if (isSleep) {
     if (!schedName.value.trim()) schedName.value = "睡眠记忆蒸馏";
-    if (!schedCron.value.trim()) schedCron.value = "0 23 * * *";
+    if (!isOnceScheduleMode() && (!schedCron.value.trim() || (!editingScheduleId && !scheduleCronTouched))) {
+      schedCron.value = "0 23 * * *";
+      schedPreset.value = "cron:0 23 * * *";
+    }
+    schedNotifyOn.value = "always";
   }
+  scheduleTriggerPreviewRefresh();
 }
 
 function openScheduleForm(item?: AssistantScheduleListItem): void {
   editingScheduleId = item?.id ?? null;
+  scheduleDelayTouched = false;
+  scheduleCronTouched = Boolean(item?.cron?.trim());
   schedName.value = item?.name ?? "";
   const isSleep = item?.template === "memory-sleep-review";
   schedTemplate.value = isSleep ? "memory-sleep-review" : "custom";
-  schedCron.value = item?.cron ?? "";
+  if (item?.kind === "once") {
+    schedPreset.value = "once:delay";
+    const remainMin =
+      typeof item.runAt === "number" && item.runAt > Date.now()
+        ? Math.max(1, Math.round((item.runAt - Date.now()) / 60_000))
+        : 20;
+    schedDelayMinutes.value = String(remainMin);
+    schedCron.value = "";
+  } else {
+    const cronVal = item?.cron?.trim() || "0 9 * * *";
+    schedCron.value = cronVal;
+    schedPreset.value = KNOWN_CRON_PRESETS.has(cronVal) ? `cron:${cronVal}` : "cron:custom";
+    schedDelayMinutes.value = "20";
+  }
+  schedNotifyOn.value = item?.notifyOn === "alert-only" ? "alert-only" : "always";
   schedMissed.value = item?.missedPolicy === "run-once" ? "run-once" : "skip";
   schedPrompt.value = isSleep ? stripSleepDefaultPrompt(item?.prompt) : item?.prompt ?? "";
-  updateScheduleTemplateHint();
+  syncScheduleModeVisibility();
   schedForm.hidden = false;
+  updateScheduleTemplateHint();
   schedName.focus();
 }
 
 function closeScheduleForm(): void {
   editingScheduleId = null;
+  if (schedulePreviewTimer !== null) {
+    clearTimeout(schedulePreviewTimer);
+    schedulePreviewTimer = null;
+  }
+  schedPreviewNote.textContent = "";
+  schedPreviewNote.classList.remove("is-err");
   schedForm.hidden = true;
 }
 
@@ -266,7 +399,10 @@ function renderAssistantSchedules(list: AssistantScheduleListItem[]): void {
         const res = await window.piWebSettings.upsertAssistantSchedule({
           id: item.id,
           name: item.name,
+          kind: item.kind,
           cron: item.cron,
+          runAt: item.runAt,
+          notifyOn: item.notifyOn,
           prompt: item.prompt,
           enabled: toggle.checked,
           timeoutMs: item.timeoutMs,
@@ -287,6 +423,18 @@ function renderAssistantSchedules(list: AssistantScheduleListItem[]): void {
     name.title = `${item.name} (${item.id})`;
     titleWrap.append(toggle, name);
 
+    if (item.kind === "once") {
+      const badge = document.createElement("span");
+      badge.className = "schedule-badge is-once";
+      badge.textContent = "一次性";
+      titleWrap.append(badge);
+    }
+    if (item.notifyOn === "alert-only") {
+      const badge = document.createElement("span");
+      badge.className = "schedule-badge";
+      badge.textContent = "静默巡检";
+      titleWrap.append(badge);
+    }
     if (item.template === "memory-sleep-review") {
       const badge = document.createElement("span");
       badge.className = "schedule-badge is-template";
@@ -348,7 +496,8 @@ function renderAssistantSchedules(list: AssistantScheduleListItem[]): void {
     const meta = document.createElement("div");
     meta.className = "schedule-item-meta";
     const cronCode = document.createElement("code");
-    cronCode.textContent = item.cron;
+    cronCode.textContent =
+      item.kind === "once" ? `once @ ${formatScheduleTime(item.runAt)}` : item.cron;
     const nextSpan = document.createElement("span");
     nextSpan.textContent = `下次：${item.enabled ? formatScheduleTime(item.nextRunAt) : "—"}`;
     const lastSpan = document.createElement("span");
@@ -933,6 +1082,28 @@ async function main(): Promise<void> {
   schedNewBtn.addEventListener("click", () => openScheduleForm());
   schedRefreshBtn.addEventListener("click", () => void refreshAssistantSchedules());
   schedTemplate.addEventListener("change", () => updateScheduleTemplateHint());
+  schedPreset.addEventListener("change", () => {
+    const val = schedPreset.value;
+    if (val === "once:delay") {
+      scheduleDelayTouched = true;
+      schedMissed.value = "run-once";
+    } else if (val.startsWith("cron:") && val !== "cron:custom") {
+      scheduleCronTouched = true;
+      schedCron.value = val.slice("cron:".length);
+    }
+    syncScheduleModeVisibility();
+    scheduleTriggerPreviewRefresh();
+  });
+  schedCron.addEventListener("input", () => {
+    scheduleCronTouched = true;
+    const trimmed = schedCron.value.trim();
+    schedPreset.value = KNOWN_CRON_PRESETS.has(trimmed) ? `cron:${trimmed}` : "cron:custom";
+    scheduleTriggerPreviewRefresh();
+  });
+  schedDelayMinutes.addEventListener("input", () => {
+    scheduleDelayTouched = true;
+    scheduleTriggerPreviewRefresh();
+  });
   schedCancelBtn.addEventListener("click", () => closeScheduleForm());
   schedSaveBtn.addEventListener("click", () => {
     const template =
@@ -940,15 +1111,28 @@ async function main(): Promise<void> {
     const existing = editingScheduleId
       ? assistantSchedules.find((s) => s.id === editingScheduleId)
       : undefined;
+    const once = isOnceScheduleMode();
+    const delayMins = Number(schedDelayMinutes.value);
+    const notifyOn = schedNotifyOn.value === "alert-only" ? "alert-only" : "always";
+    const preserveExistingOnce =
+      once &&
+      existing?.kind === "once" &&
+      !scheduleDelayTouched &&
+      (!existing.enabled || (typeof existing.runAt === "number" && existing.runAt > Date.now()));
     void withScheduleBusy(async () => {
       const res = await window.piWebSettings.upsertAssistantSchedule({
         ...(editingScheduleId ? { id: editingScheduleId } : {}),
         name: schedName.value.trim(),
-        cron: schedCron.value.trim(),
+        kind: once ? "once" : "cron",
+        ...(once
+          ? preserveExistingOnce
+            ? { runAt: existing.runAt, enabled: existing.enabled }
+            : { delaySeconds: Number.isFinite(delayMins) ? Math.round(delayMins * 60) : 0, enabled: true }
+          : { cron: schedCron.value.trim(), ...(existing ? { enabled: existing.enabled } : {}) }),
+        notifyOn,
         prompt: schedPrompt.value.trim(),
         missedPolicy: schedMissed.value === "run-once" ? "run-once" : "skip",
         template,
-        ...(existing ? { enabled: existing.enabled } : {}),
       });
       renderAssistantSchedules(res.schedules);
       if (res.ok) {

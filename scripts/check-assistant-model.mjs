@@ -27,6 +27,7 @@ import {
   buildAppendSystemPrompt,
   buildAssistantPiSettings,
   buildL1MemoryInjection,
+  classifyShellCommandRisk,
   evaluateToolCallGuard,
   hashCanonicalArgs,
   hashPromptText,
@@ -36,6 +37,7 @@ import {
   normalizeAssistantDisplayName,
   normalizeAssistantSettings,
   resolveWorkerDirectory,
+  searchMemoryDocuments,
   truncateUtf8ByLineBoundary,
 } from "../src/main/assistant/types.ts";
 import { ASSISTANT_EXTENSION_FILENAME, buildAssistantExtensionSource } from "../src/main/assistant/extension-template.ts";
@@ -548,14 +550,126 @@ try {
     );
   }
 
-  // 6c. ask 严格拦截受控工具、shell 工具与 memory/ 外写操作
+  // 6b-2. Phase 4A smart 模式高危破坏性命令硬升级为 require_approval（auto 仍直接放行）
+  const destructiveCmds = [
+    "git push origin main --force",
+    "git push -f origin feat",
+    "git push origin +main",
+    "git push origin +HEAD:main",
+    "git push --force-with-lease=refs/heads/main origin main",
+    "git push --mirror",
+    "git push --all",
+    "git -C E:\\repo push --force origin main",
+    "git -C E:\\repo reset --hard HEAD~1",
+    "git reset --hard HEAD~1",
+    "git checkout .",
+    "git clean -fd",
+    "git branch -D release",
+    "git stash drop",
+    "find . -name '*.tmp' -delete",
+    "rm -rf ./dist",
+    "rm -Rf ./dist",
+    "rm -f *",
+    "rm -Recurse -Force ./dist",
+    "del -Recurse -Force ./dist",
+    "Remove-Item -Path ./build -Recurse -Force",
+    "del /s /q temp.log",
+    "rmdir /s /q out",
+    "echo hacked > .pi/settings.json",
+    "npm publish",
+    "reg delete HKCU\\Software\\Test /f",
+  ];
   check(
-    "ask 模式拦截 worker_create / schedule_upsert / bash / powershell / 工作区外 write",
+    "Phase 4A：smart 模式将高危破坏性 Shell 命令升级为 require_approval（含 git -C 与 PowerShell 别名），且跨段不误判",
+    destructiveCmds.every(
+      (command) =>
+        classifyShellCommandRisk(command).risk === "destructive" &&
+        evaluateToolCallGuard({
+          permissionMode: "smart",
+          toolName: "bash",
+          input: { command },
+          workspaceDir: ws,
+        }).action === "require_approval",
+    ) &&
+      evaluateToolCallGuard({
+        permissionMode: "smart",
+        toolName: "bash",
+        input: { command: "npm test && git commit -m 'ok'" },
+        workspaceDir: ws,
+      }).action === "allow" &&
+      evaluateToolCallGuard({
+        permissionMode: "smart",
+        toolName: "bash",
+        input: { command: "git push origin main && tail -f app.log" },
+        workspaceDir: ws,
+      }).action === "allow" &&
+      evaluateToolCallGuard({
+        permissionMode: "auto",
+        toolName: "bash",
+        input: { command: "rm -rf ./dist" },
+        workspaceDir: ws,
+      }).action === "allow",
+  );
+
+  // 6c. ask 严格拦截受控工具、非只读/带拼接/子表达式的 shell 工具与 memory/ 外写操作，免批放行单条纯只读探测命令
+  const readonlyCmds = [
+    "ls",
+    "ls -la src",
+    "dir",
+    "git status",
+    "git -P status",
+    "git --no-pager log -n 3",
+    "git -C E:\\repo status",
+    "git log -n 5 --oneline",
+    "git diff HEAD~1",
+    "git branch -a",
+    "Get-ChildItem src/main",
+    "rg classifyShellCommandRisk src/main",
+    "node -v",
+    "pi --version",
+  ];
+  const nonReadonlyInAsk = [
+    "npm test",
+    "git commit -m 'msg'",
+    "git branch new-feature",
+    "ls && rm a.txt",
+    "git status; whoami",
+    "ls | sh",
+    "git diff > out.patch",
+    "echo $(whoami)",
+    "dir (node -e 'process.exit(0)')",
+    "Get-ChildItem @(Set-Content a.txt 1)",
+    "git status (Remove-Item a.txt)",
+    "rg --pre sh pattern src",
+    "rg --hostname-bin sh pattern src",
+    "git diff --ext-diff",
+    "git -c core.pager=sh status",
+  ];
+  check(
+    "ask 模式拦截受控工具、常规/拼接 Shell 命令与工作区外 write，免批放行单条纯只读探测命令",
     evaluateToolCallGuard({ permissionMode: "ask", toolName: "worker_create", input: {}, workspaceDir: ws }).action === "require_approval" &&
+      evaluateToolCallGuard({ permissionMode: "ask", toolName: "worker_complete", input: { taskId: "t1" }, workspaceDir: ws }).action === "require_approval" &&
       evaluateToolCallGuard({ permissionMode: "ask", toolName: "schedule_upsert", input: {}, workspaceDir: ws }).action === "require_approval" &&
-      evaluateToolCallGuard({ permissionMode: "ask", toolName: "bash", input: { command: "ls" }, workspaceDir: ws }).action === "require_approval" &&
-      evaluateToolCallGuard({ permissionMode: "ask", toolName: "powershell", input: { command: "dir" }, workspaceDir: ws }).action === "require_approval" &&
-      evaluateToolCallGuard({ permissionMode: "ask", toolName: "write", input: { path: join(tmpdir(), "out.txt") }, workspaceDir: ws }).action === "require_approval",
+      evaluateToolCallGuard({ permissionMode: "ask", toolName: "write", input: { path: join(tmpdir(), "out.txt") }, workspaceDir: ws }).action === "require_approval" &&
+      readonlyCmds.every(
+        (command) =>
+          classifyShellCommandRisk(command).risk === "readonly" &&
+          evaluateToolCallGuard({
+            permissionMode: "ask",
+            toolName: "bash",
+            input: { command },
+            workspaceDir: ws,
+          }).action === "allow",
+      ) &&
+      nonReadonlyInAsk.every(
+        (command) =>
+          evaluateToolCallGuard({
+            permissionMode: "ask",
+            toolName: "bash",
+            input: { command },
+            workspaceDir: ws,
+          }).action === "require_approval",
+      ),
   );
   check(
     "ask 模式放行 memory/ 内写入与只读工具",
@@ -710,7 +824,7 @@ try {
   const requiredTools = [
     "memory_read", "memory_search", "memory_write", "scratchpad",
     "worker_list", "worker_search", "worker_read", "worker_create",
-    "worker_send", "worker_adopt", "worker_open_tab", "worker_archive_group",
+    "worker_send", "worker_complete", "worker_adopt", "worker_open_tab", "worker_archive_group",
     "schedule_list", "schedule_upsert", "schedule_delete", "schedule_run_now",
   ];
   const snippetMatches = extSrc.match(/promptSnippet,/g) ?? [];
@@ -724,10 +838,14 @@ try {
       extSrc.includes('provider: Type.Optional(Type.String(') &&
       extSrc.includes('modelId: Type.Optional(Type.String(') &&
       extSrc.includes('thinkingLevel: Type.Optional(Type.String(') &&
+      extSrc.includes('ephemeral: Type.Optional(') &&
+      extSrc.includes('delaySeconds: Type.Optional(') &&
+      extSrc.includes("Type.Union([Type.String(), Type.Number()]") &&
+      extSrc.includes('notifyOn: Type.Optional(') &&
       extSrc.includes('customType: "assistant-monitor-callback"') &&
       extSrc.includes("display: false") &&
       !extSrc.includes("maxAutoTurns:") &&
-      (extSrc.match(/registerControlTool\(\n\s+"[a-z_]+",\n\s+"[^"]+",\n\s+"[^"]+",\n\s+"[^"]+",/g) ?? []).length === 16 &&
+      (extSrc.match(/registerControlTool\(\n\s+"[a-z_]+",\n\s+"[^"]+",\n\s+"[^"]+",\n\s+"[^"]+",/g) ?? []).length === 17 &&
       idxCreate > 0 &&
       idxOpen > 0 &&
       idxMemRead > 0 &&
@@ -740,6 +858,132 @@ try {
       !extSrc.includes("setActiveTools("),
     JSON.stringify({ idxCreate, idxOpen, idxMemRead }),
   );
+
+  // 6h. Phase 4A 多词相关性记忆检索（同行多词 > 邻近段落多词 > 单词；近期 daily > 陈旧 daily）
+  const fixedNow = Date.UTC(2026, 11, 27);
+  const memHits = searchMemoryDocuments(
+    [
+      { file: "daily/2025-01-01.md", content: "- 历史记录：旧版登录请求偶尔超时" },
+      { file: "daily/2026-12-27.md", content: "- 今日修复：修复了登录接口在高并发下的超时问题" },
+      { file: "notes/arch.md", content: "### 登录模块\n- 连接池满载时会出现 504 超时" },
+      { file: "notes/noise.md", content: "- 普通登录页面样式调整" },
+    ],
+    '"登录" 超时',
+    { nowMs: fixedNow },
+  );
+  check(
+    "searchMemoryDocuments 支持带引号短语/多词相关性排序、同文件相邻行去重与近期 daily 加权",
+    memHits.length === 4 &&
+      memHits[0].file === "daily/2026-12-27.md" &&
+      memHits[0].matchedTerms === 2 &&
+      memHits.filter((h) => h.file === "notes/arch.md").length === 1 &&
+      memHits[memHits.length - 1].file === "notes/noise.md" &&
+      memHits[memHits.length - 1].matchedTerms === 1,
+    JSON.stringify(memHits),
+  );
+
+  // 6i. Phase 4A 默认轻量无头压缩前抽取器（含首拍空文本启动宽限期防 200ms 早退、general 目录 + toolNames=[]、自动归档）
+  const compactDir = mkdtempSync(join(tmpdir(), "pi-web-desktop-precompact-"));
+  try {
+    const createdPreCompact = [];
+    const archivedPreCompact = [];
+    const abortedPreCompact = [];
+    let getTextCalls = 0;
+    const pcClient = new PiWebClient({
+      getBaseUrl: () => "http://127.0.0.1:30141",
+      fetchImpl: async (url, init) => {
+        const u = new URL(url);
+        const method = (init?.method || "GET").toUpperCase();
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (method === "POST" && u.pathname === "/api/cwd/validate") {
+          return Response.json({ success: true, cwd: body.cwd, projectRoot: body.cwd, projectKey: body.cwd });
+        }
+        if (method === "GET" && u.pathname === "/api/project-trust") {
+          return Response.json({ requiresTrust: true, trusted: true });
+        }
+        if (method === "POST" && u.pathname === "/api/agent/new") {
+          createdPreCompact.push(body);
+          return Response.json({ success: true, sessionId: "precompact-temp-1" });
+        }
+        if (method === "GET" && u.pathname === "/api/agent/running") {
+          return Response.json({
+            runningSessionIds: [],
+            awaitingInputSessionIds: [],
+            completionNotificationSuppressedSessionIds: [],
+            subagentsActiveSessionIds: [],
+          });
+        }
+        if (method === "GET" && u.pathname.startsWith("/api/agent/")) {
+          return Response.json({ running: false });
+        }
+        if (method === "POST" && u.pathname.startsWith("/api/agent/")) {
+          if (body?.type === "abort") {
+            abortedPreCompact.push(u.pathname);
+            return Response.json({ success: true });
+          }
+          if (body?.type === "get_last_assistant_text") {
+            getTextCalls += 1;
+            // 模拟首轮 200ms 服务端刚建会话尚未产出 assistant 回复文本，第 2 轮才产出
+            const text =
+              getTextCalls === 1
+                ? ""
+                : "- 架构决定：采用纯内存多词相关性检索替代 SQLite";
+            return Response.json({ success: true, data: { text } });
+          }
+          return Response.json({ success: true });
+        }
+        if (method === "POST" && u.pathname === "/api/sessions/ui-state") {
+          archivedPreCompact.push(body);
+          return Response.json({ state: {} });
+        }
+        return Response.json({});
+      },
+    });
+    const pcSvc = new AssistantService({
+      dataDir: compactDir,
+      client: pcClient,
+      getSettings: () => ({ ...DEFAULT_ASSISTANT_SETTINGS, enabled: true, builtinMemoryEnabled: true }),
+      env: {},
+      startScheduler: false,
+    });
+    await pcSvc.ensureReady();
+    const ctrl = pcSvc.getControlServerInfo();
+    const longConversation = `${"用户与助手深入讨论了记忆检索方案的权衡细节。\n".repeat(12)}最终结论见上。`;
+    const bcRes = await (
+      await fetch(`http://127.0.0.1:${ctrl.port}/hooks/before-compact`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${ctrl.token}` },
+        body: JSON.stringify({ sessionId: "main-pc", text: longConversation }),
+      })
+    ).json();
+    const d = new Date();
+    const pcDaily = readFileSync(
+      join(
+        pcSvc.workspaceDir,
+        "memory",
+        "daily",
+        `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}.md`,
+      ),
+      "utf8",
+    );
+    check(
+      "AssistantService 默认无头 preCompactExtractor 度过首拍空输出启动间隙、使用 toolNames:[] 提炼增量并自动归档",
+      bcRes.ok === true &&
+        bcRes.archived === true &&
+        getTextCalls >= 2 &&
+        abortedPreCompact.length === 0 &&
+        createdPreCompact.length === 1 &&
+        createdPreCompact[0].cwd === pcSvc.tasksGeneralDir &&
+        Array.isArray(createdPreCompact[0].toolNames) &&
+        createdPreCompact[0].toolNames.length === 0 &&
+        archivedPreCompact.some((c) => c.archived === true && c.ids.includes("precompact-temp-1")) &&
+        pcDaily.includes("纯内存多词相关性检索替代 SQLite"),
+      JSON.stringify({ bcRes, getTextCalls, abortedPreCompact, createdPreCompact, archivedPreCompact, pcDaily }),
+    );
+    pcSvc.dispose();
+  } finally {
+    rmSync(compactDir, { recursive: true, force: true });
+  }
 }
 
 if (failed) process.exit(1);

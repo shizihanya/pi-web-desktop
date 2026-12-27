@@ -23,6 +23,8 @@ import {
   DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT,
   MEMORY_SLEEP_REVIEW_TEMPLATE_ID,
   buildMemorySleepReviewPrompt,
+  isSilentNoAlertOutput,
+  previewScheduleTrigger,
   stripDefaultMemorySleepPrompt,
   validateCronExpression,
 } from "../src/main/assistant/scheduler.ts";
@@ -30,6 +32,7 @@ import { AssistantScheduleStore } from "../src/main/assistant/stores.ts";
 import {
   ASSISTANT_CALLBACK_MARKER,
   DEFAULT_ASSISTANT_SETTINGS,
+  SCHEDULE_NO_ALERT_MARKER,
   assistantWorkspaceDir,
   buildQuitConfirmPrompt,
 } from "../src/main/assistant/types.ts";
@@ -629,6 +632,229 @@ try {
       qExternal?.message.includes("外部 pi-web 会话本身继续运行"),
     JSON.stringify({ qNone, qManaged, qExternal }),
   );
+
+  /* ------------------------- 8. Phase 4A 一次性延时任务（once）与静默巡检（[NO_ALERT]） ------------------------- */
+  const previewDir = mkdtempSync(join(tmpdir(), "pi-web-desktop-once-silent-"));
+  try {
+    const nowRef = 1_766_800_000_000;
+    const prevCron = previewScheduleTrigger({ kind: "cron", cron: "*/30 * * * *" }, nowRef);
+    const prevOnce = previewScheduleTrigger({ kind: "once", delaySeconds: 1200 }, nowRef);
+    const prevPast = previewScheduleTrigger({ kind: "once", runAt: nowRef - 1000 }, nowRef);
+    check(
+      "previewScheduleTrigger 支持 cron 与 once 预览，isSilentNoAlertOutput 拒绝否定语句与长篇故障报告",
+      prevCron.valid &&
+        typeof prevCron.nextRunAt === "number" &&
+        prevOnce.valid &&
+        prevOnce.nextRunAt === nowRef + 1_200_000 &&
+        !prevPast.valid &&
+        isSilentNoAlertOutput(`巡检完毕，无异常 ${SCHEDULE_NO_ALERT_MARKER}`) &&
+        !isSilentNoAlertOutput("检测到构建失败，因此本次不返回 [NO_ALERT]：exit code 1") &&
+        !isSilentNoAlertOutput("Build failed, so not returning [NO_ALERT]") &&
+        !isSilentNoAlertOutput(`告警详情：\n${"流水线报错日志行\n".repeat(12)}（非 [NO_ALERT]）`),
+      JSON.stringify({ prevCron, prevOnce, prevPast }),
+    );
+
+    const p4Store = new AssistantScheduleStore(previewDir);
+    const p4Workspace = assistantWorkspaceDir(previewDir);
+    mkdirSync(join(p4Workspace, "memory", "daily"), { recursive: true });
+
+    const p4Created = [];
+    const p4Archived = [];
+    const p4Callbacks = [];
+    const p4Notifies = [];
+    let nextReplyText = "一次性提醒到点啦";
+
+    const p4Client = new PiWebClient({
+      getBaseUrl: () => "http://127.0.0.1:30141",
+      fetchImpl: async (url, init) => {
+        const u = new URL(url);
+        const method = (init?.method || "GET").toUpperCase();
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (method === "POST" && u.pathname === "/api/agent/new") {
+          const sid = `p4-sess-${p4Created.length + 1}`;
+          p4Created.push({ sid, ...body });
+          return Response.json({ success: true, sessionId: sid });
+        }
+        if (method === "GET" && u.pathname === "/api/agent/running") {
+          return Response.json({
+            runningSessionIds: [],
+            awaitingInputSessionIds: [],
+            completionNotificationSuppressedSessionIds: [],
+            subagentsActiveSessionIds: [],
+          });
+        }
+        if (method === "GET" && u.pathname.startsWith("/api/agent/")) {
+          return Response.json({ running: false });
+        }
+        if (method === "POST" && u.pathname.startsWith("/api/agent/")) {
+          if (body?.type === "get_last_assistant_text") {
+            return Response.json({ success: true, data: { text: nextReplyText } });
+          }
+          return Response.json({ success: true });
+        }
+        if (method === "POST" && u.pathname === "/api/sessions/ui-state") {
+          p4Archived.push(...(body?.ids ?? []));
+          return Response.json({ state: {} });
+        }
+        return Response.json({});
+      },
+    });
+
+    // 8a. once Missed-Fire：过期 skip 自动停用，过期 run-once 补跑 1 次后自动停用，未来 once 到点触发后自动停用
+    p4Store.save([
+      {
+        id: "once-missed-skip",
+        name: "过期跳过一次性任务",
+        kind: "once",
+        cron: "",
+        runAt: Date.now() - 10_000,
+        prompt: "should skip",
+        enabled: true,
+        timeoutMs: 10_000,
+        missedPolicy: "skip",
+      },
+      {
+        id: "once-missed-run",
+        name: "过期补跑一次性任务",
+        kind: "once",
+        cron: "",
+        runAt: Date.now() - 10_000,
+        prompt: "run missed once",
+        enabled: true,
+        timeoutMs: 10_000,
+        missedPolicy: "run-once",
+      },
+      {
+        id: "once-future",
+        name: "延时触发任务",
+        kind: "once",
+        cron: "",
+        runAt: Date.now() + 50,
+        prompt: "future timer fire",
+        enabled: true,
+        timeoutMs: 10_000,
+        missedPolicy: "run-once",
+      },
+    ]);
+
+    const p4Scheduler = new AssistantScheduler({
+      client: p4Client,
+      scheduleStore: p4Store,
+      workspaceDir: p4Workspace,
+      getSettings: () => ({ ...DEFAULT_ASSISTANT_SETTINGS, enabled: true, builtinMemoryEnabled: true }),
+      getMainSessionId: () => "main-p4",
+      deliverHiddenCallback: async (_sid, msg) => {
+        p4Callbacks.push(msg);
+        return true;
+      },
+      onNotify: (ev) => p4Notifies.push(ev),
+      pollIntervalMs: 10,
+    });
+    p4Scheduler.start();
+    await wait(220);
+
+    const afterSkip = p4Store.get("once-missed-skip");
+    const afterMissedRun = p4Store.get("once-missed-run");
+    const afterFuture = p4Store.get("once-future");
+    check(
+      "一次性任务（kind=once）支持延时触发与漏跑策略，并在执行后自动停用不重跑",
+      afterSkip?.enabled === false &&
+        afterSkip?.lastStatus === "skipped" &&
+        afterSkip?.nextRunAt === undefined &&
+        afterMissedRun?.enabled === false &&
+        afterMissedRun?.lastStatus === "ok" &&
+        afterMissedRun?.nextRunAt === undefined &&
+        afterFuture?.enabled === false &&
+        afterFuture?.lastStatus === "ok" &&
+        afterFuture?.nextRunAt === undefined &&
+        p4Created.filter((c) => c.message === "should skip").length === 0 &&
+        p4Created.filter((c) => c.message === "run missed once").length === 1 &&
+        p4Created.filter((c) => c.message === "future timer fire").length === 1,
+      JSON.stringify({ afterSkip, afterMissedRun, afterFuture, p4Created }),
+    );
+
+    // 8b. notifyOn: "alert-only" 静默巡检（[NO_ALERT] 零打扰归档 vs 发现异常正常通知）
+    p4Callbacks.length = 0;
+    p4Notifies.length = 0;
+    p4Archived.length = 0;
+    const p4DailyDir = join(p4Workspace, "memory", "daily");
+    rmSync(p4DailyDir, { recursive: true, force: true });
+    mkdirSync(p4DailyDir, { recursive: true });
+
+    p4Store.upsert({
+      id: "patrol-ci",
+      name: "CI 静默巡检",
+      cron: "*/30 * * * *",
+      notifyOn: "alert-only",
+      prompt: "检查 main 分支构建健康度",
+      enabled: true,
+      timeoutMs: 10_000,
+      missedPolicy: "skip",
+    });
+
+    nextReplyText = "所有流水线均绿灯。[NO_ALERT]";
+    const silentOutcome = await p4Scheduler.runNow("patrol-ci");
+    const d = new Date();
+    const p4DailyFile = join(
+      p4DailyDir,
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}.md`,
+    );
+    const silentSaved = p4Store.get("patrol-ci");
+    check(
+      "notifyOn=alert-only 输出 [NO_ALERT] 时静默归档临时会话，零主会话唤醒、零 Toast、零 daily 噪音",
+      silentOutcome.ok &&
+        silentOutcome.status === "silent" &&
+        Boolean(silentOutcome.sessionId) &&
+        p4Archived.includes(silentOutcome.sessionId) &&
+        p4Created.at(-1)?.message.includes(SCHEDULE_NO_ALERT_MARKER) &&
+        p4Callbacks.length === 0 &&
+        p4Notifies.length === 0 &&
+        !existsSync(p4DailyFile) &&
+        silentSaved?.lastStatus === "silent",
+      JSON.stringify({ silentOutcome, silentSaved, p4Callbacks, p4Notifies }),
+    );
+
+    nextReplyText = "告警：release 分支打包失败（exit code 1）";
+    const alertOutcome = await p4Scheduler.runNow("patrol-ci");
+    check(
+      "notifyOn=alert-only 未输出 [NO_ALERT]（存在异常）时正常唤醒主对话、写 daily 并弹系统通知",
+      alertOutcome.ok &&
+        alertOutcome.status === "ok" &&
+        p4Callbacks.length === 1 &&
+        p4Callbacks[0].includes("release 分支打包失败") &&
+        p4Notifies.length === 1 &&
+        existsSync(p4DailyFile) &&
+        p4Store.get("patrol-ci")?.lastStatus === "ok",
+      JSON.stringify({ alertOutcome, p4Callbacks, p4Notifies }),
+    );
+
+    // 8c. 尚未到点的 once 任务点击「立即运行」不销毁原定未来触发计划
+    const futureRunAt = Date.now() + 600_000;
+    p4Store.upsert({
+      id: "once-manual-preview",
+      name: "手动试跑一次性任务",
+      kind: "once",
+      cron: "",
+      runAt: futureRunAt,
+      prompt: "manual test run",
+      enabled: true,
+      timeoutMs: 10_000,
+      missedPolicy: "run-once",
+    });
+    nextReplyText = "试跑成功";
+    const manualOnceRes = await p4Scheduler.runNow("once-manual-preview");
+    const afterManualOnce = p4Store.get("once-manual-preview");
+    check(
+      "对未来启用态 once 任务手动 runNow 试跑后仍保留 enabled=true 与原定 runAt",
+      manualOnceRes.ok &&
+        afterManualOnce?.enabled === true &&
+        afterManualOnce?.nextRunAt === futureRunAt,
+      JSON.stringify({ manualOnceRes, afterManualOnce }),
+    );
+    p4Scheduler.dispose();
+  } finally {
+    rmSync(previewDir, { recursive: true, force: true });
+  }
 
   scheduler.dispose();
 } finally {

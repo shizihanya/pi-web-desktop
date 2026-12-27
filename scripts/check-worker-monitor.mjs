@@ -572,6 +572,67 @@ try {
     gMon.dispose();
   }
 
+  /* ------------------------- 9. Phase 4A 一次性 ephemeral Worker 自动归档与 worker_complete ------------------------- */
+  {
+    client.resetAuthCircuit();
+    forceAuthStatus = 0;
+    uiStateCalls.length = 0;
+    sentPrompts.length = 0;
+
+    const eph = await monitor.createWorker({
+      title: "快速调研日志库",
+      goal: "对比选型",
+      prompt: "调研 pino 与 winston",
+      groupKind: "general",
+      ephemeral: true,
+    });
+    runningIds = [eph.task.sessionId];
+    await monitor.pollOnce();
+    lastTexts.set(eph.task.sessionId, "推荐 pino，开销更低");
+    runningIds = [];
+    await monitor.pollOnce();
+    await monitor.flushPendingCallbacks();
+
+    const ephSaved = taskStore.get(eph.task.id);
+    check(
+      "ephemeral Worker 首轮正常结束后自动归档会话、标记 completed 并回调主对话",
+      eph.ok &&
+        ephSaved?.ephemeral === true &&
+        ephSaved?.status === "completed" &&
+        ephSaved?.lastSummary === "推荐 pino，开销更低" &&
+        uiStateCalls.some((c) => c.action === "set" && c.archived === true && c.ids.includes(eph.task.sessionId)) &&
+        sentPrompts.some(
+          (p) => p.sid === "main-session" && p.message.includes("一次性任务（ephemeral）已完成并自动归档会话"),
+        ),
+      JSON.stringify({ ephSaved, uiStateCalls, sentPrompts }),
+    );
+
+    const normalTask = await monitor.createWorker({
+      title: "多轮排查任务",
+      goal: "定位泄漏",
+      prompt: "先看堆栈",
+      groupKind: "general",
+    });
+    // 任务仍处于 running 时调用 completeWorker：自动发送 abortSession 并归档，后续 pollOnce 不回写覆盖终态
+    const completedRes = await monitor.completeWorker({
+      taskId: normalTask.task.id,
+      archive: true,
+      summary: "已定位并验证无泄漏",
+    });
+    runningIds = [];
+    await monitor.pollOnce();
+    check(
+      "completeWorker 对运行中任务自动 abortSession、标记 completed 并归档，且后续 pollOnce 不覆盖终态",
+      completedRes.ok &&
+        completedRes.aborted === true &&
+        completedRes.archived === true &&
+        taskStore.get(normalTask.task.id)?.status === "completed" &&
+        taskStore.get(normalTask.task.id)?.lastSummary === "已定位并验证无泄漏" &&
+        uiStateCalls.some((c) => c.archived === true && c.ids.includes(normalTask.task.sessionId)),
+      JSON.stringify(completedRes),
+    );
+  }
+
   monitor.dispose();
 } finally {
   rmSync(tempRoot, { recursive: true, force: true });

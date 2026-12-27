@@ -19,6 +19,8 @@ import {
   normalizeAssistantModel,
   type AssistantControlInfo,
   type AssistantSchedule,
+  type AssistantScheduleKind,
+  type AssistantScheduleNotifyMode,
   type AssistantState,
   type ManagedWorkerStatus,
   type ManagedWorkerTask,
@@ -178,6 +180,7 @@ function normalizeWorkerTask(raw: unknown): ManagedWorkerTask | null {
       : [],
     ...(typeof obj.lastSummary === "string" ? { lastSummary: obj.lastSummary } : {}),
     ...(typeof obj.lastNotifiedState === "string" ? { lastNotifiedState: obj.lastNotifiedState } : {}),
+    ...(obj.ephemeral === true ? { ephemeral: true } : {}),
     adoptedFromManual: obj.adoptedFromManual === true,
     createdAt,
     updatedAt,
@@ -283,15 +286,28 @@ function normalizeSchedule(raw: unknown): AssistantSchedule | null {
   const obj = raw as Record<string, unknown>;
   const id = typeof obj.id === "string" ? obj.id.trim() : "";
   const name = typeof obj.name === "string" ? obj.name.trim() : "";
+  const kind: AssistantScheduleKind = obj.kind === "once" ? "once" : "cron";
   const cron = typeof obj.cron === "string" ? obj.cron.trim() : "";
+  const runAt =
+    typeof obj.runAt === "number" && Number.isFinite(obj.runAt) && obj.runAt > 0
+      ? Math.trunc(obj.runAt)
+      : undefined;
   const prompt = typeof obj.prompt === "string" ? obj.prompt : "";
-  if (!id || !cron || !prompt.trim()) return null;
+  if (!id || !prompt.trim()) return null;
+  if (kind === "cron" && !cron) return null;
+  if (kind === "once" && runAt === undefined && obj.enabled !== false) return null;
 
   const rawTimeout = Number(obj.timeoutMs);
   const timeoutMs = Number.isFinite(rawTimeout)
     ? Math.min(MAX_SCHEDULE_TIMEOUT_MS, Math.max(MIN_SCHEDULE_TIMEOUT_MS, Math.trunc(rawTimeout)))
     : DEFAULT_SCHEDULE_TIMEOUT_MS;
   const missedPolicy: "skip" | "run-once" = obj.missedPolicy === "run-once" ? "run-once" : "skip";
+  const notifyOn: AssistantScheduleNotifyMode | undefined =
+    obj.notifyOn === "alert-only"
+      ? "alert-only"
+      : obj.notifyOn === "always"
+        ? "always"
+        : undefined;
   const template: "custom" | "memory-sleep-review" | undefined =
     obj.template === "memory-sleep-review"
       ? "memory-sleep-review"
@@ -302,14 +318,18 @@ function normalizeSchedule(raw: unknown): AssistantSchedule | null {
     obj.lastStatus === "ok" ||
     obj.lastStatus === "failed" ||
     obj.lastStatus === "timeout" ||
-    obj.lastStatus === "skipped"
+    obj.lastStatus === "skipped" ||
+    obj.lastStatus === "silent"
       ? obj.lastStatus
       : undefined;
 
   return {
     id,
     name: name || id,
-    cron,
+    ...(kind === "once" ? { kind: "once" as const } : {}),
+    cron: kind === "once" ? "" : cron,
+    ...(kind === "once" && runAt !== undefined ? { runAt } : {}),
+    ...(notifyOn ? { notifyOn } : {}),
     prompt,
     enabled: obj.enabled !== false,
     timeoutMs,

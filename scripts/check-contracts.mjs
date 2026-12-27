@@ -385,9 +385,12 @@ const FEATURES = [
           "DEFAULT_ASSISTANT_SETTINGS",
           "buildAppendSystemPrompt",
           "isAssistantDisabledByEnv",
+          "classifyShellCommandRisk",
           "evaluateToolCallGuard",
           "ToolApprovalRegistry",
           "buildL1MemoryInjection",
+          "searchMemoryDocuments",
+          "SCHEDULE_NO_ALERT_MARKER",
           "resolveWorkerDirectory",
           "buildQuitConfirmPrompt",
         ],
@@ -412,7 +415,7 @@ const FEATURES = [
           "/hooks/after-compact",
           "/tools/",
           "timingSafeEqual",
-          "validateCronExpression",
+          "prepareScheduleUpsert",
         ],
       },
       {
@@ -424,6 +427,7 @@ const FEATURES = [
           "session_compact",
           "tool_call",
           "registerTool",
+          "worker_complete",
         ],
       },
       {
@@ -431,6 +435,7 @@ const FEATURES = [
         needles: [
           "createWorker",
           "sendToWorker",
+          "completeWorker",
           "adoptWorker",
           "archiveWorkerGroup",
           "detectHumanTakeover",
@@ -443,6 +448,9 @@ const FEATURES = [
         needles: [
           "AssistantScheduler",
           "validateCronExpression",
+          "previewScheduleTrigger",
+          "prepareScheduleUpsert",
+          "isSilentNoAlertOutput",
           "memory-sleep-review",
           "buildMemorySleepReviewPrompt",
           "triggerNow",
@@ -455,6 +463,7 @@ const FEATURES = [
           "upsertAssistantSchedule",
           "deleteAssistantSchedule",
           "runAssistantScheduleNow",
+          "previewAssistantSchedule",
         ],
       },
       {

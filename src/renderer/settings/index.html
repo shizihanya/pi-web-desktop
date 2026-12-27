@@ -267,7 +267,7 @@
                     <button type="button" class="copy" id="assistant-schedule-refresh">刷新</button>
                   </div>
                 </div>
-                <p class="note">由主进程常驻按 5 字段 cron 执行，完成后自动归档并推送摘要至主对话（也可直接在助手对话中管理）；此处修改立即生效。</p>
+                <p class="note">支持周期 5 字段 Cron 与一次性延时触发，可选「仅异常时通知（无事静默）」；完成后自动归档临时会话（也可直接在助手对话中管理）。</p>
 
                 <div class="schedule-form" id="assistant-schedule-form" hidden>
                   <div class="schedule-form-grid">
@@ -283,8 +283,30 @@
                       </select>
                     </label>
                     <label class="schedule-field">
+                      <span>触发频率预设</span>
+                      <select id="sched-preset">
+                        <option value="cron:0 9 * * *">每天 09:00</option>
+                        <option value="cron:0 9 * * 1-5">工作日 09:00</option>
+                        <option value="cron:0 23 * * *">每晚 23:00</option>
+                        <option value="cron:*/30 * * * *">每 30 分钟</option>
+                        <option value="cron:custom">自定义 Cron（5 字段）</option>
+                        <option value="once:delay">一次性延时（N 分钟后）</option>
+                      </select>
+                    </label>
+                    <label class="schedule-field" id="sched-cron-field">
                       <span>Cron（5 字段）</span>
                       <input type="text" id="sched-cron" placeholder="0 9 * * *" />
+                    </label>
+                    <label class="schedule-field" id="sched-delay-field" hidden>
+                      <span>延时（分钟）</span>
+                      <input type="number" id="sched-delay-minutes" min="1" max="43200" value="20" />
+                    </label>
+                    <label class="schedule-field">
+                      <span>通知模式</span>
+                      <select id="sched-notify-on">
+                        <option value="always">每次完成后通知</option>
+                        <option value="alert-only">仅异常时通知（无事静默）</option>
+                      </select>
                     </label>
                     <label class="schedule-field">
                       <span>漏跑策略</span>
@@ -294,6 +316,7 @@
                       </select>
                     </label>
                   </div>
+                  <div class="note schedule-preview-note" id="sched-preview-note"></div>
                   <label class="schedule-field">
                     <span id="sched-prompt-label">任务提示词</span>
                     <textarea id="sched-prompt" rows="3" placeholder="定时触发时在后台临时会话中执行的指令…"></textarea>

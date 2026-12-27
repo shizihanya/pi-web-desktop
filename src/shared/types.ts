@@ -160,10 +160,16 @@ export interface AssistantRuntimeStatus {
   reason: string | null;
 }
 
+export type AssistantScheduleKind = "cron" | "once";
+export type AssistantScheduleNotifyMode = "always" | "alert-only";
+
 export interface AssistantSchedule {
   id: string;
   name: string;
+  kind?: AssistantScheduleKind;
   cron: string;
+  runAt?: number;
+  notifyOn?: AssistantScheduleNotifyMode;
   prompt: string;
   enabled: boolean;
   timeoutMs: number;
@@ -172,7 +178,7 @@ export interface AssistantSchedule {
   model?: AssistantModelOverride | null;
   lastRunAt?: number;
   nextRunAt?: number;
-  lastStatus?: "ok" | "failed" | "timeout" | "skipped";
+  lastStatus?: "ok" | "failed" | "timeout" | "skipped" | "silent";
 }
 
 export interface AssistantScheduleListItem extends AssistantSchedule {
@@ -182,13 +188,30 @@ export interface AssistantScheduleListItem extends AssistantSchedule {
 export interface AssistantScheduleUpsertInput {
   id?: string;
   name: string;
-  cron: string;
+  kind?: AssistantScheduleKind;
+  cron?: string;
+  runAt?: number;
+  delaySeconds?: number;
+  notifyOn?: AssistantScheduleNotifyMode;
   prompt?: string;
   enabled?: boolean;
   timeoutMs?: number;
   missedPolicy?: "skip" | "run-once";
   template?: "custom" | "memory-sleep-review";
   model?: AssistantModelOverride | null;
+}
+
+export interface AssistantSchedulePreviewInput {
+  kind?: AssistantScheduleKind;
+  cron?: string;
+  runAt?: number;
+  delaySeconds?: number;
+}
+
+export interface AssistantSchedulePreviewResult {
+  valid: boolean;
+  nextRunAt: number | null;
+  error?: string;
 }
 
 export interface AssistantScheduleActionResult {
@@ -605,6 +628,7 @@ export interface SettingsApi {
   upsertAssistantSchedule(input: AssistantScheduleUpsertInput): Promise<AssistantScheduleActionResult>;
   deleteAssistantSchedule(id: string): Promise<AssistantScheduleActionResult>;
   runAssistantScheduleNow(id: string): Promise<AssistantScheduleActionResult>;
+  previewAssistantSchedule(input: AssistantSchedulePreviewInput): Promise<AssistantSchedulePreviewResult>;
 }
 
 export const SETTINGS_IPC = {
@@ -625,4 +649,5 @@ export const SETTINGS_IPC = {
   upsertAssistantSchedule: "settings:assistant-schedules-upsert",
   deleteAssistantSchedule: "settings:assistant-schedules-delete",
   runAssistantScheduleNow: "settings:assistant-schedules-run-now",
+  previewAssistantSchedule: "settings:assistant-schedules-preview",
 } as const;

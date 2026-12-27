@@ -3,6 +3,8 @@ import type {
   AssistantModelsCatalog,
   AssistantScheduleActionResult,
   AssistantScheduleListItem,
+  AssistantSchedulePreviewInput,
+  AssistantSchedulePreviewResult,
   AssistantScheduleUpsertInput,
   LanAddress,
   PiUpdateProgress,
@@ -34,6 +36,7 @@ const CH = {
   upsertAssistantSchedule: "settings:assistant-schedules-upsert",
   deleteAssistantSchedule: "settings:assistant-schedules-delete",
   runAssistantScheduleNow: "settings:assistant-schedules-run-now",
+  previewAssistantSchedule: "settings:assistant-schedules-preview",
 } as const;
 
 const api: SettingsApi = {
@@ -69,6 +72,8 @@ const api: SettingsApi = {
     ipcRenderer.invoke(CH.deleteAssistantSchedule, id) as Promise<AssistantScheduleActionResult>,
   runAssistantScheduleNow: (id: string) =>
     ipcRenderer.invoke(CH.runAssistantScheduleNow, id) as Promise<AssistantScheduleActionResult>,
+  previewAssistantSchedule: (input: AssistantSchedulePreviewInput) =>
+    ipcRenderer.invoke(CH.previewAssistantSchedule, input) as Promise<AssistantSchedulePreviewResult>,
 };
 
 contextBridge.exposeInMainWorld("piWebSettings", api);

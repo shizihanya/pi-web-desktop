@@ -434,7 +434,7 @@ export interface AssistantState {
 - `src/main/index.ts`：统一退出入口（托盘退出 / `closeBehavior: "quit"` 关窗 / `IPC.quit`）检测活跃托管任务并按 `managed` 状态弹窗二次确认；启动时触发 `WorkerMonitor.reconcileOnBoot()` 处理 `interrupted` 任务。
 
 ### Phase 4：内核补齐、桌面体验增强与外部通道（分级按需推进，详见 §十一）
-- **Phase 4A（必做 / 内功补齐）**：一次性延时任务（`once`）与无事静默巡检（`[NO_ALERT]`）、`memory_search` 多词相关性检索与压缩前轻量抽取接线、一次性 `general` Worker 自动归档、`smart/ask` 高危命令硬拦截与只读白名单。
+- **Phase 4A（必做 / 内功补齐，已落地）**：一次性延时任务（`once`）与无事静默巡检（`[NO_ALERT]`）及设置页频率预设/实时触发预览、`memory_search` 多词相关性检索与压缩前轻量无头抽取接线、一次性 `ephemeral` Worker 自动归档与 `worker_complete` 结项工具、`smart` 高危命令硬升级与 `ask` 纯只读探测命令免批放行。
 - **Phase 4B（推荐选做 / 桌面增强）**：跨代码仓活跃 Worker 轻量状态入口、主/后台角色化分层模型路由、全局唤醒热键与快捷投喂。
 - **Phase 4C（远期可选 / 外部接入）**：本地入站 Webhook 事件触发器、手机 IM（飞书/企微/Telegram）双向桥接、多仓早晚报与工单巡检配方模板。
 
@@ -511,7 +511,7 @@ export interface AssistantState {
 
 在对标社区主流个人常驻 Bot（OpenClaw、Claude Cowork、Raycast Agents、Block Goose）并复盘前三阶段实测反馈后，后续优化严格按**必要性与投入产出比**分为三档推进，并明确划定不做边界。
 
-### 11.1 第一档：必做 / 核心内功补齐（Phase 4A —— 低成本高收益，补齐现有闭环缺口）
+### 11.1 第一档：必做 / 核心内功补齐（Phase 4A —— 已落地）
 
 | 编号 | 优化项 | 解决的真实痛点 | 核心改造范围 |
 | --- | --- | --- | --- |

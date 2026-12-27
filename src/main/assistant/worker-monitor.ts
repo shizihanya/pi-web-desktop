@@ -69,6 +69,13 @@ export interface CreateWorkerParams {
   groupLabel?: string;
   model?: AssistantModelOverride | null;
   maxAutoTurns?: number;
+  ephemeral?: boolean;
+}
+
+export interface CompleteWorkerParams {
+  taskId: string;
+  archive?: boolean;
+  summary?: string;
 }
 
 export interface SendWorkerParams {
@@ -174,7 +181,9 @@ function formatCallbackMessage(
     if (ev.summary) lines.push(`  摘要：${ev.summary.replace(/\n+/g, "\n  ")}`);
     lines.push(`  链接：${formatSessionUrl(ev.sessionId)}`);
   }
-  lines.push("请评估是否继续通过 worker_send 推进，或向用户汇总并等待决定（展示给用户时请保留完整 http 链接）。");
+  lines.push(
+    "请评估是否继续通过 worker_send 推进，或向用户汇总并等待决定（已结项的托管任务可调用 worker_complete 归档；展示给用户时请保留完整 http 链接）。",
+  );
   return lines.join("\n");
 }
 
@@ -450,6 +459,7 @@ export class WorkerMonitor {
       maxAutoTurns,
       lastKnownLeafId,
       assistantPromptHashes: initialPromptHashes,
+      ...(params.ephemeral === true ? { ephemeral: true } : {}),
       adoptedFromManual: false,
       createdAt: now,
       updatedAt: now,
@@ -592,6 +602,46 @@ export class WorkerMonitor {
     this.noteOrchestrationCall();
     this.start();
     return { ok: true, task: updated };
+  }
+
+  async completeWorker(params: CompleteWorkerParams): Promise<{
+    ok: boolean;
+    task?: ManagedWorkerTask;
+    archived?: boolean;
+    aborted?: boolean;
+    error?: string;
+  }> {
+    const taskId = params.taskId.trim();
+    if (!taskId) return { ok: false, error: "taskId 不能为空" };
+    const task = this.options.taskStore.get(taskId);
+    if (!task) return { ok: false, error: `找不到托管任务：${taskId}` };
+
+    let aborted = false;
+    if (task.status === "running" || task.status === "waiting_input") {
+      const abortRes = await this.options.client.abortSession(task.sessionId).catch(() => null);
+      aborted = Boolean(abortRes?.ok);
+    }
+
+    const shouldArchive = params.archive !== false;
+    let archived = false;
+    if (shouldArchive) {
+      const uiRes = await this.options.client.setSessionsUiState([task.sessionId], {
+        archived: true,
+      });
+      if (!uiRes.ok) {
+        return { ok: false, task, error: uiRes.error ?? "归档 Worker 会话失败" };
+      }
+      archived = true;
+    }
+
+    const cleanSummary = params.summary?.trim();
+    const updated =
+      this.options.taskStore.update(task.id, {
+        status: "completed",
+        ...(cleanSummary ? { lastSummary: truncateSummary(cleanSummary) } : {}),
+      }) ?? task;
+    this.markTaskReviewed(task.id);
+    return { ok: true, task: updated, archived, ...(aborted ? { aborted: true } : {}) };
   }
 
   async adoptWorker(params: AdoptWorkerParams): Promise<{
@@ -961,6 +1011,10 @@ export class WorkerMonitor {
         }
 
         const takeover = await this.detectHumanTakeover(task);
+        const latestBeforeWrite = this.options.taskStore.get(task.id);
+        if (!latestBeforeWrite || isTerminalWorkerStatus(latestBeforeWrite.status)) {
+          continue;
+        }
         if (takeover) {
           const updated =
             this.options.taskStore.update(task.id, {
@@ -992,7 +1046,51 @@ export class WorkerMonitor {
           this.stop();
           return;
         }
+        const latestAfterText = this.options.taskStore.get(task.id);
+        if (!latestAfterText || isTerminalWorkerStatus(latestAfterText.status)) {
+          continue;
+        }
         const summary = textRes.ok && textRes.data ? truncateSummary(textRes.data) : undefined;
+
+        if (task.ephemeral) {
+          const archRes = await this.options.client
+            .setSessionsUiState([task.sessionId], { archived: true })
+            .catch(() => null);
+          if (archRes && !archRes.ok) {
+            this.options.onLog?.(
+              `[assistant] 自动归档一次性 Worker 会话失败 ${task.sessionId}：${archRes.error ?? archRes.status}`,
+            );
+          }
+          const updated =
+            this.options.taskStore.update(task.id, {
+              status: "completed",
+              ...(summary !== undefined ? { lastSummary: summary } : {}),
+              lastKnownLeafId: task.lastKnownLeafId,
+            }) ?? task;
+          this.enqueueCallback({
+            taskId: updated.id,
+            title: updated.title,
+            sessionId: updated.sessionId,
+            kind: "turn_completed",
+            autoTurns: updated.autoTurns,
+            maxAutoTurns: updated.maxAutoTurns,
+            summary,
+            note: "一次性任务（ephemeral）已完成并自动归档会话",
+          });
+          if (this.options.getSettings().workerNotifyMode === "all-turns") {
+            this.emitAlert({
+              title: `一次性 Worker 已完成：${updated.title}`,
+              body: summary ? summary.slice(0, 120) : "任务已完成并自动归档。",
+              tag: `pi-session-complete:${updated.sessionId}`,
+              targetPath: `/?session=${encodeURIComponent(updated.sessionId)}`,
+              sessionId: updated.sessionId,
+              taskId: updated.id,
+              reason: "turn_completed",
+            });
+          }
+          continue;
+        }
+
         const hitLimit = task.autoTurns >= task.maxAutoTurns;
 
         const updated =
@@ -1149,14 +1247,19 @@ export class WorkerMonitor {
 
       if (lastMsg && lastMsg.role === "assistant" && (lastMsg.text.trim() || lastText)) {
         const summary = truncateSummary(lastText || lastMsg.text);
+        if (task.ephemeral) {
+          await this.options.client
+            .setSessionsUiState([task.sessionId], { archived: true })
+            .catch(() => null);
+        }
         this.options.taskStore.update(task.id, {
-          status: "review_pending",
+          status: task.ephemeral ? "completed" : "review_pending",
           lastSummary: summary,
           ...(detailRes.data?.leafId ? { lastKnownLeafId: detailRes.data.leafId } : {}),
         });
         result.completed.push(task.id);
         notices.push(
-          `- [重启前已完成] ${task.title} (taskId=${task.id})：${summary.slice(0, 160)} — ${this.options.client.sessionUrl(task.sessionId)}`,
+          `- [重启前已完成${task.ephemeral ? "并自动归档" : ""}] ${task.title} (taskId=${task.id})：${summary.slice(0, 160)} — ${this.options.client.sessionUrl(task.sessionId)}`,
         );
       } else {
         this.options.taskStore.update(task.id, {

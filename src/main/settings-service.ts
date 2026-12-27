@@ -6,6 +6,8 @@ import {
   type AssistantRuntimeStatus,
   type AssistantScheduleActionResult,
   type AssistantScheduleListItem,
+  type AssistantSchedulePreviewInput,
+  type AssistantSchedulePreviewResult,
   type AssistantScheduleUpsertInput,
   type LanAddress,
   type PiUpdateProgress,
@@ -18,6 +20,7 @@ import {
   type SettingsView,
 } from "../shared/types";
 import { assistantWorkspaceDir, isAssistantDisabledByEnv, normalizeAssistantSettings } from "./assistant/types";
+import { previewScheduleTrigger } from "./assistant/scheduler";
 import type { AssistantService } from "./assistant/assistant-service";
 import { dataDir, loadSettings, saveSettings, type AppSettings } from "./settings";
 import {
@@ -569,6 +572,15 @@ export class SettingsService {
           return { ok: false, error: "助手服务尚未初始化", schedules: [] };
         }
         return assistant.runScheduleNow(String(id ?? ""));
+      },
+    );
+    ipcMain.handle(
+      SETTINGS_IPC.previewAssistantSchedule,
+      (_event, input: AssistantSchedulePreviewInput): AssistantSchedulePreviewResult => {
+        const assistant = this.deps.getAssistant?.();
+        return assistant
+          ? assistant.previewSchedule(input ?? {})
+          : previewScheduleTrigger(input ?? {});
       },
     );
   }

@@ -106,11 +106,33 @@ try {
     timeoutMs: 60_000,
     missedPolicy: "run-once",
   });
+  scheduleStore.upsert({
+    id: "once-check",
+    name: "一次性巡检",
+    kind: "once",
+    cron: "",
+    runAt: Date.now() + 60_000,
+    notifyOn: "alert-only",
+    prompt: "检查部署状态",
+    enabled: true,
+    timeoutMs: 60_000,
+    missedPolicy: "run-once",
+    lastStatus: "silent",
+  });
   check(
-    "AssistantScheduleStore 原子写与恢复",
-    scheduleStore.list().length === 1 && scheduleStore.get("daily-digest")?.missedPolicy === "run-once",
+    "AssistantScheduleStore 原子写与恢复（兼容 v1 cron 与 Phase 4A once/alert-only/silent）",
+    scheduleStore.list().length === 2 &&
+      scheduleStore.get("daily-digest")?.missedPolicy === "run-once" &&
+      scheduleStore.get("once-check")?.kind === "once" &&
+      scheduleStore.get("once-check")?.notifyOn === "alert-only" &&
+      scheduleStore.get("once-check")?.lastStatus === "silent",
   );
-  check("AssistantScheduleStore delete 正常工作", scheduleStore.delete("daily-digest") && scheduleStore.list().length === 0);
+  check(
+    "AssistantScheduleStore delete 正常工作",
+    scheduleStore.delete("daily-digest") &&
+      scheduleStore.delete("once-check") &&
+      scheduleStore.list().length === 0,
+  );
   writeFileSync(scheduleStore.filePath, "[bad", "utf8");
   check("AssistantScheduleStore 损坏 JSON 安全返回空数组", scheduleStore.load().length === 0);
 
@@ -197,8 +219,9 @@ try {
   const memCtx = await (await post("/hooks/context-memory", { sessionId: "main-1" })).json();
   const otherCtx = await (await post("/hooks/context-memory", { sessionId: "other-chat-1" })).json();
   const memSearch = await (await post("/tools/memory_search", { query: "中文简洁" })).json();
+  const multiTermSearch = await (await post("/tools/memory_search", { query: "简洁 回复" })).json();
   check(
-    "memory_write 拦截越界路径且 context-memory 仅对非主对话注入角色提示并控字节预算",
+    "memory_write 拦截越界路径、memory_search 支持逆序多词匹配且 context-memory 仅对非主对话注入角色提示并控字节预算",
     traverseRes.ok === false &&
       memCtx.text.includes("中文简洁回复") &&
       memCtx.text.includes("待检查通知") &&
@@ -208,8 +231,33 @@ try {
       otherCtx.text.includes("other-chat-1") &&
       otherCtx.text.includes("main-1") &&
       Buffer.byteLength(otherCtx.text, "utf8") <= L1_MEMORY_MAX_BYTES &&
-      memSearch.text.includes("MEMORY.md"),
-    JSON.stringify({ traverseRes, memCtx, otherCtx, memSearch }),
+      memSearch.text.includes("MEMORY.md") &&
+      multiTermSearch.text.includes("MEMORY.md"),
+    JSON.stringify({ traverseRes, memCtx, otherCtx, memSearch, multiTermSearch }),
+  );
+
+  // smart 模式下高危命令经 ControlServer /hooks/tool-guard 跨轮次确认，只读命令在 ask 模式下免批放行
+  const askReadonly = await (
+    await post("/hooks/tool-guard", { sessionId: "main-1", toolName: "bash", input: { command: "git status" } })
+  ).json();
+  settings = { ...settings, permissionMode: "smart" };
+  await post("/hooks/user-turn", { sessionId: "main-1", prompt: "清理一下构建产物" });
+  const smartDanger1 = await (
+    await post("/hooks/tool-guard", { sessionId: "main-1", toolName: "bash", input: { command: "rm -rf ./out" } })
+  ).json();
+  await post("/hooks/user-turn", { sessionId: "main-1", prompt: "确认删除 ./out" });
+  const smartDanger2 = await (
+    await post("/hooks/tool-guard", { sessionId: "main-1", toolName: "bash", input: { command: "rm -rf ./out" } })
+  ).json();
+  settings = { ...settings, permissionMode: "ask" };
+  check(
+    "ControlServer /hooks/tool-guard：ask 免批放行 git status，smart 拦截高危命令并在下一轮确认后放行",
+    askReadonly.allow === true &&
+      smartDanger1.allow === false &&
+      String(smartDanger1.reason).includes("[权限模式 smart]") &&
+      smartDanger2.allow === true &&
+      smartDanger2.approved === true,
+    JSON.stringify({ askReadonly, smartDanger1, smartDanger2 }),
   );
 
   taskStore.upsert({
@@ -292,10 +340,18 @@ try {
   // 真实用户新一轮输入应清除中间编排抑制
   await post("/hooks/user-turn", { sessionId: "main-1", prompt: "帮我看看进度" });
   const notSuppressedOnRealUser = !monitor.shouldSuppressSessionNotification("main-1");
+  const wcRes = await (
+    await post("/tools/worker_complete", { taskId: "cb-turn-task", archive: true })
+  ).json();
   check(
-    "ControlServer /hooks/user-turn 在回调消息时不误清 callbackTurnActive，真实用户轮次正常解除抑制",
-    sendInCb.ok === true && suppressedOnCb === true && notSuppressedOnRealUser === true,
-    JSON.stringify({ sendInCb, suppressedOnCb, notSuppressedOnRealUser }),
+    "ControlServer /hooks/user-turn 在回调消息时不误清 callbackTurnActive，且 worker_complete 回包提示中止与归档",
+    sendInCb.ok === true &&
+      suppressedOnCb === true &&
+      notSuppressedOnRealUser === true &&
+      wcRes.ok === true &&
+      String(wcRes.text).includes("运行中的会话已先中止") &&
+      String(wcRes.text).includes("会话已自动归档"),
+    JSON.stringify({ sendInCb, suppressedOnCb, notSuppressedOnRealUser, wcRes }),
   );
   settings = { ...settings, permissionMode: "ask" };
 

@@ -510,12 +510,16 @@ export class PiWebClient {
 
   async getAgent(
     sessionId: string,
-    options: { systemPrompt?: boolean } = { systemPrompt: false },
+    options: { systemPrompt?: boolean; timeoutMs?: number; signal?: AbortSignal } = {
+      systemPrompt: false,
+    },
   ): Promise<PiWebResult<GetAgentResponse>> {
     const suffix = options.systemPrompt === false ? "?systemPrompt=0" : "";
     return this.request<GetAgentResponse>(
       "GET",
       `/api/agent/${encodeURIComponent(sessionId)}${suffix}`,
+      undefined,
+      { timeoutMs: options.timeoutMs, signal: options.signal },
     );
   }
 
@@ -537,8 +541,11 @@ export class PiWebClient {
     return this.request<unknown>("POST", "/api/project-trust", { cwd });
   }
 
-  async validateCwd(cwd: string): Promise<PiWebResult<ValidateCwdResponse>> {
-    return this.request<ValidateCwdResponse>("POST", "/api/cwd/validate", { cwd });
+  async validateCwd(
+    cwd: string,
+    options?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<PiWebResult<ValidateCwdResponse>> {
+    return this.request<ValidateCwdResponse>("POST", "/api/cwd/validate", { cwd }, options);
   }
 
   /**
@@ -624,8 +631,10 @@ export class PiWebClient {
 
   /* --------------------- PLAN-05 Phase 2 无头编排接口 --------------------- */
 
-  async getRunningSnapshot(): Promise<PiWebResult<RunningSnapshotResponse>> {
-    const res = await this.request<unknown>("GET", "/api/agent/running");
+  async getRunningSnapshot(
+    options?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<PiWebResult<RunningSnapshotResponse>> {
+    const res = await this.request<unknown>("GET", "/api/agent/running", undefined, options);
     if (!res.ok) {
       return {
         ok: false,
@@ -702,11 +711,15 @@ export class PiWebClient {
     });
   }
 
-  async getLastAssistantText(sessionId: string): Promise<PiWebResult<string>> {
+  async getLastAssistantText(
+    sessionId: string,
+    options?: { timeoutMs?: number; signal?: AbortSignal },
+  ): Promise<PiWebResult<string>> {
     const res = await this.request<unknown>(
       "POST",
       `/api/agent/${encodeURIComponent(sessionId)}`,
       { type: "get_last_assistant_text" },
+      options,
     );
     if (!res.ok) {
       return {

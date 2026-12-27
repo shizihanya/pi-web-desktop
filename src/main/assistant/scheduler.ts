@@ -12,6 +12,7 @@
  * 注意：本模块不 import electron，可被回归脚本使用 mock PiWebClient 直接验证。
  */
 
+import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Cron } from "croner";
@@ -23,7 +24,14 @@ import {
 import type { AssistantScheduleStore } from "./stores.ts";
 import {
   ASSISTANT_CALLBACK_MARKER,
+  DEFAULT_SCHEDULE_TIMEOUT_MS,
+  SCHEDULE_NO_ALERT_MARKER,
+  type AssistantModelOverride,
   type AssistantSchedule,
+  type AssistantScheduleKind,
+  type AssistantScheduleNotifyMode,
+  type AssistantSchedulePreviewInput,
+  type AssistantSchedulePreviewResult,
   type AssistantSettings,
 } from "./types.ts";
 import type { SharedRunningSnapshotLike } from "./worker-monitor.ts";
@@ -41,7 +49,31 @@ export const DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT = [
 const DEFAULT_POLL_INTERVAL_MS = 1_500;
 const DEFAULT_SHARED_MAX_AGE_MS = 2_000;
 const MAX_SUMMARY_CHARS = 2_000;
+const MAX_ONCE_DELAY_SECONDS = 365 * 24 * 60 * 60;
+const MAX_TIMEOUT_CHUNK_MS = 2_000_000_000;
 const DAILY_FILE_RE = /^\d{4}-\d{2}-\d{2}\.md$/;
+
+export const SILENT_HEARTBEAT_PROMPT_SUFFIX = [
+  "",
+  `[静默巡检约定] 若本次检查一切正常、没有需要用户知晓或处理的异常，请直接回复 ${SCHEDULE_NO_ALERT_MARKER}；仅当发现异常、风险或需汇报事项时，输出简明结论（此时切勿包含 ${SCHEDULE_NO_ALERT_MARKER}）。`,
+].join("\n");
+
+const SILENT_MARKER_NEGATION_RE =
+  /(?:不(?:能|应|会|可|返回|输出|属于|符合|适用)?|非|勿|未|不是|并非|(?:do\s+not|don't|not|no|never|without|cannot|can't|avoid)(?:\s+[a-z]+){0,2})\s*[`"'“”‘’]*\[NO_ALERT\]/i;
+
+export function isSilentNoAlertOutput(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  if (!trimmed.toUpperCase().includes(SCHEDULE_NO_ALERT_MARKER)) return false;
+  if (SILENT_MARKER_NEGATION_RE.test(trimmed)) return false;
+
+  const residual = trimmed.replace(/[`"'“”‘’]*\[NO_ALERT\][`"'“”‘’]*/gi, "").trim();
+  if (residual.length > 100) return false;
+  const nonEmptyLines = residual
+    .split(/\r?\n/)
+    .filter((line) => line.trim().length > 0);
+  return nonEmptyLines.length <= 2;
+}
 
 export interface ScheduleNotificationEvent {
   title: string;
@@ -56,7 +88,7 @@ export interface ScheduleNotificationEvent {
 export interface ScheduleRunOutcome {
   ok: boolean;
   scheduleId: string;
-  status: "ok" | "failed" | "timeout" | "skipped";
+  status: "ok" | "failed" | "timeout" | "skipped" | "silent";
   sessionId: string | null;
   summary?: string;
   skipped?: boolean;
@@ -207,6 +239,204 @@ export function computeNextRunAt(cron: string, fromDate?: Date): number | null {
   return res.valid ? res.nextRunAt : null;
 }
 
+export function resolveOnceRunAt(
+  input: { runAt?: unknown; delaySeconds?: unknown },
+  nowMs = Date.now(),
+): { valid: true; runAt: number } | { valid: false; error: string } {
+  if (input.delaySeconds !== undefined && input.delaySeconds !== null && input.delaySeconds !== "") {
+    const sec = Number(input.delaySeconds);
+    if (!Number.isFinite(sec) || sec <= 0 || sec > MAX_ONCE_DELAY_SECONDS) {
+      return { valid: false, error: "delaySeconds 必须为大于 0 且不超过 1 年的秒数" };
+    }
+    return { valid: true, runAt: Math.round(nowMs + sec * 1000) };
+  }
+  if (input.runAt !== undefined && input.runAt !== null && input.runAt !== "") {
+    const ts =
+      typeof input.runAt === "number"
+        ? input.runAt
+        : typeof input.runAt === "string"
+          ? /^\d+$/.test(input.runAt.trim())
+            ? Number(input.runAt.trim())
+            : Date.parse(input.runAt.trim())
+          : Number.NaN;
+    if (!Number.isFinite(ts) || ts <= 0) {
+      return { valid: false, error: "无效的 runAt 时间戳或 ISO 日期时间字符串" };
+    }
+    return { valid: true, runAt: Math.trunc(ts) };
+  }
+  return { valid: false, error: "一次性定时任务（kind=once）必须提供 delaySeconds 或 runAt" };
+}
+
+export function previewScheduleTrigger(
+  input: AssistantSchedulePreviewInput,
+  nowMs = Date.now(),
+): AssistantSchedulePreviewResult {
+  const kind: AssistantScheduleKind =
+    input.kind === "once" ||
+    (input.kind !== "cron" && (input.delaySeconds !== undefined || input.runAt !== undefined))
+      ? "once"
+      : "cron";
+  if (kind === "once") {
+    const res = resolveOnceRunAt(input, nowMs);
+    if (!res.valid) return { valid: false, nextRunAt: null, error: res.error };
+    if (res.runAt <= nowMs) {
+      return { valid: false, nextRunAt: null, error: "一次性任务的触发时间必须晚于当前时间" };
+    }
+    return { valid: true, nextRunAt: res.runAt };
+  }
+  const res = validateCronExpression(input.cron ?? "", new Date(nowMs));
+  return res.valid
+    ? { valid: true, nextRunAt: res.nextRunAt }
+    : { valid: false, nextRunAt: null, error: res.error };
+}
+
+export interface PrepareScheduleUpsertInput {
+  id?: string;
+  name?: string;
+  kind?: AssistantScheduleKind;
+  cron?: string;
+  runAt?: unknown;
+  delaySeconds?: unknown;
+  notifyOn?: AssistantScheduleNotifyMode;
+  prompt?: string;
+  enabled?: boolean;
+  timeoutMs?: number;
+  missedPolicy?: "skip" | "run-once";
+  template?: "custom" | "memory-sleep-review";
+  model?: AssistantModelOverride | null;
+}
+
+/** 统一构造并校验 cron / once 定时任务（供 AssistantService 与 ControlServer 共用） */
+export function prepareScheduleUpsert(params: {
+  input: PrepareScheduleUpsertInput;
+  existing?: AssistantSchedule | null;
+  nowMs?: number;
+}): { ok: true; schedule: AssistantSchedule } | { ok: false; error: string } {
+  const { input, existing } = params;
+  const nowMs = params.nowMs ?? Date.now();
+  const id =
+    typeof input.id === "string" && input.id.trim()
+      ? input.id.trim()
+      : existing?.id || `sched-${randomUUID().slice(0, 8)}`;
+  const template: "custom" | "memory-sleep-review" | undefined =
+    input.template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID || input.template === "custom"
+      ? input.template
+      : existing?.template;
+  const kind: AssistantScheduleKind =
+    input.kind === "once" || input.kind === "cron"
+      ? input.kind
+      : input.delaySeconds !== undefined || input.runAt !== undefined
+        ? "once"
+        : typeof input.cron === "string" && input.cron.trim()
+          ? "cron"
+          : existing?.kind ?? "cron";
+  const name =
+    typeof input.name === "string" && input.name.trim()
+      ? input.name.trim()
+      : existing?.name ||
+        (template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID ? "睡眠记忆蒸馏" : id);
+
+  const hasPromptInput = typeof input.prompt === "string";
+  const rawPrompt = hasPromptInput ? input.prompt!.trim() : existing?.prompt?.trim() ?? "";
+  const prompt =
+    template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID
+      ? stripDefaultMemorySleepPrompt(rawPrompt) || DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT
+      : rawPrompt;
+  if (!prompt) {
+    return { ok: false, error: "请填写任务提示词" };
+  }
+
+  const enabled = typeof input.enabled === "boolean" ? input.enabled : existing?.enabled ?? true;
+  const notifyOn: AssistantScheduleNotifyMode | undefined =
+    input.notifyOn === "alert-only" || input.notifyOn === "always"
+      ? input.notifyOn
+      : existing?.notifyOn;
+  const model = input.model !== undefined ? input.model : existing?.model;
+  const timeoutMs =
+    typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs)
+      ? input.timeoutMs
+      : existing?.timeoutMs ?? DEFAULT_SCHEDULE_TIMEOUT_MS;
+  const missedPolicy: "skip" | "run-once" =
+    input.missedPolicy === "run-once"
+      ? "run-once"
+      : input.missedPolicy === "skip"
+        ? "skip"
+        : existing?.missedPolicy ?? (kind === "once" ? "run-once" : "skip");
+
+  if (kind === "once") {
+    const hasOnceInput = input.delaySeconds !== undefined || input.runAt !== undefined;
+    let runAt: number;
+    if (hasOnceInput) {
+      const resolved = resolveOnceRunAt(
+        { delaySeconds: input.delaySeconds, runAt: input.runAt },
+        nowMs,
+      );
+      if (!resolved.valid) return { ok: false, error: resolved.error };
+      if (enabled && resolved.runAt <= nowMs) {
+        return { ok: false, error: "一次性任务的触发时间必须晚于当前时间" };
+      }
+      runAt = resolved.runAt;
+    } else if (existing?.kind === "once" && typeof existing.runAt === "number") {
+      if (enabled && existing.runAt <= nowMs) {
+        return { ok: false, error: "该一次性任务的触发时间已过，请重新设置延时或时间后再启用" };
+      }
+      runAt = existing.runAt;
+    } else {
+      return { ok: false, error: "一次性定时任务（kind=once）必须提供 delaySeconds 或 runAt" };
+    }
+
+    return {
+      ok: true,
+      schedule: {
+        id,
+        name,
+        kind: "once",
+        cron: "",
+        runAt,
+        ...(notifyOn ? { notifyOn } : {}),
+        prompt,
+        enabled,
+        timeoutMs,
+        missedPolicy,
+        ...(template ? { template } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(existing?.lastRunAt !== undefined ? { lastRunAt: existing.lastRunAt } : {}),
+        ...(existing?.lastStatus !== undefined ? { lastStatus: existing.lastStatus } : {}),
+        ...(enabled ? { nextRunAt: runAt } : {}),
+      },
+    };
+  }
+
+  const cron =
+    typeof input.cron === "string" ? input.cron.trim() : existing?.cron?.trim() ?? "";
+  if (!cron) {
+    return { ok: false, error: "cron 表达式不能为空" };
+  }
+  const cronCheck = validateCronExpression(cron, new Date(nowMs));
+  if (!cronCheck.valid) {
+    return { ok: false, error: cronCheck.error };
+  }
+
+  return {
+    ok: true,
+    schedule: {
+      id,
+      name,
+      cron,
+      ...(notifyOn ? { notifyOn } : {}),
+      prompt,
+      enabled,
+      timeoutMs,
+      missedPolicy,
+      ...(template ? { template } : {}),
+      ...(model !== undefined ? { model } : {}),
+      ...(existing?.lastRunAt !== undefined ? { lastRunAt: existing.lastRunAt } : {}),
+      ...(existing?.lastStatus !== undefined ? { lastStatus: existing.lastStatus } : {}),
+      ...(enabled && cronCheck.nextRunAt ? { nextRunAt: cronCheck.nextRunAt } : {}),
+    },
+  };
+}
+
 export class AssistantScheduler {
   private readonly options: AssistantSchedulerOptions;
   private readonly pollIntervalMs: number;
@@ -214,6 +444,7 @@ export class AssistantScheduler {
   private readonly now: () => number;
 
   private readonly jobs = new Map<string, Cron>();
+  private readonly onceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly runningRuns = new Map<string, ActiveScheduleRun>();
   private readonly inFlightPromises = new Set<Promise<unknown>>();
   private readonly pendingAbortPromises = new Set<Promise<unknown>>();
@@ -250,9 +481,7 @@ export class AssistantScheduler {
     this.syncSchedules({ checkMissed: true });
   }
 
-  stop(): void {
-    this.started = false;
-    this.missedQueue = [];
+  private clearScheduledTriggers(): void {
     for (const job of this.jobs.values()) {
       try {
         job.stop();
@@ -261,6 +490,16 @@ export class AssistantScheduler {
       }
     }
     this.jobs.clear();
+    for (const timer of this.onceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.onceTimers.clear();
+  }
+
+  stop(): void {
+    this.started = false;
+    this.missedQueue = [];
+    this.clearScheduledTriggers();
   }
 
   private trackAbortSession(sessionId: string): void {
@@ -309,14 +548,7 @@ export class AssistantScheduler {
   }
 
   private syncSchedules(params: { checkMissed: boolean }): void {
-    for (const job of this.jobs.values()) {
-      try {
-        job.stop();
-      } catch {
-        // ignore
-      }
-    }
-    this.jobs.clear();
+    this.clearScheduledTriggers();
 
     if (!this.started || this.disposed) return;
 
@@ -330,6 +562,74 @@ export class AssistantScheduler {
         if (schedule.nextRunAt !== undefined) {
           schedule.nextRunAt = undefined;
           changed = true;
+        }
+        continue;
+      }
+
+      if (schedule.kind === "once") {
+        const targetAt = schedule.runAt ?? schedule.nextRunAt;
+        if (typeof targetAt !== "number" || !Number.isFinite(targetAt) || targetAt <= 0) {
+          schedule.enabled = false;
+          schedule.nextRunAt = undefined;
+          changed = true;
+          continue;
+        }
+
+        if (targetAt <= nowMs) {
+          if (params.checkMissed) {
+            if (schedule.missedPolicy === "run-once") {
+              schedule.nextRunAt = targetAt;
+              if (!this.missedQueue.includes(schedule.id)) {
+                this.missedQueue.push(schedule.id);
+              }
+              changed = true;
+              this.options.onLog?.(
+                `[assistant] 一次性定时任务 ${schedule.name} (${schedule.id}) 错过了触发时间，已加入串行补跑队列`,
+              );
+            } else {
+              schedule.enabled = false;
+              schedule.nextRunAt = undefined;
+              schedule.lastStatus = "skipped";
+              changed = true;
+              this.options.onLog?.(
+                `[assistant] 一次性定时任务 ${schedule.name} (${schedule.id}) 错过了触发时间，按 skip 策略停用`,
+              );
+            }
+          } else {
+            if (this.runningRuns.has(schedule.id) || this.missedQueue.includes(schedule.id)) {
+              continue;
+            }
+            const scheduleId = schedule.id;
+            const timer = setTimeout(() => {
+              this.onceTimers.delete(scheduleId);
+              void this.onOnceTick(scheduleId);
+            }, 10);
+            timer.unref?.();
+            this.onceTimers.set(scheduleId, timer);
+          }
+          continue;
+        }
+
+        if (schedule.nextRunAt !== targetAt) {
+          schedule.nextRunAt = targetAt;
+          changed = true;
+        }
+        const delay = targetAt - nowMs;
+        const scheduleId = schedule.id;
+        if (delay > MAX_TIMEOUT_CHUNK_MS) {
+          const timer = setTimeout(() => {
+            this.onceTimers.delete(scheduleId);
+            this.sync();
+          }, MAX_TIMEOUT_CHUNK_MS);
+          timer.unref?.();
+          this.onceTimers.set(scheduleId, timer);
+        } else {
+          const timer = setTimeout(() => {
+            this.onceTimers.delete(scheduleId);
+            void this.onOnceTick(scheduleId);
+          }, delay);
+          timer.unref?.();
+          this.onceTimers.set(scheduleId, timer);
         }
         continue;
       }
@@ -418,6 +718,13 @@ export class AssistantScheduler {
     await this.executeSchedule(schedule, "cron");
   }
 
+  private async onOnceTick(scheduleId: string): Promise<void> {
+    if (!this.started || this.disposed) return;
+    const schedule = this.options.scheduleStore.get(scheduleId);
+    if (!schedule || !schedule.enabled) return;
+    await this.executeSchedule(schedule, "once");
+  }
+
   async runNow(scheduleId: string): Promise<ScheduleRunOutcome> {
     const schedule = this.options.scheduleStore.get(scheduleId);
     if (!schedule) {
@@ -461,7 +768,7 @@ export class AssistantScheduler {
 
   private executeSchedule(
     schedule: AssistantSchedule,
-    trigger: "cron" | "missed" | "manual",
+    trigger: "cron" | "once" | "missed" | "manual",
   ): Promise<ScheduleRunOutcome> {
     const task = this.executeScheduleInner(schedule, trigger);
     this.inFlightPromises.add(task);
@@ -471,7 +778,7 @@ export class AssistantScheduler {
 
   private async executeScheduleInner(
     schedule: AssistantSchedule,
-    trigger: "cron" | "missed" | "manual",
+    trigger: "cron" | "once" | "missed" | "manual",
   ): Promise<ScheduleRunOutcome> {
     if (this.disposed) {
       return {
@@ -501,7 +808,10 @@ export class AssistantScheduler {
 
     const startedAt = this.now();
     if (this.options.client.isAuthCircuitOpen()) {
-      this.persistScheduleResult(schedule.id, startedAt, "failed");
+      this.persistScheduleResult(schedule.id, startedAt, "failed", {
+        trigger,
+        abortedByDispose: false,
+      });
       return {
         ok: false,
         scheduleId: schedule.id,
@@ -544,10 +854,15 @@ export class AssistantScheduler {
 
     try {
       const settings = this.options.getSettings();
-      const effectivePrompt =
+      const basePrompt =
         schedule.template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID
           ? buildMemorySleepReviewPrompt(this.options.workspaceDir, schedule.prompt)
           : schedule.prompt;
+      const effectivePrompt =
+        schedule.notifyOn === "alert-only" &&
+        schedule.template !== MEMORY_SLEEP_REVIEW_TEMPLATE_ID
+          ? `${basePrompt}${SILENT_HEARTBEAT_PROMPT_SUFFIX}`
+          : basePrompt;
       const modelOverride =
         schedule.model !== undefined ? schedule.model : settings.model;
 
@@ -617,21 +932,38 @@ export class AssistantScheduler {
       this.runningRuns.delete(schedule.id);
     }
 
-    this.persistScheduleResult(schedule.id, startedAt, status);
+    const isSilentHeartbeat =
+      status === "ok" &&
+      schedule.notifyOn === "alert-only" &&
+      isSilentNoAlertOutput(summary);
+    const finalStatus: "ok" | "failed" | "timeout" | "silent" = isSilentHeartbeat
+      ? "silent"
+      : status;
+
+    this.persistScheduleResult(schedule.id, startedAt, finalStatus, {
+      trigger,
+      abortedByDispose: run.abortedByDispose,
+    });
 
     if (!run.abortedByDispose) {
-      const displaySummary = truncateSummary(summary || errorMessage || "（无输出摘要）");
-      if (this.options.getSettings().builtinMemoryEnabled) {
-        this.appendDailyLog(schedule, status, displaySummary, sessionId, startedAt);
+      if (finalStatus === "silent") {
+        this.options.onLog?.(
+          `[assistant] 静默巡检「${schedule.name}」无异常（${SCHEDULE_NO_ALERT_MARKER}），已静默归档临时会话`,
+        );
+      } else {
+        const displaySummary = truncateSummary(summary || errorMessage || "（无输出摘要）");
+        if (this.options.getSettings().builtinMemoryEnabled) {
+          this.appendDailyLog(schedule, status, displaySummary, sessionId, startedAt);
+        }
+        await this.deliverSummaryToMainSession(schedule, status, displaySummary, sessionId);
+        this.emitNotification(schedule, status, displaySummary, sessionId);
       }
-      await this.deliverSummaryToMainSession(schedule, status, displaySummary, sessionId);
-      this.emitNotification(schedule, status, displaySummary, sessionId);
     }
 
     return {
-      ok: status === "ok",
+      ok: finalStatus === "ok" || finalStatus === "silent",
       scheduleId: schedule.id,
-      status,
+      status: finalStatus,
       sessionId,
       ...(summary ? { summary } : {}),
       ...(errorMessage ? { error: errorMessage } : {}),
@@ -748,11 +1080,57 @@ export class AssistantScheduler {
   private persistScheduleResult(
     scheduleId: string,
     lastRunAt: number,
-    lastStatus: "ok" | "failed" | "timeout" | "skipped",
+    lastStatus: "ok" | "failed" | "timeout" | "skipped" | "silent",
+    context?: { trigger?: "cron" | "once" | "missed" | "manual"; abortedByDispose?: boolean },
   ): void {
     // 重新读取，防止任务运行期间被用户删除后误写回
     const current = this.options.scheduleStore.get(scheduleId);
     if (!current) return;
+    if (current.kind === "once") {
+      // 应用退出中断运行中的一次性任务时：若配置为 run-once 则保留启用态供下次启动补跑
+      if (context?.abortedByDispose) {
+        if (current.missedPolicy === "run-once" && current.enabled) {
+          return;
+        }
+        this.options.scheduleStore.upsert({
+          ...current,
+          enabled: false,
+          lastStatus: "skipped",
+          nextRunAt: undefined,
+        });
+        return;
+      }
+
+      // 对尚未到点的启用态一次性任务点击「立即运行」做测试时，不提前销毁原定的未来触发计划
+      if (
+        context?.trigger === "manual" &&
+        current.enabled &&
+        typeof current.runAt === "number" &&
+        current.runAt > this.now()
+      ) {
+        this.options.scheduleStore.upsert({
+          ...current,
+          lastRunAt,
+          lastStatus,
+          nextRunAt: current.runAt,
+        });
+        return;
+      }
+
+      const pendingTimer = this.onceTimers.get(scheduleId);
+      if (pendingTimer !== undefined) {
+        clearTimeout(pendingTimer);
+        this.onceTimers.delete(scheduleId);
+      }
+      this.options.scheduleStore.upsert({
+        ...current,
+        enabled: false,
+        lastRunAt,
+        lastStatus,
+        nextRunAt: undefined,
+      });
+      return;
+    }
     const nextRunAt = current.enabled
       ? computeNextRunAt(current.cron, new Date(this.now())) ?? undefined
       : undefined;

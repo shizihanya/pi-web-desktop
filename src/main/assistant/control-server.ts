@@ -4,12 +4,12 @@
  *  - 原子写入 <dataDir>/assistant-control.json（置于工作区目录之外），停用或退出时立即清理；
  *  - 拒绝带 Origin 头的跨站请求（403），使用 timingSafeEqual 校验 Bearer Token（401）；
  *  - 承接项目级内置扩展的生命周期钩子（user-turn / tool-guard / context-memory / before-compact / after-compact）
- *    以及全部 14 个 memory_* / worker_* / schedule_* 工具。
+ *    以及全部 17 个 memory_* / worker_* / schedule_* 工具。
  *
  * 注意：本模块不 import electron，可被回归脚本直接启动真实回环服务验证。
  */
 
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
@@ -30,10 +30,8 @@ import {
   type AssistantTaskStore,
 } from "./stores.ts";
 import {
-  DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT,
   MEMORY_SLEEP_REVIEW_TEMPLATE_ID,
-  stripDefaultMemorySleepPrompt,
-  validateCronExpression,
+  prepareScheduleUpsert,
 } from "./scheduler.ts";
 import {
   L1_MEMORY_MAX_BYTES,
@@ -42,15 +40,18 @@ import {
   evaluateToolCallGuard,
   hashCanonicalArgs,
   isAssistantMemoryPath,
+  searchMemoryDocuments,
   truncateUtf8ByLineBoundary,
   type AssistantControlInfo,
-  type AssistantSchedule,
+  type AssistantScheduleKind,
+  type AssistantScheduleNotifyMode,
   type AssistantSettings,
   type WorkerGroupKind,
 } from "./types.ts";
 import type { WorkerMonitor } from "./worker-monitor.ts";
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_MEMORY_SEARCH_FILE_BYTES = 512 * 1024;
 const BEFORE_COMPACT_TIMEOUT_MS = 15_000;
 
 export interface ControlServerOptions {
@@ -456,9 +457,10 @@ export class ControlServer {
           return;
         }
 
+        const modeTag = `[权限模式 ${settings.permissionMode}]`;
         const reason = approval.sameTurnBlocked
-          ? `[权限模式 ask] 同一用户轮次内禁止重试执行未获确认的操作：${decision.summary}。请直接向用户展示拟执行操作并等待下一轮回复确认。`
-          : `[权限模式 ask] 需要用户确认后才可执行：${decision.summary}。请在本轮结束前向用户清晰说明操作内容与影响，等待用户在下一轮回复同意后再以相同参数调用。`;
+          ? `${modeTag} 同一用户轮次内禁止重试执行未获确认的操作：${decision.summary}。请直接向用户展示拟执行操作并等待下一轮回复确认。`
+          : `${modeTag} 需要用户确认后才可执行：${decision.summary}。请在本轮结束前向用户清晰说明操作内容与影响，等待用户在下一轮回复同意后再以相同参数调用。`;
         sendJson(res, 200, {
           allow: false,
           terminate: true,
@@ -595,24 +597,29 @@ export class ControlServer {
       }
 
       case "memory_search": {
-        const query = typeof args.query === "string" ? args.query.trim().toLowerCase() : "";
-        if (!query) return { ok: false, text: "错误：query 不能为空" };
+        const rawQuery = typeof args.query === "string" ? args.query.trim() : "";
+        if (!rawQuery) return { ok: false, text: "错误：query 不能为空" };
         const root = this.memoryRoot();
         const files = listFilesRecursive(root);
-        const hits: Array<{ file: string; line: number; snippet: string }> = [];
+        const docs: Array<{ file: string; content: string }> = [];
         for (const file of files) {
-          if (hits.length >= 30) break;
-          const rel = relative(root, file).replace(/\\/g, "/");
-          const lines = safeReadText(file).split(/\r?\n/);
-          for (let i = 0; i < lines.length; i += 1) {
-            if (lines[i].toLowerCase().includes(query)) {
-              hits.push({ file: rel, line: i + 1, snippet: lines[i].slice(0, 220) });
-              if (hits.length >= 30) break;
-            }
+          try {
+            if (statSync(file).size > MAX_MEMORY_SEARCH_FILE_BYTES) continue;
+          } catch {
+            continue;
           }
+          docs.push({
+            file: relative(root, file).replace(/\\/g, "/"),
+            content: safeReadText(file),
+          });
         }
+        const hits = searchMemoryDocuments(docs, rawQuery, { limit: 25 });
         if (hits.length === 0) {
-          return { ok: true, text: `未在 memory/ 中找到包含 "${args.query}" 的内容。`, details: { hits: [] } };
+          return {
+            ok: true,
+            text: `未在 memory/ 中找到匹配 "${rawQuery}" 的内容。`,
+            details: { hits: [] },
+          };
         }
         return {
           ok: true,
@@ -680,7 +687,7 @@ export class ControlServer {
         const text = filtered
           .map(
             (t) =>
-              `- [${t.status}] ${t.title} | taskId=${t.id} | sessionId=${t.sessionId} | group=${t.groupKind} | turns=${t.autoTurns}/${t.maxAutoTurns}`,
+              `- [${t.status}] ${t.title} | taskId=${t.id} | sessionId=${t.sessionId} | group=${t.groupKind}${t.ephemeral ? " | ephemeral" : ""} | turns=${t.autoTurns}/${t.maxAutoTurns}`,
           )
           .join("\n");
         return { ok: true, text, details: { tasks: filtered } };
@@ -746,12 +753,31 @@ export class ControlServer {
           groupSlug: typeof args.groupSlug === "string" ? args.groupSlug : undefined,
           groupLabel: typeof args.groupLabel === "string" ? args.groupLabel : undefined,
           model,
+          ephemeral: args.ephemeral === true,
         });
         if (!res.ok || !res.task) return { ok: false, text: res.error ?? "创建 Worker 失败" };
         return {
           ok: true,
-          text: `已后台派发 Worker：${res.task.title}\ntaskId=${res.task.id}\nsessionId=${res.task.sessionId}\ncwd=${res.task.cwd}\n链接：${this.options.client.sessionUrl(res.task.sessionId)}\n提示：任务已在后台异步运行，请直接简短告知用户并结束本轮，等待系统自动回调结果（展示给用户时请保留完整 http 链接，勿用 bash/worker_read 轮询等待）。`,
+          text: `已后台派发${res.task.ephemeral ? "一次性" : ""} Worker：${res.task.title}\ntaskId=${res.task.id}\nsessionId=${res.task.sessionId}\ncwd=${res.task.cwd}\n链接：${this.options.client.sessionUrl(res.task.sessionId)}\n提示：任务已在后台异步运行，请直接简短告知用户并结束本轮，等待系统自动回调结果（展示给用户时请保留完整 http 链接，勿用 bash/worker_read 轮询等待）。`,
           details: res.task,
+        };
+      }
+
+      case "worker_complete": {
+        const res = await this.options.workerMonitor.completeWorker({
+          taskId: typeof args.taskId === "string" ? args.taskId : "",
+          archive: args.archive !== false,
+          summary: typeof args.summary === "string" ? args.summary : undefined,
+        });
+        if (!res.ok || !res.task) return { ok: false, text: res.error ?? "结项 Worker 失败", details: res };
+        const notes: string[] = [];
+        if (res.aborted) notes.push("运行中的会话已先中止");
+        if (res.archived) notes.push("会话已自动归档");
+        const noteSuffix = notes.length > 0 ? `，${notes.join("，")}` : "";
+        return {
+          ok: true,
+          text: `已结项 Worker：${res.task.title} (taskId=${res.task.id}${noteSuffix})`,
+          details: res,
         };
       }
 
@@ -828,53 +854,21 @@ export class ControlServer {
           return { ok: true, text: "当前没有定时任务。", details: { schedules: [] } };
         }
         const text = list
-          .map(
-            (s) =>
-              `- [${s.enabled ? "启用" : "停用"}] ${s.name} (id=${s.id}, cron="${s.cron}", missed=${s.missedPolicy}, next=${s.nextRunAt ? new Date(s.nextRunAt).toISOString() : "—"})`,
-          )
+          .map((s) => {
+            const triggerDesc =
+              s.kind === "once"
+                ? `once="${s.runAt ? new Date(s.runAt).toISOString() : "—"}"`
+                : `cron="${s.cron}"`;
+            const notifyDesc = s.notifyOn === "alert-only" ? ", notifyOn=alert-only" : "";
+            return `- [${s.enabled ? "启用" : "停用"}] ${s.name} (id=${s.id}, ${triggerDesc}${notifyDesc}, missed=${s.missedPolicy}, last=${s.lastStatus ?? "—"}, next=${s.nextRunAt ? new Date(s.nextRunAt).toISOString() : "—"})`;
+          })
           .join("\n");
         return { ok: true, text, details: { schedules: list } };
       }
 
       case "schedule_upsert": {
-        const id =
-          typeof args.id === "string" && args.id.trim()
-            ? args.id.trim()
-            : `sched-${randomUUID().slice(0, 8)}`;
-        const existing = this.options.scheduleStore.get(id);
-        const template: "custom" | "memory-sleep-review" | undefined =
-          args.template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID || args.template === "custom"
-            ? args.template
-            : existing?.template;
-        const name =
-          typeof args.name === "string" && args.name.trim()
-            ? args.name.trim()
-            : existing?.name ||
-              (template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID ? "睡眠记忆蒸馏" : id);
-        const cron = typeof args.cron === "string" ? args.cron.trim() : "";
-        const rawPrompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
-        const cleanedSleepExtra =
-          template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID
-            ? stripDefaultMemorySleepPrompt(rawPrompt)
-            : "";
-        const prompt =
-          template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID
-            ? cleanedSleepExtra || DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT
-            : rawPrompt;
-        if (!cron || !prompt) {
-          return {
-            ok: false,
-            text:
-              template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID
-                ? "错误：cron 不能为空"
-                : "错误：cron 与 prompt 不能为空",
-          };
-        }
-        const cronCheck = validateCronExpression(cron);
-        if (!cronCheck.valid) {
-          return { ok: false, text: `错误：${cronCheck.error}` };
-        }
-        const enabled = typeof args.enabled === "boolean" ? args.enabled : existing?.enabled ?? true;
+        const reqId = typeof args.id === "string" && args.id.trim() ? args.id.trim() : undefined;
+        const existing = reqId ? this.options.scheduleStore.get(reqId) : null;
         const provider = typeof args.provider === "string" ? args.provider.trim() : "";
         const modelId = typeof args.modelId === "string" ? args.modelId.trim() : "";
         const thinkingLevel = typeof args.thinkingLevel === "string" ? args.thinkingLevel.trim() : "";
@@ -883,32 +877,50 @@ export class ControlServer {
             ? { provider, modelId, ...(thinkingLevel ? { thinkingLevel } : {}) }
             : args.model === null
               ? null
-              : existing?.model;
-        const schedule: AssistantSchedule = {
-          id,
-          name,
-          cron,
-          prompt,
-          enabled,
-          timeoutMs:
-            typeof args.timeoutMs === "number" ? args.timeoutMs : existing?.timeoutMs ?? 600_000,
-          missedPolicy:
-            args.missedPolicy === "run-once"
-              ? "run-once"
-              : args.missedPolicy === "skip"
-                ? "skip"
-                : existing?.missedPolicy ?? "skip",
-          ...(template ? { template } : {}),
-          ...(model !== undefined ? { model } : {}),
-          ...(existing?.lastRunAt !== undefined ? { lastRunAt: existing.lastRunAt } : {}),
-          ...(existing?.lastStatus !== undefined ? { lastStatus: existing.lastStatus } : {}),
-          ...(enabled && cronCheck.nextRunAt ? { nextRunAt: cronCheck.nextRunAt } : {}),
-        };
-        const saved = this.options.scheduleStore.upsert(schedule);
+              : undefined;
+        const kind: AssistantScheduleKind | undefined =
+          args.kind === "once" || args.kind === "cron" ? args.kind : undefined;
+        const notifyOn: AssistantScheduleNotifyMode | undefined =
+          args.notifyOn === "alert-only" || args.notifyOn === "always"
+            ? args.notifyOn
+            : undefined;
+        const template: "custom" | "memory-sleep-review" | undefined =
+          args.template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID || args.template === "custom"
+            ? args.template
+            : undefined;
+        const prepared = prepareScheduleUpsert({
+          input: {
+            id: reqId,
+            name: typeof args.name === "string" ? args.name : undefined,
+            kind,
+            cron: typeof args.cron === "string" ? args.cron : undefined,
+            delaySeconds: args.delaySeconds,
+            runAt: args.runAt,
+            notifyOn,
+            prompt: typeof args.prompt === "string" ? args.prompt : undefined,
+            enabled: typeof args.enabled === "boolean" ? args.enabled : undefined,
+            timeoutMs: typeof args.timeoutMs === "number" ? args.timeoutMs : undefined,
+            missedPolicy:
+              args.missedPolicy === "run-once" || args.missedPolicy === "skip"
+                ? args.missedPolicy
+                : undefined,
+            template,
+            ...(model !== undefined ? { model } : {}),
+          },
+          existing,
+        });
+        if (!prepared.ok) {
+          return { ok: false, text: `错误：${prepared.error}` };
+        }
+        const saved = this.options.scheduleStore.upsert(prepared.schedule);
         this.options.onScheduleChanged?.();
+        const triggerInfo =
+          saved.kind === "once"
+            ? `kind=once, runAt=${saved.runAt ? new Date(saved.runAt).toISOString() : "—"}`
+            : `cron="${saved.cron}"`;
         return {
           ok: true,
-          text: `已保存定时任务：${saved.name} (id=${saved.id}, cron="${saved.cron}"${saved.nextRunAt ? `, next=${new Date(saved.nextRunAt).toISOString()}` : ""})`,
+          text: `已保存定时任务：${saved.name} (id=${saved.id}, ${triggerInfo}${saved.notifyOn === "alert-only" ? ", notifyOn=alert-only" : ""}${saved.nextRunAt ? `, next=${new Date(saved.nextRunAt).toISOString()}` : ""})`,
           details: saved,
         };
       }

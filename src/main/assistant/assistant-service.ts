@@ -11,7 +11,6 @@
  * 本模块不 import electron，可被回归脚本使用临时目录 + mock PiWebClient 直接验证。
  */
 
-import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { SidebarScope } from "../../shared/types.ts";
@@ -22,15 +21,12 @@ import { ASSISTANT_EXTENSION_FILENAME, buildAssistantExtensionSource } from "./e
 import { isBusyAgentState, type PiWebClient, type SessionSummaryInfo } from "./pi-web-client.ts";
 import {
   AssistantScheduler,
-  DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT,
-  MEMORY_SLEEP_REVIEW_TEMPLATE_ID,
-  stripDefaultMemorySleepPrompt,
-  validateCronExpression,
+  prepareScheduleUpsert,
+  previewScheduleTrigger,
   type ScheduleNotificationEvent,
 } from "./scheduler.ts";
 import { AssistantScheduleStore, AssistantStateStore, AssistantTaskStore } from "./stores.ts";
 import {
-  DEFAULT_SCHEDULE_TIMEOUT_MS,
   assistantControlFilePath,
   assistantTasksGeneralDir,
   assistantWorkspaceDir,
@@ -41,9 +37,10 @@ import {
   type AssistantControlInfo,
   type AssistantModelsCatalog,
   type AssistantRuntimeStatus,
-  type AssistantSchedule,
   type AssistantScheduleActionResult,
   type AssistantScheduleListItem,
+  type AssistantSchedulePreviewInput,
+  type AssistantSchedulePreviewResult,
   type AssistantScheduleUpsertInput,
   type AssistantSettings,
 } from "./types.ts";
@@ -204,7 +201,9 @@ export class AssistantService {
       onRunScheduleNow:
         options.onRunScheduleNow ??
         (async (scheduleId) => this.scheduler.triggerNow(scheduleId)),
-      preCompactExtractor: options.preCompactExtractor,
+      preCompactExtractor:
+        options.preCompactExtractor ??
+        ((input) => this.runDefaultPreCompactExtractor(input)),
       onLog: options.onLog,
       approvalTtlMs: options.approvalTtlMs,
     });
@@ -272,68 +271,22 @@ export class AssistantService {
     }));
   }
 
+  previewSchedule(input: AssistantSchedulePreviewInput): AssistantSchedulePreviewResult {
+    return previewScheduleTrigger(input);
+  }
+
   upsertSchedule(input: AssistantScheduleUpsertInput): AssistantScheduleActionResult {
-    const id =
-      typeof input.id === "string" && input.id.trim()
-        ? input.id.trim()
-        : `sched-${randomUUID().slice(0, 8)}`;
-    const existing = this.scheduleStore.get(id);
-    const template: "custom" | "memory-sleep-review" | undefined =
-      input.template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID || input.template === "custom"
-        ? input.template
-        : existing?.template;
-    const name =
-      typeof input.name === "string" && input.name.trim()
-        ? input.name.trim()
-        : existing?.name ||
-          (template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID ? "睡眠记忆蒸馏" : id);
-    const cron = typeof input.cron === "string" ? input.cron.trim() : "";
-    const rawPrompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
-    const cleanedSleepExtra =
-      template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID
-        ? stripDefaultMemorySleepPrompt(rawPrompt)
-        : "";
-    const prompt =
-      template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID
-        ? cleanedSleepExtra || DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT
-        : rawPrompt;
-
-    if (!cron) {
-      return { ok: false, error: "cron 表达式不能为空", schedules: this.listSchedules() };
+    const cleanId =
+      typeof input.id === "string" && input.id.trim() ? input.id.trim() : undefined;
+    const existing = cleanId ? this.scheduleStore.get(cleanId) : null;
+    const prepared = prepareScheduleUpsert({
+      input,
+      existing,
+    });
+    if (!prepared.ok) {
+      return { ok: false, error: prepared.error, schedules: this.listSchedules() };
     }
-    if (!prompt) {
-      return { ok: false, error: "请填写任务提示词", schedules: this.listSchedules() };
-    }
-    const cronCheck = validateCronExpression(cron);
-    if (!cronCheck.valid) {
-      return { ok: false, error: cronCheck.error, schedules: this.listSchedules() };
-    }
-
-    const enabled = typeof input.enabled === "boolean" ? input.enabled : existing?.enabled ?? true;
-    const model = input.model !== undefined ? input.model : existing?.model;
-    const schedule: AssistantSchedule = {
-      id,
-      name,
-      cron,
-      prompt,
-      enabled,
-      timeoutMs:
-        typeof input.timeoutMs === "number" && Number.isFinite(input.timeoutMs)
-          ? input.timeoutMs
-          : existing?.timeoutMs ?? DEFAULT_SCHEDULE_TIMEOUT_MS,
-      missedPolicy:
-        input.missedPolicy === "run-once"
-          ? "run-once"
-          : input.missedPolicy === "skip"
-            ? "skip"
-            : existing?.missedPolicy ?? "skip",
-      ...(template ? { template } : {}),
-      ...(model !== undefined ? { model } : {}),
-      ...(existing?.lastRunAt !== undefined ? { lastRunAt: existing.lastRunAt } : {}),
-      ...(existing?.lastStatus !== undefined ? { lastStatus: existing.lastStatus } : {}),
-      ...(enabled && cronCheck.nextRunAt ? { nextRunAt: cronCheck.nextRunAt } : {}),
-    };
-    const saved = this.scheduleStore.upsert(schedule);
+    const saved = this.scheduleStore.upsert(prepared.schedule);
     this.scheduler.sync();
     this.options.onScheduleChanged?.();
     return {
@@ -1055,6 +1008,152 @@ export class AssistantService {
     this.lastCompat = verdict;
     this.options.onCompat?.({ ...verdict });
     this.options.onStatusChange?.(this.status());
+  }
+
+  /**
+   * 默认轻量无头压缩前记忆抽取器（≤12s 超时、Fail-Open）：
+   * - 运行在 assistant-tasks/general 目录（不加载 assistant-workspace 下的扩展，零重入风险）；
+   * - toolNames: [] 禁用一切工具调用，纯文本快速提炼关键增量；
+   * - 结束或超时后立即自动归档临时会话，失败返回 null 回落正则兜底。
+   */
+  private async runDefaultPreCompactExtractor(input: {
+    sessionId: string;
+    text: string;
+    signal: AbortSignal;
+  }): Promise<string | null> {
+    if (this.disposed || !this.isEffectivelyEnabled() || input.signal.aborted) return null;
+    if (this.options.client.isAuthCircuitOpen() || !this.options.client.baseUrl()) return null;
+    const trimmed = input.text.trim();
+    if (trimmed.length < 160) return null;
+
+    const controller = new AbortController();
+    const onExternalAbort = (): void => controller.abort();
+    input.signal.addEventListener("abort", onExternalAbort, { once: true });
+    if (input.signal.aborted) controller.abort();
+    const timer = setTimeout(() => controller.abort(), 12_000);
+    timer.unref?.();
+
+    let tempSessionId: string | null = null;
+    let tempRunning = false;
+
+    try {
+      mkdirSync(this.tasksGeneralDir, { recursive: true });
+      const valRes = await this.options.client.validateCwd(this.tasksGeneralDir, {
+        timeoutMs: 4_000,
+        signal: controller.signal,
+      });
+      if (!valRes.ok || controller.signal.aborted) return null;
+
+      const settings = this.options.getSettings();
+      const prompt = [
+        "请从以下即将被压缩归档的对话片段中，仅提炼值得记入每日工作日志的增量要点（关键决定、用户偏好变更、未完成待办、重要结论、阻塞问题）。",
+        "要求：输出简短 Markdown 无序列表（最多 8 条，每条不超过 120 字）；若无任何值得记录的实质信息，仅输出 NONE。",
+        "",
+        "<conversation_excerpt>",
+        trimmed.slice(0, 16_000),
+        "</conversation_excerpt>",
+      ].join("\n");
+
+      const createRes = await this.options.client.createAndPromptSession(
+        {
+          cwd: this.tasksGeneralDir,
+          message: prompt,
+          toolNames: [],
+          ...(settings.model
+            ? { provider: settings.model.provider, modelId: settings.model.modelId }
+            : {}),
+        },
+        { timeoutMs: 6_000, signal: controller.signal },
+      );
+      if (!createRes.ok || !createRes.data?.sessionId) return null;
+      tempSessionId = createRes.data.sessionId;
+      tempRunning = true;
+      const startedAt = Date.now();
+      let sawBusy = false;
+
+      await this.options.client
+        .renameSession(tempSessionId, "[自动归档] 压缩前记忆提炼")
+        .catch(() => null);
+
+      while (!controller.signal.aborted) {
+        const waited = await new Promise<boolean>((resolveWait) => {
+          const onAbort = (): void => {
+            clearTimeout(pollTimer);
+            resolveWait(false);
+          };
+          const pollTimer = setTimeout(() => {
+            controller.signal.removeEventListener("abort", onAbort);
+            resolveWait(true);
+          }, 400);
+          controller.signal.addEventListener("abort", onAbort, { once: true });
+        });
+        if (!waited) break;
+
+        const live = await this.options.client.getAgent(tempSessionId, {
+          systemPrompt: false,
+          timeoutMs: 3_000,
+          signal: controller.signal,
+        });
+        if (!live.ok) break;
+        if (live.data?.running && isBusyAgentState(live.data.state)) {
+          sawBusy = true;
+          continue;
+        }
+
+        if (!sawBusy) {
+          const snap = await this.options.client.getRunningSnapshot({
+            timeoutMs: 3_000,
+            signal: controller.signal,
+          });
+          if (
+            snap.ok &&
+            snap.data &&
+            (snap.data.runningSessionIds.includes(tempSessionId) ||
+              snap.data.subagentsActiveSessionIds.includes(tempSessionId))
+          ) {
+            sawBusy = true;
+            continue;
+          }
+        }
+
+        const textRes = await this.options.client.getLastAssistantText(tempSessionId, {
+          timeoutMs: 3_000,
+          signal: controller.signal,
+        });
+        if (!textRes.ok) break;
+        const out = (textRes.data ?? "").trim();
+        if (out.length > 0) {
+          tempRunning = false;
+          if (/^none\.?$/i.test(out)) return null;
+          return out;
+        }
+
+        // 启动宽限期（2s）：刚建会话尚未观测到 busy 且尚无 assistant 回复文本时继续轮询
+        if (!sawBusy && Date.now() - startedAt < 2_000) {
+          continue;
+        }
+
+        // 仅在确已观测过 busy→idle 转换时免除 abort；从未观测到 busy 超宽限退出时保留 tempRunning=true 让 finally 发 abort 兜底
+        if (sawBusy) {
+          tempRunning = false;
+        }
+        return null;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+      input.signal.removeEventListener("abort", onExternalAbort);
+      if (tempSessionId) {
+        if (tempRunning) {
+          await this.options.client.abortSession(tempSessionId).catch(() => null);
+        }
+        await this.options.client
+          .setSessionsUiState([tempSessionId], { archived: true })
+          .catch(() => null);
+      }
+    }
   }
 
   private runSerialized<T>(task: () => Promise<T>): Promise<T> {

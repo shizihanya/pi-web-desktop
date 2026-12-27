@@ -724,10 +724,19 @@ button:disabled {
 }
 
 .schedule-field input[type="text"],
+.schedule-field input[type="number"],
 .schedule-field select,
 .schedule-field textarea {
   width: 100%;
   box-sizing: border-box;
+}
+
+.schedule-preview-note {
+  min-height: 18px;
+}
+
+.schedule-preview-note.is-err {
+  color: var(--err);
 }
 
 .schedule-field textarea {
@@ -832,6 +841,12 @@ button:disabled {
   color: var(--accent);
   border-color: color-mix(in srgb, var(--accent) 40%, transparent);
   background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.schedule-badge.is-once {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 40%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
 }
 
 .schedule-item-actions {

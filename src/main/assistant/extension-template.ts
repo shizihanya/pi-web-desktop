@@ -34,6 +34,7 @@ const CUSTOM_TOOLS = new Set([
   "worker_create",
   "worker_open_tab",
   "worker_send",
+  "worker_complete",
   "worker_adopt",
   "worker_list",
   "worker_read",
@@ -434,8 +435,8 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
   registerControlTool(
     "worker_create",
     "创建托管 Worker",
-    "按三级目录（repo / general / task-group）后台创建普通 pi-web Worker 会话并发送首轮提示。派发后请直接结束本轮等待异步回调，勿轮询。",
-    "Create a new pi-web conversation/worker session and send its first prompt (supports optional provider/modelId/thinkingLevel and git worktree)",
+    "按三级目录（repo / general / task-group）后台创建普通 pi-web Worker 会话并发送首轮提示。一次性轻调研可设 ephemeral=true 自动归档；派发后请直接结束本轮等待异步回调，勿轮询。",
+    "Create a new pi-web conversation/worker session and send its first prompt (supports ephemeral auto-archive, optional provider/modelId/thinkingLevel and git worktree)",
     Type.Object({
       title: Type.String(),
       goal: Type.String(),
@@ -445,6 +446,9 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
       worktreeBranch: Type.Optional(Type.String()),
       groupSlug: Type.Optional(Type.String()),
       groupLabel: Type.Optional(Type.String()),
+      ephemeral: Type.Optional(
+        Type.Boolean({ description: "一次性轻调研设为 true，首轮完成后自动标记 completed 并归档会话" }),
+      ),
       provider: Type.Optional(Type.String({ description: "可选：指定模型 provider" })),
       modelId: Type.Optional(Type.String({ description: "可选：指定模型 modelId" })),
       thinkingLevel: Type.Optional(Type.String({ description: "可选：指定 thinkingLevel" })),
@@ -480,6 +484,18 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
         ]),
       ),
       resumeFromTakeover: Type.Optional(Type.Boolean()),
+    }),
+  );
+
+  registerControlTool(
+    "worker_complete",
+    "结项并归档 Worker",
+    "将已完成使命的受托管 Worker 标记为 completed，默认同时归档会话以免堆积。",
+    "Mark a finished managed worker task as completed and archive its session",
+    Type.Object({
+      taskId: Type.String(),
+      archive: Type.Optional(Type.Boolean({ description: "是否同时归档会话（默认 true）" })),
+      summary: Type.Optional(Type.String({ description: "可选结项摘要" })),
     }),
   );
 
@@ -546,9 +562,9 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
   registerControlTool(
     "memory_search",
     "搜索助手记忆",
-    "在 memory/ 目录下按关键词检索历史笔记与日志。",
-    "Search assistant memory/ markdown files by keyword",
-    Type.Object({ query: Type.String({ description: "检索关键词" }) }),
+    "在 memory/ 目录下按多词相关性与近期权重检索历史笔记与日志（支持空格多词与双引号短语）。",
+    "Search assistant memory/ markdown files with multi-term relevance scoring",
+    Type.Object({ query: Type.String({ description: "检索关键词（支持空格分隔多词）" }) }),
   );
 
   registerControlTool(
@@ -585,12 +601,26 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
   registerControlTool(
     "schedule_upsert",
     "创建或更新定时任务",
-    "创建或修改一条主进程常驻定时任务规则（标准 5 字段 cron；template=memory-sleep-review 时可省略 prompt）。",
-    "Create or update a scheduled assistant task",
+    "创建或修改主进程常驻定时任务：支持周期 cron（标准 5 字段）或一次性延时触发（kind=once + delaySeconds/runAt），以及 notifyOn=alert-only 无事静默巡检。",
+    "Create or update a scheduled assistant task (supports cron or one-shot delaySeconds/runAt, and alert-only silent heartbeat)",
     Type.Object({
       id: Type.Optional(Type.String()),
       name: Type.String(),
-      cron: Type.String(),
+      kind: Type.Optional(Type.Union([Type.Literal("cron"), Type.Literal("once")])),
+      cron: Type.Optional(Type.String({ description: "kind=cron 时的标准 5 字段 cron 表达式" })),
+      delaySeconds: Type.Optional(
+        Type.Number({ description: "kind=once 时的延时秒数（如 1200 表示 20 分钟后触发）" }),
+      ),
+      runAt: Type.Optional(
+        Type.Union([Type.String(), Type.Number()], {
+          description: "kind=once 时的触发时间（ISO 8601 字符串或毫秒时间戳）",
+        }),
+      ),
+      notifyOn: Type.Optional(
+        Type.Union([Type.Literal("always"), Type.Literal("alert-only")], {
+          description: "alert-only 表示无异常回复 [NO_ALERT] 时静默归档不打扰用户",
+        }),
+      ),
       prompt: Type.Optional(Type.String({ description: "template=memory-sleep-review 时可省略" })),
       enabled: Type.Optional(Type.Boolean()),
       timeoutMs: Type.Optional(Type.Number()),

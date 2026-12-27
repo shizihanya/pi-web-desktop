@@ -15,7 +15,11 @@ import type {
   AssistantRuntimeStatus,
   AssistantSchedule,
   AssistantScheduleActionResult,
+  AssistantScheduleKind,
   AssistantScheduleListItem,
+  AssistantScheduleNotifyMode,
+  AssistantSchedulePreviewInput,
+  AssistantSchedulePreviewResult,
   AssistantScheduleUpsertInput,
   AssistantSettings,
   AssistantSettingsPatch,
@@ -30,7 +34,11 @@ export type {
   AssistantRuntimeStatus,
   AssistantSchedule,
   AssistantScheduleActionResult,
+  AssistantScheduleKind,
   AssistantScheduleListItem,
+  AssistantScheduleNotifyMode,
+  AssistantSchedulePreviewInput,
+  AssistantSchedulePreviewResult,
   AssistantScheduleUpsertInput,
   AssistantSettings,
   AssistantSettingsPatch,
@@ -55,6 +63,7 @@ export const MAX_FINISHED_WORKER_TASKS = 200;
 export const L1_MEMORY_MAX_BYTES = 2048;
 export const TOOL_APPROVAL_TTL_MS = 5 * 60 * 1000;
 export const ASSISTANT_CALLBACK_MARKER = "[assistant-monitor-callback]";
+export const SCHEDULE_NO_ALERT_MARKER = "[NO_ALERT]";
 export const DEFAULT_SCHEDULE_TIMEOUT_MS = 10 * 60 * 1000;
 export const MIN_SCHEDULE_TIMEOUT_MS = 10 * 1000;
 export const MAX_SCHEDULE_TIMEOUT_MS = 60 * 60 * 1000;
@@ -62,6 +71,7 @@ export const MAX_SCHEDULE_TIMEOUT_MS = 60 * 60 * 1000;
 export const CONTROLLED_CUSTOM_TOOLS = new Set([
   "worker_create",
   "worker_send",
+  "worker_complete",
   "worker_adopt",
   "worker_archive_group",
   "schedule_upsert",
@@ -102,6 +112,8 @@ export interface ManagedWorkerTask {
   assistantPromptHashes: string[];
   lastSummary?: string;
   lastNotifiedState?: string;
+  /** 一次性轻调研任务：首轮正常结束后自动标记为 completed 并归档会话 */
+  ephemeral?: boolean;
   adoptedFromManual: boolean;
   createdAt: number;
   updatedAt: number;
@@ -416,6 +428,190 @@ export function hashPromptText(text: string): string {
     .digest("hex");
 }
 
+export type ShellCommandRisk =
+  | { risk: "destructive"; reason: string }
+  | { risk: "readonly" }
+  | { risk: "normal" };
+
+const SHELL_READONLY_FORBIDDEN_RE = /[;|&><`\r\n()$@{}]/;
+const SHELL_DANGEROUS_INVOKE_RE =
+  /\b(?:Invoke-Expression|iex|Start-Process|saps|Invoke-WebRequest|iwr|Invoke-RestMethod|irm|curl|wget)\b/i;
+const GIT_CMD_PREFIX_RE =
+  /\bgit(?:\s+(?:-C\s+(?:"[^"]*"|'[^']*'|[^\s]+)|-c\s+(?:"[^"]*"|'[^']*'|[^\s]+)|--(?:git-dir|work-tree|namespace)(?:=(?:"[^"]*"|'[^']*'|[^\s]+)|\s+(?:"[^"]*"|'[^']*'|[^\s]+))|--no-pager|--bare|-P))*\s+/i;
+const GIT_PUSH_RE = new RegExp(`${GIT_CMD_PREFIX_RE.source}push\\b`, "i");
+const GIT_RESET_HARD_RE = new RegExp(`${GIT_CMD_PREFIX_RE.source}reset\\b.*\\s--hard\\b`, "i");
+const GIT_CLEAN_RE = new RegExp(`${GIT_CMD_PREFIX_RE.source}clean\\b`, "i");
+const GIT_DISCARD_RE = new RegExp(
+  `${GIT_CMD_PREFIX_RE.source}(?:checkout\\s+(?:(?:HEAD|[0-9a-f]{7,40})\\s+)?(?:--\\s+)?\\.|restore\\s+(?:--worktree\\s+|--staged\\s+|-W\\s+|-S\\s+)*\\.)(?:\\s|$)`,
+  "i",
+);
+const GIT_BRANCH_RE = new RegExp(`${GIT_CMD_PREFIX_RE.source}branch\\b`, "i");
+const GIT_STASH_DROP_RE = new RegExp(`${GIT_CMD_PREFIX_RE.source}stash\\s+(?:drop|clear)\\b`, "i");
+const GIT_READONLY_PREFIX_RE =
+  /^git(?:\s+(?:-C\s+(?:"[^"]*"|'[^']*'|[^\s]+)|--no-pager|-P))*\s+/i;
+const GIT_READONLY_INSPECT_RE = new RegExp(
+  `${GIT_READONLY_PREFIX_RE.source}(?:status|log|diff|show|rev-parse|shortlog|describe|ls-files|ls-tree)\\b`,
+  "i",
+);
+const GIT_READONLY_REMOTE_RE = new RegExp(
+  `${GIT_READONLY_PREFIX_RE.source}remote(?:\\s+-v|\\s+show(?:\\s+[^\\s]+)?)?$`,
+  "i",
+);
+const GIT_READONLY_BRANCH_RE = new RegExp(
+  `${GIT_READONLY_PREFIX_RE.source}branch(?:\\s+(?:-a|-r|--all|--remotes|--list|-v|-vv|--show-current))*$`,
+  "i",
+);
+
+/**
+ * 识别 Shell 命令风险等级（供 smart 高危硬升级与 ask 只读免批共用）：
+ * - destructive：不可逆或高破坏性操作（强制推送、硬重置、递归强删、写/删 .pi、格式化、注册表删除、发包、删库表）；
+ * - readonly：不含任何管道/重定向/命令拼接/子表达式的单条纯只读探测命令；
+ * - normal：常规开发/构建/测试命令。
+ */
+export function classifyShellCommandRisk(rawCommand: string): ShellCommandRisk {
+  const cmd = rawCommand.trim();
+  if (!cmd) return { risk: "normal" };
+
+  // 1. 尝试通过 Shell 重定向或写/删命令篡改 .pi 目录
+  if (
+    /(?:^|[\s"'\\/])\.pi(?:[\\/\s"']|$)/i.test(cmd) &&
+    (/[>]|(?:\b(?:rm|del|erase|rmdir|rd|mv|cp|move|copy|tee|Set-Content|Add-Content|Out-File|Remove-Item|Copy-Item|Move-Item|New-Item)\b)/i.test(
+      cmd,
+    ) ||
+      /\bsed\s+-i\b/.test(cmd))
+  ) {
+    return { risk: "destructive", reason: "通过命令行修改或删除 .pi 配置目录" };
+  }
+
+  // 2. 按子命令分段检测 Git 高危操作与递归/强制文件删除（避免跨段参数误判，兼容 git -C <repo> 与 PowerShell 别名）
+  const segments = cmd.split(/[;|&]+|\r?\n/);
+  for (const seg of segments) {
+    const s = seg.trim();
+    if (!s) continue;
+
+    if (
+      GIT_PUSH_RE.test(s) &&
+      /(?:\s(?:--force\b|--force-with-lease(?:=[^\s]+)?|--delete\b|--mirror\b|--all\b|-(?!-)[a-zA-Z]*[fd][a-zA-Z]*\b|\+[A-Za-z0-9._/:-]+|:[A-Za-z0-9._/:-]+))(?:\s|$)/.test(
+        s,
+      )
+    ) {
+      return { risk: "destructive", reason: "强制推送或删除远程分支 (git push --force/--delete)" };
+    }
+    if (GIT_RESET_HARD_RE.test(s)) {
+      return { risk: "destructive", reason: "硬重置丢弃工作区改动 (git reset --hard)" };
+    }
+    if (
+      GIT_CLEAN_RE.test(s) &&
+      /(?:\s-(?!-)[a-zA-Z]*[fxd][a-zA-Z]*\b|\s--force\b)/.test(s)
+    ) {
+      return { risk: "destructive", reason: "强制清理未跟踪文件 (git clean -f)" };
+    }
+    if (GIT_DISCARD_RE.test(s)) {
+      return { risk: "destructive", reason: "批量丢弃工作区未提交改动" };
+    }
+    if (
+      GIT_BRANCH_RE.test(s) &&
+      /(?:\s-(?!-)[a-zA-Z]*D[a-zA-Z]*\b|\s--delete\s+--force\b|\s--force\s+--delete\b)/.test(s)
+    ) {
+      return { risk: "destructive", reason: "强制删除分支 (git branch -D)" };
+    }
+    if (GIT_STASH_DROP_RE.test(s)) {
+      return { risk: "destructive", reason: "删除 Git Stash 暂存记录 (git stash drop/clear)" };
+    }
+    if (/\bfind\b/.test(s) && /\s-delete\b/.test(s)) {
+      return { risk: "destructive", reason: "批量查找并删除文件 (find -delete)" };
+    }
+
+    if (/\brm\b/i.test(s)) {
+      const hasCombinedRf =
+        /\s-(?!-)[rRfvdipIWx]*(?:[rR][rRfvdipIWx]*f|f[rRfvdipIWx]*[rR])[rRfvdipIWx]*\b/.test(s);
+      const hasRecursive =
+        /(?:\s-(?!-)[rRfvdipIWx]*[rR][rRfvdipIWx]*\b|\s--recursive\b|\s-Recurse\b)/i.test(s);
+      const hasForce =
+        /(?:\s-(?!-)[rRfvdipIWx]*f[rRfvdipIWx]*\b|\s--force\b|\s-Force\b)/i.test(s);
+      const targetsRootOrWildcard = /\s(?:\/|\*|~\/\*|\.\*)(?:\s|$)/.test(s);
+      if (
+        hasCombinedRf ||
+        /\s-Recurse\b/i.test(s) ||
+        (hasRecursive && (hasForce || targetsRootOrWildcard)) ||
+        (hasForce && targetsRootOrWildcard)
+      ) {
+        return { risk: "destructive", reason: "递归/强制删除文件 (rm -rf / -Recurse / -f *)" };
+      }
+    }
+    if (/\b(?:Remove-Item|ri)\b/i.test(s) && /\s-(?:Recurse|Force)\b/i.test(s)) {
+      return { risk: "destructive", reason: "递归/强制删除 (Remove-Item -Recurse/-Force)" };
+    }
+    if (/\b(?:del|erase)\b/i.test(s) && /(?:\s\/[a-zA-Z]*[sqf]|\s-(?:Recurse|Force)\b)/i.test(s)) {
+      return { risk: "destructive", reason: "批量强制删除文件 (del /s /q /f)" };
+    }
+    if (/\b(?:rmdir|rd)\b/i.test(s) && /(?:\s\/[a-zA-Z]*[sq]|\s-(?:Recurse|Force)\b)/i.test(s)) {
+      return { risk: "destructive", reason: "递归删除目录 (rmdir /s)" };
+    }
+  }
+
+  // 4. 系统、磁盘、注册表、发包与数据库破坏性操作
+  if (/\b(?:format\s+[a-zA-Z]:|diskpart\b|mkfs(?:\.[a-z0-9]+)?\b|dd\s+if=)/i.test(cmd)) {
+    return { risk: "destructive", reason: "磁盘格式化或底层设备写入" };
+  }
+  if (/\b(?:reg\s+delete|sc\s+delete|bcdedit)\b/i.test(cmd)) {
+    return { risk: "destructive", reason: "删除系统注册表项或服务" };
+  }
+  if (/\b(?:shutdown(?:\.exe)?\s+[-/]|Restart-Computer\b|Stop-Computer\b)/i.test(cmd)) {
+    return { risk: "destructive", reason: "关机或重启系统" };
+  }
+  if (/\b(?:npm(?:\.cmd)?|pnpm|yarn)\s+publish\b/i.test(cmd)) {
+    return { risk: "destructive", reason: "发布软件包 (publish)" };
+  }
+  if (/\b(?:drop\s+(?:table|database|schema)|truncate\s+table)\b/i.test(cmd)) {
+    return { risk: "destructive", reason: "删除或清空数据库表" };
+  }
+
+  // 5. 只读探测免批白名单：严禁任何链式操作符、管道、重定向、反引号、变量展开、PowerShell 子表达式 ()/@()/{} 或动态执行
+  if (SHELL_READONLY_FORBIDDEN_RE.test(cmd) || SHELL_DANGEROUS_INVOKE_RE.test(cmd)) {
+    return { risk: "normal" };
+  }
+
+  if (
+    GIT_READONLY_INSPECT_RE.test(cmd) &&
+    !/(?:\s|^)(?:--output|--ext-diff|--textconv|--exec)(?:=|\s|$)/i.test(cmd) &&
+    !/(?:\s|^)-c(?:=|\s|$)/.test(cmd)
+  ) {
+    return { risk: "readonly" };
+  }
+  if (GIT_READONLY_REMOTE_RE.test(cmd)) {
+    return { risk: "readonly" };
+  }
+  if (GIT_READONLY_BRANCH_RE.test(cmd)) {
+    return { risk: "readonly" };
+  }
+  if (/^(?:ls|dir|pwd|whoami|hostname|where(?:\.exe)?|which|uname)(?:\s+.+)?$/i.test(cmd)) {
+    return { risk: "readonly" };
+  }
+  if (
+    /^(?:Get-ChildItem|gci|Get-Location|gl|Get-Content|gc|Get-Item|gi|Test-Path|Resolve-Path|type|cat|head|tail|wc)(?:\s+.+)?$/i.test(
+      cmd,
+    )
+  ) {
+    return { risk: "readonly" };
+  }
+  if (
+    /^(?:rg|findstr|Select-String)\s+.+$/i.test(cmd) &&
+    !/(?:\s|^)(?:--pre(?:-glob)?|--hostname-bin)(?:=|\s|$)/i.test(cmd)
+  ) {
+    return { risk: "readonly" };
+  }
+  if (
+    /^(?:node|npm(?:\.cmd)?|npx(?:\.cmd)?|pnpm|yarn|pi|pi-web|git|python|python3|tsc)\s+(?:-v|-V|--version|version)$/i.test(
+      cmd,
+    )
+  ) {
+    return { risk: "readonly" };
+  }
+
+  return { risk: "normal" };
+}
+
 export type ToolGuardDecision =
   | { action: "allow" }
   | { action: "deny"; reason: string }
@@ -441,11 +637,30 @@ export function evaluateToolCallGuard(params: {
     }
   }
 
-  if (permissionMode === "auto" || permissionMode === "smart") {
+  if (permissionMode === "auto") {
     return { action: "allow" };
   }
 
-  // ask 模式：拦截受控自定义写工具、shell 工具与 memory/ 之外的 write/edit
+  const shellCommand = BUILTIN_SHELL_TOOLS.has(toolName)
+    ? input && typeof input === "object" && !Array.isArray(input)
+      ? String((input as Record<string, unknown>).command ?? "")
+      : ""
+    : "";
+
+  if (permissionMode === "smart") {
+    if (BUILTIN_SHELL_TOOLS.has(toolName)) {
+      const check = classifyShellCommandRisk(shellCommand);
+      if (check.risk === "destructive") {
+        return {
+          action: "require_approval",
+          summary: `高危命令（${check.reason}）${toolName}: ${shellCommand.slice(0, 220)}`,
+        };
+      }
+    }
+    return { action: "allow" };
+  }
+
+  // ask 模式：放行单条纯只读探测命令；拦截受控自定义写工具、其余 shell 工具与 memory/ 之外的 write/edit
   if (CONTROLLED_CUSTOM_TOOLS.has(toolName)) {
     return {
       action: "require_approval",
@@ -453,13 +668,13 @@ export function evaluateToolCallGuard(params: {
     };
   }
   if (BUILTIN_SHELL_TOOLS.has(toolName)) {
-    const cmd =
-      input && typeof input === "object" && !Array.isArray(input)
-        ? String((input as Record<string, unknown>).command ?? "")
-        : "";
+    const check = classifyShellCommandRisk(shellCommand);
+    if (check.risk === "readonly") {
+      return { action: "allow" };
+    }
     return {
       action: "require_approval",
-      summary: `执行命令 ${toolName}: ${cmd.slice(0, 240)}`,
+      summary: `执行命令 ${toolName}: ${shellCommand.slice(0, 240)}`,
     };
   }
   if (BUILTIN_WRITE_TOOLS.has(toolName)) {
@@ -690,6 +905,152 @@ export function resolveWorkerDirectory(params: {
   };
 }
 
+export interface MemoryDocumentInput {
+  /** 相对于 memory/ 的正斜杠路径，如 MEMORY.md、daily/2026-12-27.md */
+  file: string;
+  content: string;
+}
+
+export interface MemorySearchHit {
+  file: string;
+  line: number;
+  snippet: string;
+  score: number;
+  matchedTerms: number;
+}
+
+const DAILY_PATH_DATE_RE = /(?:^|\/)daily\/(\d{4})-(\d{2})-(\d{2})\.md$/i;
+
+export function tokenizeMemoryQuery(rawQuery: string): string[] {
+  const lowered = rawQuery.trim().toLowerCase();
+  if (!lowered) return [];
+  const terms: string[] = [];
+  const seen = new Set<string>();
+  const pushTerm = (t: string): void => {
+    const clean = t.trim();
+    if (!clean || seen.has(clean)) return;
+    seen.add(clean);
+    terms.push(clean);
+  };
+
+  // 提取双引号精确短语，再对剩余部分按空白与常见分隔标点切词
+  const withoutQuotes = lowered.replace(/"([^"]+)"/g, (_full, phrase: string) => {
+    pushTerm(phrase);
+    return " ";
+  });
+  for (const part of withoutQuotes.split(/[\s,，;；、|]+/)) {
+    pushTerm(part);
+  }
+  return terms;
+}
+
+/**
+ * 纯内存多词相关性记忆检索（零 SQLite / 零向量库）：
+ * - 支持空格/标点多词切分与双引号短语；
+ * - 综合考量：同段窗口（±2 行）词项覆盖率、当前行直接命中词数、完整原查询精确命中、
+ *   L1 核心文件（MEMORY.md / SCRATCHPAD.md）权重加成以及 daily/YYYY-MM-DD.md 近期时间衰减加成。
+ */
+export function searchMemoryDocuments(
+  docs: MemoryDocumentInput[],
+  rawQuery: string,
+  options: { limit?: number; nowMs?: number } = {},
+): MemorySearchHit[] {
+  const fullPhrase = rawQuery
+    .replace(/"+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+  const terms = tokenizeMemoryQuery(rawQuery);
+  if (!fullPhrase || terms.length === 0) return [];
+
+  const limit = Math.max(1, Math.min(50, Math.trunc(options.limit ?? 25)));
+  const nowMs = options.nowMs ?? Date.now();
+  const candidates: MemorySearchHit[] = [];
+
+  for (const doc of docs) {
+    const rel = doc.file.replace(/\\/g, "/");
+    const relLower = rel.toLowerCase();
+    let fileBoost = 0;
+    if (relLower === "memory.md") {
+      fileBoost = 12;
+    } else if (relLower === "scratchpad.md") {
+      fileBoost = 10;
+    } else if (relLower.startsWith("notes/")) {
+      fileBoost = 6;
+    } else {
+      const m = DAILY_PATH_DATE_RE.exec(rel);
+      if (m) {
+        const fileTs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+        if (Number.isFinite(fileTs)) {
+          const ageDays = Math.max(0, (nowMs - fileTs) / 86_400_000);
+          fileBoost = Math.max(0, 10 - Math.min(10, ageDays * 0.35));
+        }
+      }
+    }
+
+    const lines = doc.content.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i += 1) {
+      const rawLine = lines[i];
+      if (!rawLine.trim()) continue;
+      const lineLower = rawLine.toLowerCase();
+
+      let directMatches = 0;
+      for (const term of terms) {
+        if (lineLower.includes(term)) directMatches += 1;
+      }
+      if (directMatches === 0) continue;
+
+      let windowMatches = directMatches;
+      if (terms.length > 1) {
+        const winStart = Math.max(0, i - 2);
+        const winEnd = Math.min(lines.length, i + 3);
+        const windowLower = lines.slice(winStart, winEnd).join("\n").toLowerCase();
+        windowMatches = 0;
+        for (const term of terms) {
+          if (windowLower.includes(term)) windowMatches += 1;
+        }
+      }
+
+      const exactBonus = lineLower.includes(fullPhrase) ? 25 : 0;
+      const allTermsCoveredBonus = windowMatches === terms.length && terms.length > 1 ? 20 : 0;
+      const score =
+        windowMatches * 30 +
+        directMatches * 20 +
+        exactBonus +
+        allTermsCoveredBonus +
+        fileBoost;
+
+      candidates.push({
+        file: rel,
+        line: i + 1,
+        snippet: rawLine.trim().slice(0, 220),
+        score: Math.round(score * 100) / 100,
+        matchedTerms: windowMatches,
+      });
+    }
+  }
+
+  candidates.sort((a, b) => {
+    if (b.matchedTerms !== a.matchedTerms) return b.matchedTerms - a.matchedTerms;
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.file !== b.file) return a.file.localeCompare(b.file);
+    return a.line - b.line;
+  });
+
+  // 同文件 ±2 行窗口去重：保留每段得分最高的锚点行，避免单个密集段落占满返回配额
+  const deduped: MemorySearchHit[] = [];
+  for (const hit of candidates) {
+    const overlapsExisting = deduped.some(
+      (kept) => kept.file === hit.file && Math.abs(kept.line - hit.line) <= 2,
+    );
+    if (overlapsExisting) continue;
+    deduped.push(hit);
+    if (deduped.length >= limit) break;
+  }
+
+  return deduped;
+}
+
 /**
  * 动态生成 <assistant-workspace>/.pi/APPEND_SYSTEM.md。
  * 严格控制在 < 1024 UTF-8 字节（即便 displayName 为 24 个中文字符）。
@@ -700,8 +1061,8 @@ export function buildAppendSystemPrompt(settings: AssistantSettings): string {
     settings.permissionMode === "auto"
       ? "权限模式(auto)：可直接执行工具与派发，高破坏操作仍核对。"
       : settings.permissionMode === "ask"
-        ? "权限模式(ask)：派发/定时/工作区外写及命令前，先说明并等用户确认。"
-        : "权限模式(smart)：轻查整理直接做；改仓库/多任务/有歧义先询问。";
+        ? "权限模式(ask)：只读探测直查；派发/定时/外写及改写命令先等用户确认。"
+        : "权限模式(smart)：轻查直接做；高危命令需确认，改仓库/多任务先询问。";
   const memoryLine = settings.builtinMemoryEnabled
     ? "记忆工具：memory_read/memory_search/memory_write/scratchpad。L1 只留偏好与待办，日志入 daily/。"
     : "记忆：内置记忆已关闭，勿擅自改写记忆文件。";
@@ -709,7 +1070,7 @@ export function buildAppendSystemPrompt(settings: AssistantSettings): string {
   return [
     `# ${name}（全局助手）`,
     `身份：个人协调助手「${name}」。轻事直接处理；正式开发或并行任务优先拆解委派。`,
-    "会话编排：worker_create 新开普通会话（派发后直接结束本轮等异步回调，勿轮询），worker_open_tab 桌面打开/分屏，worker_send 续推，worker_adopt 接管 # 引用会话，worker_archive_group 归档；schedule_* 管定时任务。",
+    "会话编排：worker_create 新开会话（一次性调研传 ephemeral=true；派发后结束本轮等异步回调，勿轮询），worker_open_tab 打开/分屏，worker_send 续推，worker_complete 结项归档，worker_adopt 接管 # 会话，worker_archive_group 归档；schedule_* 管 cron/once 定时与 alert-only 静默巡检。",
     permissionLine,
     "分组：仓库任务归仓库，小任务放 general，大任务建独立组；禁止编造未执行结果。",
     memoryLine,
