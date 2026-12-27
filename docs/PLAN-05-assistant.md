@@ -490,3 +490,16 @@ export interface AssistantState {
 5. 验证通知总开关与分级通知：总开关关闭时零系统弹窗（无 Chromium 原生回落弹窗）；总开关开启时，托管 Worker 中间轮次与助手主对话中间自动续推轮次均保持静默，异常/`awaitingInput` 弹窗直达 Worker 页签，大任务完工仅助手汇总弹 1 条通知。
 6. 模拟定时任务触发：临时会话执行并自动归档，主对话收到精炼摘要与链接，`daily/` 写入成功，且不打断当前正在流式回复的对话。
 7. 有活跃任务时通过托盘「退出」或 `closeBehavior: "quit"` 关窗均弹出对应模式的二次确认；彻底退出重启后，对话与记忆完整保留，中断任务标为 `interrupted` 提醒主对话且未盲目重跑。
+
+---
+
+## 十、实施与真机迭代演进记录（Phase 1–3 已落地）
+
+在按本方案完成 Phase 1–3 落地与真机联调后，针对实际交互体验做了以下无损微调（均遵守上游零侵入边界）：
+
+1. **无幽灵会话初始化与首消息绑定**：`ensureReady()` 使用 `POST /api/cwd/validate` 将 `assistant-workspace` 加入 `allowedRoots`，不再预先调用 `ensure_session` 制造未落盘内存会话（避免前端首屏加载未落盘 ID 报「该会话已不存在」并回退引导卡片）；首次开启直接进入 `/?cwd=<assistant-workspace>` 就绪输入框，首条消息落盘切换至 `/?session=<id>` 后自动绑定为唯一 `mainSessionId`（严格排除 `transient`、`side` 旁聊与跨目录会话）。
+2. **助手页签侧栏可见任务组与主目录锁顶**：助手固定页签的锁定 `SidebarScope` 增加运行时 `extraRoots: [<dataDir>/assistant-tasks]`，使 `general` 与大任务组下的托管 Worker 在助手侧栏直接可见（消除两边隐藏的盲区）；同时在只读过滤 `/api/sessions/ui-state` 时将 `assistant-workspace` 固定在 `projectOrder[0]`，并隐藏锁定期无意义的底部「打开其他项目…」（`footer-open`）入口。
+3. **SSE 无气泡回调投递**：内置扩展 `assistant-core.ts` 通过 `ControlServer` 的 `GET /events` SSE 通道接收后台更新，优先调用 `pi.sendMessage({ customType: "assistant-monitor-callback", display: false }, { triggerTurn: true, deliverAs: "followUp" })` 唤醒主对话（界面不再出现伪装成用户发出的回调气泡），SSE 未就绪时自动回退 `promptSession(..., "followUp")` 且保持中间编排轮次通知抑制一致。
+4. **辅助会话角色感知（`[Session Role]`）**：在 `/hooks/context-memory` 中仅对 `assistant-workspace` 内 `sessionId !== mainSessionId` 的辅助/旁聊会话瞬态注入角色说明（仍受 2KB UTF-8 预算约束，主对话零改动保住 Prompt Cache），使其能调用扩展工具但不会误认自己为主对话。
+5. **完整同源会话链接（`sessionUrl`）与展开提示词指纹归一化**：后台回调与工具返回统一输出完整同源 URL（`http://127.0.0.1:<port>/?session=<id>`），经桌面端 `setWindowOpenHandler` 在新页签打开并自动绑定对应任务组 `SidebarScope`，避开上游 Markdown 将裸 `/...` 误判为本地文件打开右侧预览报错；`hashPromptText` 对 `#session:` 与 `/skill:` 展开前后文本做统一归一化，防止误触发 `human_takeover`。
+6. **设置页轻量定时任务管理区与优雅退出收尾**：「设置 → 助手」底部提供定时任务列表、新建/编辑（含 `memory-sleep-review` 睡眠蒸馏模板防重复拼接）、启停、删除与立即运行（运行中自动轮询刷新状态）；退出确认仅针对后台活跃 Worker 与运行中定时任务（不拦截主对话自身交互思考），并在退出时通过 `AssistantService.shutdown()` 限时等待在途定时任务完成 `abortSession` 与自动归档请求。

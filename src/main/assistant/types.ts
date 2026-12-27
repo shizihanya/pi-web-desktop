@@ -5,7 +5,8 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type {
   AssistantModelOption,
   AssistantModelOverride,
@@ -273,27 +274,80 @@ export function isTerminalWorkerStatus(status: ManagedWorkerStatus): boolean {
   return status === "completed" || status === "failed" || status === "cancelled";
 }
 
-export function isPathInsideDir(
-  targetPath: string,
-  baseDir: string,
-  options: { cwd?: string; caseInsensitive?: boolean } = {},
+function isLexicalInsideDir(
+  resolvedTarget: string,
+  resolvedBase: string,
+  caseInsensitive: boolean,
 ): boolean {
-  if (!targetPath || !baseDir) return false;
-  const resolvedBase = resolve(baseDir);
-  const resolvedTarget = resolve(options.cwd ?? resolvedBase, targetPath);
-  const caseInsensitive = options.caseInsensitive ?? process.platform === "win32";
   const a = caseInsensitive ? resolvedBase.toLowerCase() : resolvedBase;
   const b = caseInsensitive ? resolvedTarget.toLowerCase() : resolvedTarget;
   const rel = relative(a, b);
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
+/**
+ * 解析目标路径的真实物理路径（处理已存在祖先目录的软链接 / Windows Junction）。
+ * 若路径尚不存在，向上找到最近的已存在祖先做 realpathSync 再拼接剩余子路径。
+ */
+export function resolveRealOrLexicalPath(targetPath: string): string {
+  const full = resolve(targetPath);
+  const tailSegments: string[] = [];
+  let current = full;
+
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) {
+      return full;
+    }
+    tailSegments.unshift(relative(parent, current));
+    current = parent;
+  }
+
+  try {
+    const realAncestor = realpathSync(current);
+    return tailSegments.length > 0 ? resolve(realAncestor, ...tailSegments) : realAncestor;
+  } catch {
+    return full;
+  }
+}
+
+export function isPathInsideDir(
+  targetPath: string,
+  baseDir: string,
+  options: { cwd?: string; caseInsensitive?: boolean; followSymlinks?: "both" | "any" | "none" } = {},
+): boolean {
+  if (!targetPath || !baseDir) return false;
+  const resolvedBase = resolve(baseDir);
+  const resolvedTarget = resolve(options.cwd ?? resolvedBase, targetPath);
+  const caseInsensitive = options.caseInsensitive ?? process.platform === "win32";
+  const lexicalInside = isLexicalInsideDir(resolvedTarget, resolvedBase, caseInsensitive);
+
+  const mode = options.followSymlinks ?? "both";
+  if (mode === "none") {
+    return lexicalInside;
+  }
+
+  const realBase = resolveRealOrLexicalPath(resolvedBase);
+  const realTarget = resolveRealOrLexicalPath(resolvedTarget);
+  const realInside = isLexicalInsideDir(realTarget, realBase, caseInsensitive);
+
+  // "any" 用于黑名单保护（如 .pi/**：词法命中或软链接指向 .pi 均拦截）；
+  // "both" 用于白名单放行（如 memory/**：词法与真实物理路径均必须在目录内，防软链接逃逸）。
+  return mode === "any" ? lexicalInside || realInside : lexicalInside && realInside;
+}
+
 export function isProtectedPiPath(targetPath: string, workspaceDir: string, cwd?: string): boolean {
-  return isPathInsideDir(targetPath, join(workspaceDir, ".pi"), { cwd });
+  return isPathInsideDir(targetPath, join(workspaceDir, ".pi"), {
+    cwd,
+    followSymlinks: "any",
+  });
 }
 
 export function isAssistantMemoryPath(targetPath: string, workspaceDir: string, cwd?: string): boolean {
-  return isPathInsideDir(targetPath, join(workspaceDir, "memory"), { cwd });
+  return isPathInsideDir(targetPath, join(workspaceDir, "memory"), {
+    cwd,
+    followSymlinks: "both",
+  });
 }
 
 export function extractToolTargetPath(input: unknown): string | null {
@@ -330,9 +384,35 @@ export function hashCanonicalArgs(toolName: string, input: unknown): string {
     .digest("hex");
 }
 
+/**
+ * 归一化提示词文本以生成抗上游展开的稳定指纹：
+ * - 上游 runPrompt 会把 [标题](#session:<UUID>) 展开为 <session-reference id="<UUID>" ...>...</session-reference> 写盘；
+ * - 上游也会把 /skill:<name> 展开为 <skill name="<name>" ...>...</skill> 写盘；
+ * 将展开前后的两种形态统一折叠为相同的占位标记并归一化空白符，避免 detectHumanTakeover 误判。
+ */
+export function normalizePromptForFingerprint(text: string): string {
+  let out = text.replace(/\r\n/g, "\n");
+  // 1. 折叠展开后的 <session-reference ...>...</session-reference>
+  out = out.replace(
+    /<session-reference\b([^>]*)>[\s\S]*?<\/session-reference>/g,
+    (_full, attrs: string) => {
+      const idMatch = /\bid="([^"]+)"/.exec(attrs);
+      return idMatch && idMatch[1] ? ` #session:${idMatch[1].trim()} ` : " #session-ref ";
+    },
+  );
+  // 2. 折叠展开前的 Markdown 会话引用 [标题](#session:<id>)
+  out = out.replace(/\[[^\]]*\]\(#session:([^)\s]+)\)/g, (_full, id: string) => ` #session:${id.trim()} `);
+  // 3. 折叠展开后的 <skill name="...">...</skill>
+  out = out.replace(/<skill\b([^>]*)>[\s\S]*?<\/skill>/g, (_full, attrs: string) => {
+    const nameMatch = /\bname="([^"\n]+)"/.exec(attrs);
+    return nameMatch && nameMatch[1] ? ` /skill:${nameMatch[1].trim()} ` : " /skill ";
+  });
+  return out.replace(/\s+/g, " ").trim();
+}
+
 export function hashPromptText(text: string): string {
   return createHash("sha256")
-    .update(text.replace(/\r\n/g, "\n").trim(), "utf8")
+    .update(normalizePromptForFingerprint(text), "utf8")
     .digest("hex");
 }
 

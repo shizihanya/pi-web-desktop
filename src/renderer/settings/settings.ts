@@ -93,6 +93,48 @@ let assistantSavedModel: AssistantModelOverride | null = null;
 let assistantSchedules: AssistantScheduleListItem[] = [];
 let editingScheduleId: string | null = null;
 let scheduleBusy = false;
+let schedulePollTimer: ReturnType<typeof setTimeout> | null = null;
+
+const SLEEP_REVIEW_DEFAULT_PROMPT = [
+  "执行一次记忆睡眠蒸馏（只生成提案，禁止直接修改或覆盖 MEMORY.md）：",
+  "1. 使用 memory_read 读取 memory/MEMORY.md（如存在）以及下列近期 memory/daily/ 日志；",
+  "2. 去重、消解矛盾、剔除已过期临时过程垃圾，提炼值得长期沉淀的偏好、约定、事实与项目别名；",
+  "3. 输出一份结构化「MEMORY.md 更新提案」，明确标注【新增】/【修改】/【建议移除】及依据来源；",
+  "4. 不要调用 memory_write 覆盖 MEMORY.md，等待用户在助手主对话确认后再合并写入。",
+].join("\n");
+
+function stripSleepDefaultPrompt(raw?: string): string {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed || trimmed === SLEEP_REVIEW_DEFAULT_PROMPT) return "";
+  if (trimmed.startsWith(SLEEP_REVIEW_DEFAULT_PROMPT)) {
+    return trimmed
+      .slice(SLEEP_REVIEW_DEFAULT_PROMPT.length)
+      .replace(/^\s*补充要求[:：]?\s*/u, "")
+      .trim();
+  }
+  return trimmed;
+}
+
+function clearSchedulePollTimer(): void {
+  if (schedulePollTimer !== null) {
+    clearTimeout(schedulePollTimer);
+    schedulePollTimer = null;
+  }
+}
+
+function syncScheduleAutoPoll(): void {
+  clearSchedulePollTimer();
+  if (activeSectionId !== "section-assistant") return;
+  if (!assistantSchedules.some((item) => item.running)) return;
+  schedulePollTimer = setTimeout(() => {
+    schedulePollTimer = null;
+    if (activeSectionId !== "section-assistant" || scheduleBusy) {
+      syncScheduleAutoPoll();
+      return;
+    }
+    void refreshAssistantSchedules();
+  }, 2_000);
+}
 
 const PHASE_LABEL: Record<SettingsView["server"]["phase"], string> = {
   idle: "未启动",
@@ -143,6 +185,8 @@ function activateSection(id: string): void {
       void refreshAssistantModels();
     }
     void refreshAssistantSchedules();
+  } else {
+    clearSchedulePollTimer();
   }
 }
 
@@ -175,10 +219,11 @@ function updateScheduleTemplateHint(): void {
 function openScheduleForm(item?: AssistantScheduleListItem): void {
   editingScheduleId = item?.id ?? null;
   schedName.value = item?.name ?? "";
-  schedTemplate.value = item?.template === "memory-sleep-review" ? "memory-sleep-review" : "custom";
+  const isSleep = item?.template === "memory-sleep-review";
+  schedTemplate.value = isSleep ? "memory-sleep-review" : "custom";
   schedCron.value = item?.cron ?? "";
   schedMissed.value = item?.missedPolicy === "run-once" ? "run-once" : "skip";
-  schedPrompt.value = item?.prompt ?? "";
+  schedPrompt.value = isSleep ? stripSleepDefaultPrompt(item?.prompt) : item?.prompt ?? "";
   updateScheduleTemplateHint();
   schedForm.hidden = false;
   schedName.focus();
@@ -191,6 +236,7 @@ function closeScheduleForm(): void {
 
 function renderAssistantSchedules(list: AssistantScheduleListItem[]): void {
   assistantSchedules = list;
+  syncScheduleAutoPoll();
   schedList.replaceChildren();
   if (list.length === 0) {
     const empty = document.createElement("li");

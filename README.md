@@ -6,6 +6,7 @@
 - **页签**= 一个对话，支持固定、拖动排序、重启后自动恢复；后台对话**等待回答时页签名后转圈、回答完毕未查看时显示提示点**（样式与 pi-web 侧栏一致，橙色点 = 等你确认）
 - **独立输入工作区**（桌面增强）：右边开一个独立长文本编辑面板，边看对话边写草稿，不盖住聊天区；草稿按页签 + 会话隔离，发送完全复用 pi-web 原生输入框与发送按钮
 - **左侧对话分组按文件夹筛选**（桌面增强）：每个顶部页签可独立控制左侧会话列表显示「全部」或指定项目（含跟随当前页签），置顶、归档和搜索同步过滤，且不误删跨项目未读标记
+- **全局助手 Assistant**（可选桌面增强）：开启后在页签栏最左侧挂载专属固定页签，复用主服务模型与登录态（零额外 Next.js 进程），提供持续自动压缩主对话、分层本地记忆、普通 `pi-web` Worker 会话双向接力调度、主进程常驻定时任务与分级系统通知；关闭时普通会话零影响
 - **分屏**：像 VSCode 一样分 2/3/4 个展示区域，每个区域自带页签条、页签可拖到任意一侧；单栏时界面与原来完全一致；布局重启后自动恢复
 - 关窗口**最小化到托盘**，服务继续跑；手机/局域网可访问（带密码）
 - **完全不修改 pi-web**：`npm i -g @agegr/pi-web@latest` 升级后重启即生效
@@ -273,6 +274,8 @@ netsh advfirewall firewall add rule name="Pi Web Desktop" dir=in action=allow pr
 | 窗口置顶 | 让窗口始终在其他窗口上面 |
 | 开机自启 | 默认关闭；开启后开机直接进托盘。绿色版路径会变，此项置灰 |
 | 启动时恢复上次的页签 | 关掉则每次启动只开一个空页签 |
+| 启用桌面系统通知 | 总开关；关闭后静音全部系统 Toast 弹窗，页签内转圈/蓝点/橙点提示点仍保留 |
+| 助手（可选） | 启用全局助手固定页签、自定义称呼、模型与思考强度覆盖、`smart/auto/ask` 三档权限、Worker 通知策略、自动续推上限、内置分层记忆开关，以及主进程常驻**定时任务**（支持自定义 cron 与睡眠记忆蒸馏提案模板） |
 | 端口 | 默认 30141；被占用会自动尝试 30142–30150 |
 | 局域网访问 / 密码 | 见上一节 |
 | 状态区 | 显示当前 pi-web 版本、node 版本、实际脚本路径、服务状态 |
@@ -292,6 +295,10 @@ netsh advfirewall firewall add rule name="Pi Web Desktop" dir=in action=allow pr
 | `tabs.json` | 页签（路径、标题、是否固定、激活索引，以及可选的按页签 `sidebarScope`） |
 | `theme.json` | 上次探测到的 pi-web 主题（名称 + CSS 变量），用于冷启动首帧配色；文件损坏/删除会自动重建 |
 | `drafts.json` | 独立输入工作区的长文本草稿（按页签 + 会话隔离，重启后恢复）；文件损坏会自动忽略坏条目 |
+| `assistant-state.json` | 全局助手主会话绑定与专属工作区信任状态 |
+| `assistant-tasks.json` | 助手托管的 Worker 任务列表与人工接管指纹基线（已完成任务自动裁剪保留最近 200 条） |
+| `assistant-schedules.json` | 助手主进程常驻定时任务规则与上次/下次执行游标 |
+| `assistant-workspace\` | 助手专属工作区目录（`.pi\` 配置与项目级内置扩展、`memory\` 分层记忆与每日日志） |
 | `secure.bin` | 局域网密码（系统凭据加密，非明文） |
 | `server.log` | 服务日志（超 2MB 自动轮转为 `server.1.log`） |
 
@@ -398,12 +405,7 @@ npm run shortcut   # 生成/修复快捷方式（维护开始菜单 AUMID 注册
 npm run dist       # 绿色版 exe（打包已暂停，脚本保留）
 ```
 
-`npm run check` 串行跑 1 个 `typecheck` + 16 项回归（不重复执行同一检查）：
-`check:contracts` → `check:theme` → `check:status` → `check:status-model` →
-`check:status-manager` → `check:split` → `check:compat` → `check:notification` →
-`check:notification-bridge` → `check:theme-manager` → `check:lifecycle` →
-`check:tab-model` → `check:runtime-update` → `check:draft-model` →
-`check:composer-bridge` → `check:draft-workspace`。它们都不启动 Electron、不联网；
+`npm run check` 串行跑 1 个 `typecheck` + 27 项不依赖 GUI、不联网的静态与纯逻辑回归（契约只读扫描、主题、状态、分屏、页签模型、生命周期、Runtime 回滚、独立输入工作区、外链安全、左侧分组筛选、全局助手权限/存储/Worker 监控/定时调度）；
 `smoke` 会真正拉起一个临时 pi-web 服务，所以单独放在 `check:all` 里。
 纯逻辑模块用 Node 22 的 `--experimental-strip-types` 直接加载 TS，无需先构建。
 
@@ -416,7 +418,8 @@ npm run dist       # 绿色版 exe（打包已暂停，脚本保留）
 
 ```
 src/main/           主进程：服务托管、页签、托盘、菜单、设置
-src/preload/        三个 preload（启动页与页签栏共用 tabbar.js，设置用 settings.js；shell.js 为旧版独立启动页保留）
+src/main/assistant/ 全局助手子系统：无头客户端、生命周期、回环控制服务、内置扩展模板、Worker 监控与常驻定时调度
+src/preload/        四个 preload（启动页与页签栏共用 tabbar.js，设置用 settings.js，通知桥用 notification.js；shell.js 为旧版独立启动页保留）
 src/renderer/       启动页、页签栏、设置页
 src/shared/types.ts 主进程与界面共享的类型与 IPC 通道名
 src/shared/split-model.ts 嵌套 Split Tree + 递归布局计算 + 预设/旧配置迁移（主进程与渲染层共用同一份结果）
@@ -445,7 +448,7 @@ npm run app
 桌面端不修改 pi-web 源码 / node_modules / 构建产物，`check:contracts` 会只读扫描上游
 `.next` 构建，发现契约破坏时把对应增强标记为「不兼容」，而不是静默失效。
 
-五个增强各自独立检测、独立降级（`PI_WEB_DESKTOP_DEBUG_COMPAT=1` 可在 `server.log`
+六个增强各自独立检测、独立降级（`PI_WEB_DESKTOP_DEBUG_COMPAT=1` 可在 `server.log`
 看到全部结论），也都能用环境变量单独关闭，关闭后 pi-web 原生功能不受影响：
 
 | 环境变量（=1 关闭） | 影响 |
@@ -455,6 +458,7 @@ npm run app
 | `PI_WEB_DESKTOP_DISABLE_NOTIFICATION_PATCH` | 关闭 Windows 通知增强（只在 Windows 生效） |
 | `PI_WEB_DESKTOP_DISABLE_DRAFT_WORKSPACE` | 关闭独立输入工作区（页签栏按钮置灰、页面零注入，pi-web 原生输入框不受影响） |
 | `PI_WEB_DESKTOP_DISABLE_SIDEBAR_SCOPE` | 关闭左侧对话分组按文件夹筛选（页面零注入，pi-web 原生列表不受影响） |
+| `PI_WEB_DESKTOP_DISABLE_ASSISTANT` | 关闭全局助手 Assistant（不建目录、不启控制服务与调度器，无损还原普通页签分屏布局） |
 
 主题同步现在以**事件驱动**为主：页面里的只读 observer 发现主题变化时通知主进程立刻读取，
 5s 低频轮询只作兜底；读不到 CSS 变量时保留当前主题缓存，不影响 pi-web 显示。
@@ -492,3 +496,4 @@ npm run app
 | M4 自绘标题栏（跟随 pi-web 任意主题）| ✅ 已做（页签分组 / 多窗口 / 二维码仍可选） |
 | Plan 01 独立输入工作区（右侧草稿面板 / 页签+会话隔离 / 复用原生发送）| ✅ 已做 MVP（不做富文本、模板管理） |
 | Plan 04 左侧对话分组按文件夹筛选（按页签独立筛选 / 未读与跨页签隔离 / 双布局自适应）| ✅ |
+| Plan 05 全局助手 Assistant（最左专属固定页签 / 分层记忆 / Worker 双向接力 / 常驻定时任务与睡眠蒸馏）| ✅ |

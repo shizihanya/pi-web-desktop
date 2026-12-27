@@ -24,6 +24,7 @@ import {
   AssistantScheduler,
   DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT,
   MEMORY_SLEEP_REVIEW_TEMPLATE_ID,
+  stripDefaultMemorySleepPrompt,
   validateCronExpression,
   type ScheduleNotificationEvent,
 } from "./scheduler.ts";
@@ -288,9 +289,14 @@ export class AssistantService {
           (template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID ? "睡眠记忆蒸馏" : id);
     const cron = typeof input.cron === "string" ? input.cron.trim() : "";
     const rawPrompt = typeof input.prompt === "string" ? input.prompt.trim() : "";
+    const cleanedSleepExtra =
+      template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID
+        ? stripDefaultMemorySleepPrompt(rawPrompt)
+        : "";
     const prompt =
-      rawPrompt ||
-      (template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID ? DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT : "");
+      template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID
+        ? cleanedSleepExtra || DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT
+        : rawPrompt;
 
     if (!cron) {
       return { ok: false, error: "cron 表达式不能为空", schedules: this.listSchedules() };
@@ -626,6 +632,22 @@ export class AssistantService {
     this.workerMonitor.dispose();
     this.controlServer.cleanupControlFileSync();
     void this.controlServer.stop();
+  }
+
+  /** 应用退出时的异步收尾：限时等待运行中定时任务发送 abort 与归档请求，并关闭 ControlServer */
+  async shutdown(timeoutMs = 1_500): Promise<void> {
+    this.disposed = true;
+    this.clearRetryTimer();
+    this.resetPendingHotSync();
+    this.workerMonitor.dispose();
+    this.controlServer.cleanupControlFileSync();
+    await Promise.race([
+      Promise.allSettled([this.scheduler.shutdown(timeoutMs), this.controlServer.stop()]),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.max(50, timeoutMs));
+        timer.unref?.();
+      }),
+    ]);
   }
 
   private async ensureReadyInner(): Promise<AssistantRuntimeStatus> {

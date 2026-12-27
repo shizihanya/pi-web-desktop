@@ -21,6 +21,8 @@ import { WorkerMonitor } from "../src/main/assistant/worker-monitor.ts";
 import {
   ASSISTANT_CALLBACK_MARKER,
   DEFAULT_ASSISTANT_SETTINGS,
+  assistantTasksGeneralDir,
+  assistantTasksRootDir,
 } from "../src/main/assistant/types.ts";
 
 let failed = 0;
@@ -203,7 +205,54 @@ try {
     },
   });
   const adopted = await monitor.adoptWorker({ sessionId: "manual-1", goal: "跑通单测" });
-  check("worker_adopt 成功收编手动会话", adopted.ok && adopted.task?.adoptedFromManual === true);
+  check("worker_adopt 成功收编手动会话", adopted.ok && adopted.task?.adoptedFromManual === true && adopted.task?.groupKind === "repo");
+
+  // 验证收编 general / task-group 目录下的会话时动态推断 groupKind
+  details.set("manual-gen", {
+    sessionId: "manual-gen",
+    leafId: "mg-1",
+    info: { cwd: assistantTasksGeneralDir(tempRoot), projectRoot: assistantTasksGeneralDir(tempRoot), name: "通用手动对话" },
+    context: { messages: [] },
+  });
+  details.set("manual-grp", {
+    sessionId: "manual-grp",
+    leafId: "mgr-1",
+    info: { cwd: join(assistantTasksRootDir(tempRoot), "20261227-pay"), projectRoot: join(assistantTasksRootDir(tempRoot), "20261227-pay"), name: "分组手动对话" },
+    context: { messages: [] },
+  });
+  const adoptedGen = await monitor.adoptWorker({ sessionId: "manual-gen", goal: "g" });
+  const adoptedGrp = await monitor.adoptWorker({ sessionId: "manual-grp", goal: "g" });
+  check(
+    "worker_adopt 根据会话 cwd 动态推断 general / task-group / repo",
+    adoptedGen.task?.groupKind === "general" && adoptedGrp.task?.groupKind === "task-group",
+    JSON.stringify({ gen: adoptedGen.task?.groupKind, grp: adoptedGrp.task?.groupKind }),
+  );
+
+  // 模拟助手发送带 #session: 引用的续推消息，且上游展开为 <session-reference> 写盘 → 不误判 human_takeover
+  const refSend = await monitor.sendToWorker({
+    taskId: adoptedGen.task.id,
+    message: "请参考 [历史上下文](#session:manual-1) 汇总结论",
+  });
+  details.set("manual-gen", {
+    ...details.get("manual-gen"),
+    leafId: "mg-2",
+    context: {
+      messages: [
+        {
+          id: "mg-2",
+          role: "user",
+          content:
+            '请参考 \n\n<session-reference id="manual-1" title="历史上下文" messages="2">\nUser: 历史用户消息1\n\nAssistant: 历史回复\n</session-reference>\n\n 汇总结论',
+        },
+      ],
+    },
+  });
+  const refFalsePositive = await monitor.detectHumanTakeover(taskStore.get(adoptedGen.task.id));
+  check(
+    "助手发送含 #session: 引用的提示词经上游展开写盘后不误判 human_takeover",
+    refSend.ok && refFalsePositive === false,
+    JSON.stringify({ refSend: refSend.ok, refFalsePositive }),
+  );
 
   // 模拟压缩后 leafId 变了但内容只有历史已记录消息 → 不误判 human_takeover
   details.set("manual-1", {

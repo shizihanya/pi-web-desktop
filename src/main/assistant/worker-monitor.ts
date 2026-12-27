@@ -15,7 +15,10 @@ import {
 import type { AssistantStateStore, AssistantTaskStore } from "./stores.ts";
 import {
   ASSISTANT_CALLBACK_MARKER,
+  assistantTasksGeneralDir,
+  assistantTasksRootDir,
   hashPromptText,
+  isPathInsideDir,
   isTerminalWorkerStatus,
   resolveWorkerDirectory,
   type AssistantModelOverride,
@@ -263,10 +266,16 @@ export class WorkerMonitor {
       .filter((t) => t.status === "running" || t.status === "waiting_input").length;
   }
 
-  /** 真实用户开始新轮次时重置中间编排抑制标记 */
-  onMainUserTurnStarted(sessionId: string): void {
+  /** 真实用户开始新轮次时重置中间编排抑制标记；回调消息轮次开始时保持/开启回调轮次标记 */
+  onMainUserTurnStarted(sessionId: string, prompt?: string): void {
     const mainSessionId = this.options.getMainSessionId();
     if (!mainSessionId || sessionId !== mainSessionId) return;
+    const text = typeof prompt === "string" ? prompt.trimStart() : "";
+    if (text.startsWith(ASSISTANT_CALLBACK_MARKER)) {
+      this.callbackTurnActive = true;
+      this.orchestratedInCallbackTurn = false;
+      return;
+    }
     this.callbackTurnActive = false;
     this.orchestratedInCallbackTurn = false;
   }
@@ -400,16 +409,24 @@ export class WorkerMonitor {
         : titleInput;
     await this.options.client.renameSession(sessionId, displayTitle);
 
-    // 读取基线 leafId（best-effort）
+    // 读取基线 leafId 及服务端展开写盘后的首轮 user 指纹（best-effort）
     let lastKnownLeafId: string | null = null;
+    let initialPromptHashes = [hashPromptText(prompt)];
     const detail = await this.options.client.getSessionDetail(sessionId, {
       tail: 20,
       tree: "summary",
       deferThinking: true,
       deferMedia: true,
     });
-    if (detail.ok && detail.data?.leafId) {
-      lastKnownLeafId = detail.data.leafId;
+    if (detail.ok && detail.data) {
+      if (detail.data.leafId) {
+        lastKnownLeafId = detail.data.leafId;
+      }
+      for (const msg of detail.data.messages) {
+        if (msg.role === "user" && msg.text.trim()) {
+          initialPromptHashes = appendPromptHash(initialPromptHashes, msg.text);
+        }
+      }
     }
 
     const now = Date.now();
@@ -432,7 +449,7 @@ export class WorkerMonitor {
       autoTurns: 0,
       maxAutoTurns,
       lastKnownLeafId,
-      assistantPromptHashes: [hashPromptText(prompt)],
+      assistantPromptHashes: initialPromptHashes,
       adoptedFromManual: false,
       createdAt: now,
       updatedAt: now,
@@ -536,7 +553,7 @@ export class WorkerMonitor {
       }
     }
 
-    const nextHashes = appendPromptHash(task.assistantPromptHashes, message);
+    let nextHashes = appendPromptHash(task.assistantPromptHashes, message);
     const streamingBehavior = mode === "steer" ? "steer" : "followUp";
     const res = await this.options.client.promptSession(
       task.sessionId,
@@ -545,6 +562,23 @@ export class WorkerMonitor {
     );
     if (!res.ok) {
       return { ok: false, task, error: res.error ?? "向 Worker 发送消息失败" };
+    }
+
+    // 若消息含 #session: 引用或 / 命令，上游可能展开后写盘：best-effort 补录展开后的落盘指纹
+    if (message.includes("#session:") || message.trimStart().startsWith("/")) {
+      const postDetail = await this.options.client.getSessionDetail(task.sessionId, {
+        tail: 5,
+        tree: "summary",
+        deferThinking: true,
+        deferMedia: true,
+      });
+      if (postDetail.ok && postDetail.data) {
+        for (const msg of postDetail.data.messages) {
+          if (msg.role === "user" && msg.text.trim()) {
+            nextHashes = appendPromptHash(nextHashes, msg.text);
+          }
+        }
+      }
     }
 
     const updated =
@@ -621,13 +655,23 @@ export class WorkerMonitor {
         ? Math.max(1, Math.min(20, Math.trunc(params.maxAutoTurns)))
         : this.options.getSettings().maxAutoTurns;
 
+    const inferredGroupKind: WorkerGroupKind = isPathInsideDir(
+      cwd,
+      assistantTasksGeneralDir(this.options.dataDir),
+      { followSymlinks: "none" },
+    )
+      ? "general"
+      : isPathInsideDir(cwd, assistantTasksRootDir(this.options.dataDir), { followSymlinks: "none" })
+        ? "task-group"
+        : "repo";
+
     const task: ManagedWorkerTask = {
       id: `task-${randomUUID().slice(0, 8)}`,
       title,
       goal: params.goal.trim() || title,
       sessionId,
       cwd,
-      groupKind: "repo",
+      groupKind: inferredGroupKind,
       groupRoot,
       status: initialStatus,
       autoTurns: 0,
@@ -985,6 +1029,10 @@ export class WorkerMonitor {
           });
         }
       }
+    } catch (error) {
+      this.options.onLog?.(
+        `[assistant] WorkerMonitor 轮询异常：${error instanceof Error ? error.message : String(error)}`,
+      );
     } finally {
       this.polling = false;
     }

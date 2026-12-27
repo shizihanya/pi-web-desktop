@@ -32,6 +32,7 @@ import {
 import {
   DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT,
   MEMORY_SLEEP_REVIEW_TEMPLATE_ID,
+  stripDefaultMemorySleepPrompt,
   validateCronExpression,
 } from "./scheduler.ts";
 import {
@@ -415,7 +416,7 @@ export class ControlServer {
           return;
         }
         const seq = this.approvals.recordUserTurn(sessionId, prompt);
-        this.options.workerMonitor.onMainUserTurnStarted(sessionId);
+        this.options.workerMonitor.onMainUserTurnStarted(sessionId, prompt);
         sendJson(res, 200, { ok: true, userTurnSeq: seq });
         return;
       }
@@ -852,9 +853,14 @@ export class ControlServer {
               (template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID ? "睡眠记忆蒸馏" : id);
         const cron = typeof args.cron === "string" ? args.cron.trim() : "";
         const rawPrompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+        const cleanedSleepExtra =
+          template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID
+            ? stripDefaultMemorySleepPrompt(rawPrompt)
+            : "";
         const prompt =
-          rawPrompt ||
-          (template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID ? DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT : "");
+          template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID
+            ? cleanedSleepExtra || DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT
+            : rawPrompt;
         if (!cron || !prompt) {
           return {
             ok: false,

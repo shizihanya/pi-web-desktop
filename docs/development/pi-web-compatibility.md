@@ -53,6 +53,7 @@
 | 服务更新 | `npm view` / `npm install -g @agegr/pi-web@x.y.z` / `pi-web version` | `src/main/server/pi-web-update.ts`、`settings-service.ts`、`runtime-update.ts` | CLI | 全局 npm 包 | **高** | 影响终端里的 pi-web、可能半更新 | 见 §6（审查 + 失败时恢复旧版本并验证，未引入多版本 Runtime） |
 | **独立输入工作区（Plan 01 / 01.1）** | `.chat-input-shell textarea.chat-input-textarea`（主输入框，side chat 无此包裹）、提交按钮多语言标签 `chat.send`（发送/傳送/Send）、`chat.steer`（引导/引導/Steer）、`chat.followUp`（后续消息/後續訊息/Follow-up）、`button[title=chat.attachFiles]`（附加文件）、原生 `onPaste` 从 `clipboardData.items` 取 `image/*`、textarea 的 computed `font-family/font-size/line-height/color`、`fieldset.chat-input-shell[disabled\|aria-busy]`（**仅斜杠命令执行时短暂锁住，不作为发送拒绝条件**）、`?session=` / `?cwd=`、`localStorage["pi-enter-send-mode"]`（仅诊断） | `src/main/tabs/composer-bridge.ts`（只读探针 / 复用原生发送，不再注入可见入口）、`draft-model.ts`、`draft-workspace.ts`、`src/renderer/tabbar/draft-panel.ts` | DOM / Web API | `.next/static/chunks/app/page-*.js`（`className:"chat-input-textarea"`、`chat.send`、`chat-input-shell`、`pi-enter-send-mode`） | **高** | 禁止错误发送（面板 `disabled`），但**原生输入框始终可用**；绝不自行调用 `/api/agent/*` | 探针不通过 / 作用域不明 / 注入失败 → `disabled` 且禁止发送；发送脚本二次复核会话、按**模式**判断对应原生按钮可用性；`check:composer-bridge` 锁语法与安全契约、`check:composer-send` 用 DOM 桩真跑发送脚本 |
 | **左侧对话分组按文件夹筛选（PLAN-04）** | `GET /api/sessions`（`sessions[]`、`sessionListVersion`）、`GET /api/sessions/search`（`results[]`）、`GET / POST /api/sessions/ui-state`（`state.revision`、`state.projects`、`state.projectNames`、`state.sessions`）、`GET /api/agent/running`（`sessionListVersion`、`sessionUiStateRevision`）、`visibilitychange` 无刷新重绘、`localStorage["pi-web:unread-session-ids"]`（**仅写入合并保护，防止筛选误删全局未读红点**）、`BroadcastChannel("pi-web:session-ui-state")`（仅做 `revision` 偏移换算）、`.sidebar-header-spacer` / `.sidebar-tabs-list` / `.sidebar-new-button`（按钮主锚点及标签页布局下的备用锚点） | `src/main/tabs/sidebar-scope-bridge.ts`、`sidebar-scope-model.ts`、`sidebar-scope-manager.ts` | API / DOM / Web API / 事件 | `.next/server/app/api/{sessions,sessions/ui-state,sessions/search,agent/running}/route.js` 及 `.next/static/{chunks/app/page-*.js,css/*.css}`（v0.25.0 只读实证） | 中 | 左侧文件夹筛选降级回原生全部组，原生对话列表、未读标记与置顶/归档不受影响；若主/备用锚点均不可见仍可通过页签右键菜单兜底 | 只读响应过滤、POST 请求体原样透传、异常 JSON/结构原样返回 `Response`；未读保护层安装失败时 `/api/sessions` 自动降级回全量透传；`compat.ts` 按页签聚合上报 `sidebarScope`；可通过 `PI_WEB_DESKTOP_DISABLE_SIDEBAR_SCOPE=1` 一键关闭 |
+| **全局助手 Assistant（PLAN-05）** | `POST /api/cwd/validate`、`POST /api/agent/new`、`GET / POST /api/agent/[id]`、`POST /api/agent/[id]/lease`、`GET /api/agent/running`、`GET / PATCH /api/sessions/[id]`（`leafId`、`info.transient`、`relation.kind`）、`GET /api/sessions/search`、`POST /api/sessions/ui-state`、`GET / POST / DELETE /api/worktrees`、`GET / POST /api/project-trust`、`GET /api/models?scope=all&cwd=`、`@earendil-works/pi-coding-agent` 项目级 `.pi/APPEND_SYSTEM.md` 与 `.pi/extensions/*.ts`（`VIRTUAL_MODULES`：`typebox` / `@earendil-works/pi-coding-agent`） | `src/main/assistant/{types,stores,pi-web-client,assistant-service,control-server,extension-template,worker-monitor,scheduler}.ts` | API / 扩展契约 / Cookie & Basic Auth | `.next/server/app/api/{cwd/validate,agent/new,agent/[id],agent/[id]/lease,worktrees,project-trust,models,sessions/[id],sessions/[id]/fork}/route.js` 及 `pi-coding-agent/dist/core/extensions/virtual-modules.js`（v0.25.0 只读实证） | 中 | 后台调度、扩展工具或定时任务降级停用，不影响网页原生聊天与普通开发页签 | `401/429` 立即熔断停后台请求并标记 `assistant` 为 `degraded`（设置页支持一键重试授权）；扩展对 `ControlServer` 离线保持内置工具 Fail-Open；可通过设置开关或 `PI_WEB_DESKTOP_DISABLE_ASSISTANT=1` 完全关闭且无损重映射 `tabs.json` 分屏下标 |
 
 > 刻意**不依赖**：桌面状态徽标绝不读取 `pi-web:unread-session-ids`（跨页签共享的全局未读集合，会让所有页签一起亮；PLAN-04 筛选桥仅为防止筛选裁剪误删未读标记而做写入合并保护，不读取其业务语义）、
 > `.next` 内部 chunk 文件名 / 内容、pi-web 源码文件、任何本地 `@agegr/pi-web` 依赖或补丁包。
@@ -62,7 +63,7 @@
 
 ## 2. 功能级兼容性检测
 
-不建版本号适配系统、不建 Adapter 框架。五个增强各自给出独立结论
+不建版本号适配系统、不建 Adapter 框架。六个增强各自给出独立结论
 （`src/main/tabs/compat.ts`，纯逻辑，可被 `npm run check:compat` 直接测试）：
 
 | 结果字段 | 判定依据（实际探测，不看版本号） | compatible | degraded / unverified / disabled |
@@ -72,6 +73,7 @@
 | `notificationCompatible` | 通知补丁注入后返回的诊断 JSON | 回落、焦点同步、标题包装都幂等安装 | Web API 缺失 / SW 补丁没装上 / 注入报错 → `degraded` / `disabled`，**优先降级而不是强行改写上游新实现** |
 | `composerCompatible` | 只读探针：主输入框 + `.chat-input-shell` 作用域 + 任一原生提交按钮（send / steer / followUp）；页面 realm 入口安装结果 | 输入框 / 作用域 / 任一提交按钮齐备 | 页面未加载完 → `unverified`；所有提交按钮都找不到 → `degraded`；找不到输入框 / 作用域不明 / 注入报错 → `disabled`，**禁止发送**，原生输入框不受影响。两个易踩的坑：pi-web 空输入时 `发送` 按钮本来就是 `disabled`；Agent 运行时 `发送` 会被 `引导/后续消息` 替换——两者都不能误判为不兼容 |
 | `sidebarScopeCompatible` | 筛选桥诊断字段（`wrapped`、`unreadGuard`、`channelGuard`、`sessionsApi`），由 `SidebarScopeManager` 按页签维护并聚合 | 已包装、未读保护层与 `BroadcastChannel` 转换就绪，且观测到 `/api/sessions` | 开关关闭或全部页签注入异常 → `disabled`；部分页签注入异常、未读保护层缺失（降级全量透传）或频道转换缺失 → `degraded`；其余 → `unverified` |
+| `assistantCompatible` | 助手专属目录白名单与项目信任状态（`/api/cwd/validate`、`/api/project-trust`）及 `PiWebClient` 鉴权熔断状态 | 助手已启用、工作区已受信任且无鉴权熔断 | 未开启或环境变量禁用 → `disabled`；`401/429` 熔断、工作区未信任或上游接口异常 → `degraded`（停止后台轮询与定时调度，原生对话不受影响）；初始化前 → `unverified` |
 
 处理矩阵：
 
@@ -91,6 +93,7 @@ PI_WEB_DESKTOP_DISABLE_THEME_PROBE
 PI_WEB_DESKTOP_DISABLE_NOTIFICATION_PATCH   # 只在 Windows 生效
 PI_WEB_DESKTOP_DISABLE_DRAFT_WORKSPACE       # 独立输入工作区（关闭后页面零注入）
 PI_WEB_DESKTOP_DISABLE_SIDEBAR_SCOPE         # 左侧对话分组按文件夹筛选（PLAN-04，关闭后页面零注入）
+PI_WEB_DESKTOP_DISABLE_ASSISTANT             # 全局助手 Assistant（PLAN-05，关闭后零目录/服务开销并无损还原页签布局）
 ```
 
 **边界**：`check:contracts` 的静态扫描只能发现「字符串层面」的契约破坏。
@@ -283,13 +286,15 @@ npm run app            # 再按下面 8 条人工过一遍
 
 | 命令 | 作用 | 需要 GUI / 联网 |
 | --- | --- | --- |
-| `npm run check` | typecheck + 17 项静态/纯逻辑回归（契约、主题、状态、分屏、页签、生命周期、Runtime、草稿、Composer 桥接、发送脚本行为、工作区编排） | 否 / 否 |
+| `npm run check` | typecheck + 27 项静态/纯逻辑回归（契约、主题、状态、分屏、页签、生命周期、Runtime、草稿、Composer 桥接、发送脚本行为、工作区编排、左侧文件夹筛选、全局助手与调度） | 否 / 否 |
 | `npm run check:all` | `check` + `smoke`（真起临时 pi-web 服务） | 否 / 否（需本机装了 pi-web） |
 | `npm run check:contracts` | 内部依赖漂移 + 上游 `.next` 只读契约扫描 + 零侵入硬约束 | 否 / 否 |
 | `check:status` / `check:status-model` / `check:status-manager` | 注入脚本 / 状态计算 / 编排 | 否 / 否 |
 | `check:theme` / `check:theme-manager` / `check:notification` / `check:notification-bridge` | 脚本 + 管理器 | 否 / 否 |
 | `check:compat` / `check:split` / `check:lifecycle` / `check:tab-model` / `check:runtime-update` | 兼容性 / 分屏 / 生命周期 / 页签 / Runtime 回滚 | 否 / 否 |
 | `check:draft-model` / `check:composer-bridge` / `check:composer-send` / `check:draft-workspace` | 草稿隔离 / 注入脚本安全契约 / **发送脚本真跑**（空闲 send、运行中 steer/followUp、纯文字、纯图片、失败保留、连点去重、fieldset 不一刀切）/ 工作区编排（成功清空、失败保留、连点去重、不兼容禁止发送） | 否 / 否 |
+| `check:sidebar-scope-model` / `check:sidebar-scope-bridge` | 左侧分组按文件夹筛选路径规范化 / 响应过滤桥、未读保护、助手锁定 `extraRoots` 与 `#` 选择器无损放行 | 否 / 否 |
+| `check:assistant-model` / `check:assistant-store` / `check:worker-monitor` / `check:scheduler` | 全局助手配置与权限护栏（`.pi/**` 与软链接防越界、`ask` 跨轮次核销、L1 记忆 2KB 截断）/ 版本化原子存储与 `ControlServer` / Worker 微批回调、`human_takeover` 指纹对账与启动恢复 / `croner` 定时调度、互斥锁、超时强杀、睡眠蒸馏模板与退出优雅收尾 | 否 / 否 |
 | `PI_WEB_DESKTOP_SELFTEST_DRAFT=1 npm run app` | 真实 Electron GUI 自测（打开关闭、长文本、页签隔离、视图 bounds、重启恢复、原生 Composer 探针；不发真实消息） | 是 / 视服务而定 |
 | `PI_WEB_DESKTOP_DEBUG_COMPAT=1 npm run app` | 在 `server.log` 打印全部兼容性结论 | 是 / 视服务而定 |
 | `docs/TESTING.md` | 人工自测清单（页签 / 分屏 / 托盘 / 通知 / 主题 / 崩溃 / 异常路径） | 是 / 视服务而定 |

@@ -123,6 +123,21 @@ function waitWithSignal(ms: number, signal: AbortSignal): Promise<boolean> {
   });
 }
 
+/** 剥离已包含的睡眠蒸馏默认提示词前缀，仅提取用户补充要求（防止二次编辑保存后重复拼接两遍） */
+export function stripDefaultMemorySleepPrompt(rawPrompt?: string): string {
+  const trimmed = rawPrompt?.trim() ?? "";
+  if (!trimmed) return "";
+  const def = DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT.trim();
+  if (trimmed === def) return "";
+  if (trimmed.startsWith(def)) {
+    return trimmed
+      .slice(def.length)
+      .replace(/^\s*补充要求[:：]?\s*/u, "")
+      .trim();
+  }
+  return trimmed;
+}
+
 /** 扫描近期 daily/YYYY-MM-DD.md 并构建睡眠蒸馏提案提示词 */
 export function buildMemorySleepReviewPrompt(
   workspaceDir: string,
@@ -155,8 +170,8 @@ export function buildMemorySleepReviewPrompt(
     parts.push("近期 daily 日志：（当前 memory/daily/ 暂无日志，请结合已有 MEMORY.md 给出简要状态结论即可）");
   }
 
-  const extra = customPrompt?.trim() ?? "";
-  if (extra && extra !== DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT.trim()) {
+  const extra = stripDefaultMemorySleepPrompt(customPrompt);
+  if (extra) {
     parts.push(`补充要求：\n${extra}`);
   }
   return parts.join("\n\n");
@@ -200,6 +215,8 @@ export class AssistantScheduler {
 
   private readonly jobs = new Map<string, Cron>();
   private readonly runningRuns = new Map<string, ActiveScheduleRun>();
+  private readonly inFlightPromises = new Set<Promise<unknown>>();
+  private readonly pendingAbortPromises = new Set<Promise<unknown>>();
   private missedQueue: string[] = [];
   private drainingMissed = false;
   private started = false;
@@ -246,6 +263,12 @@ export class AssistantScheduler {
     this.jobs.clear();
   }
 
+  private trackAbortSession(sessionId: string): void {
+    const p = this.options.client.abortSession(sessionId).catch(() => null);
+    this.pendingAbortPromises.add(p);
+    void p.finally(() => this.pendingAbortPromises.delete(p));
+  }
+
   dispose(): void {
     this.disposed = true;
     this.stop();
@@ -258,9 +281,26 @@ export class AssistantScheduler {
       run.abortController.abort();
       if (run.sessionId && !run.abortSent) {
         run.abortSent = true;
-        void this.options.client.abortSession(run.sessionId);
+        this.trackAbortSession(run.sessionId);
       }
     }
+  }
+
+  /**
+   * 优雅退出收尾：触发 dispose() 并在短超时内等待在途定时任务的 abortSession 与自动归档请求发出，
+   * 防止复用外部 pi-web 实例（managed=false）退出时残留未中止/未归档的孤儿临时会话。
+   */
+  async shutdown(timeoutMs = 1_500): Promise<void> {
+    this.dispose();
+    const pending = [...this.pendingAbortPromises, ...this.inFlightPromises];
+    if (pending.length === 0) return;
+    await Promise.race([
+      Promise.allSettled(pending),
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.max(50, timeoutMs));
+        timer.unref?.();
+      }),
+    ]);
   }
 
   sync(): void {
@@ -419,7 +459,17 @@ export class AssistantScheduler {
     };
   }
 
-  private async executeSchedule(
+  private executeSchedule(
+    schedule: AssistantSchedule,
+    trigger: "cron" | "missed" | "manual",
+  ): Promise<ScheduleRunOutcome> {
+    const task = this.executeScheduleInner(schedule, trigger);
+    this.inFlightPromises.add(task);
+    void task.finally(() => this.inFlightPromises.delete(task));
+    return task;
+  }
+
+  private async executeScheduleInner(
     schedule: AssistantSchedule,
     trigger: "cron" | "missed" | "manual",
   ): Promise<ScheduleRunOutcome> {

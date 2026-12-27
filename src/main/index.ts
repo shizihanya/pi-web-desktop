@@ -1426,20 +1426,26 @@ app.on("window-all-closed", () => {
 });
 
 let cleanupDone = false;
+let cleaningUp = false;
 app.on("before-quit", (event) => {
   if (cleanupDone || !manager) return;
+  if (cleaningUp) {
+    event.preventDefault();
+    return;
+  }
   if (!quitting && (assistantService?.activeManagedTaskCount() ?? 0) > 0) {
     event.preventDefault();
     void requestQuit();
     return;
   }
   quitting = true;
+  cleaningUp = true;
   autoShortcutWatcher?.close();
   autoShortcutWatcher = null;
   event.preventDefault();
   void (async () => {
     try {
-      assistantService?.dispose();
+      await assistantService?.shutdown();
       draftWorkspace?.dispose();
       notificationHost?.dispose();
       notificationHost = null;

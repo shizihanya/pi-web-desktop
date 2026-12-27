@@ -23,6 +23,7 @@ import {
   DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT,
   MEMORY_SLEEP_REVIEW_TEMPLATE_ID,
   buildMemorySleepReviewPrompt,
+  stripDefaultMemorySleepPrompt,
   validateCronExpression,
 } from "../src/main/assistant/scheduler.ts";
 import { AssistantScheduleStore } from "../src/main/assistant/stores.ts";
@@ -399,13 +400,21 @@ try {
   writeFileSync(join(workspaceDir, "memory", "daily", "2026-12-25.md"), "旧日志内容", "utf8");
   writeFileSync(join(workspaceDir, "memory", "daily", "2026-12-26.md"), "新日志内容", "utf8");
   const sleepPrompt = buildMemorySleepReviewPrompt(workspaceDir);
+  const editedSleepPrompt = buildMemorySleepReviewPrompt(
+    workspaceDir,
+    `${DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT}\n\n重点保留端口与分支规范`,
+  );
+  const defaultOccurrences = editedSleepPrompt.split("执行一次记忆睡眠蒸馏").length - 1;
   check(
-    "memory-sleep-review 模板包含近期 daily 文件并禁止直接覆盖 MEMORY.md",
+    "memory-sleep-review 模板包含近期 daily 文件、禁止直接覆盖 MEMORY.md 且二次编辑不重复拼接默认指令",
     sleepPrompt.includes("daily/2026-12-26.md") &&
       sleepPrompt.includes("daily/2026-12-25.md") &&
       sleepPrompt.includes("禁止直接修改或覆盖 MEMORY.md") &&
-      sleepPrompt.includes("MEMORY.md 更新提案"),
-    sleepPrompt,
+      sleepPrompt.includes("MEMORY.md 更新提案") &&
+      stripDefaultMemorySleepPrompt(DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT) === "" &&
+      defaultOccurrences === 1 &&
+      editedSleepPrompt.includes("重点保留端口与分支规范"),
+    editedSleepPrompt,
   );
 
   const svcDir = mkdtempSync(join(tmpdir(), "pi-web-desktop-asvc-sched-"));
@@ -536,6 +545,71 @@ try {
       JSON.stringify({ badSvcUpsert, sleepSvcUpsert, listAfterUpsert, delSvcRes }),
     );
     svc.dispose();
+
+    // 6b. shutdown() 退出优雅收尾：等待运行中定时任务发出 abortSession 与自动归档请求
+    const shutAborted = [];
+    const shutArchived = [];
+    const shutStore = new AssistantScheduleStore(svcDir);
+    shutStore.upsert({
+      id: "shut-1",
+      name: "退出收尾任务",
+      cron: "0 12 * * *",
+      prompt: "long job",
+      enabled: true,
+      timeoutMs: 30_000,
+      missedPolicy: "skip",
+    });
+    const shutClient = new PiWebClient({
+      getBaseUrl: () => "http://127.0.0.1:30141",
+      fetchImpl: async (url, init) => {
+        const u = new URL(url);
+        const method = (init?.method || "GET").toUpperCase();
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (method === "POST" && u.pathname === "/api/agent/new") {
+          return Response.json({ success: true, sessionId: "shut-sess-1" });
+        }
+        if (method === "GET" && u.pathname === "/api/agent/running") {
+          return Response.json({
+            runningSessionIds: ["shut-sess-1"],
+            awaitingInputSessionIds: [],
+            completionNotificationSuppressedSessionIds: [],
+            subagentsActiveSessionIds: [],
+          });
+        }
+        if (method === "POST" && u.pathname.startsWith("/api/agent/")) {
+          if (body?.type === "abort") {
+            await wait(20);
+            shutAborted.push("shut-sess-1");
+          }
+          return Response.json({ success: true });
+        }
+        if (method === "POST" && u.pathname === "/api/sessions/ui-state") {
+          await wait(20);
+          shutArchived.push(...(body?.ids ?? []));
+          return Response.json({ state: {} });
+        }
+        return Response.json({});
+      },
+    });
+    const shutScheduler = new AssistantScheduler({
+      client: shutClient,
+      scheduleStore: shutStore,
+      workspaceDir: assistantWorkspaceDir(svcDir),
+      getSettings: () => ({ ...DEFAULT_ASSISTANT_SETTINGS, enabled: true }),
+      getMainSessionId: () => "main-shut",
+      pollIntervalMs: 500,
+    });
+    const trig = shutScheduler.triggerNow("shut-1");
+    await wait(30); // 确保 createAndPromptSession 已拿到 shut-sess-1 并进入等待循环
+    await shutScheduler.shutdown(1_000);
+    check(
+      "scheduler.shutdown() 限时等待在途定时任务完成 abortSession 与临时会话自动归档",
+      trig.ok &&
+        shutAborted.includes("shut-sess-1") &&
+        shutArchived.includes("shut-sess-1") &&
+        shutScheduler.activeRunCount() === 0,
+      JSON.stringify({ trig, shutAborted, shutArchived }),
+    );
   } finally {
     rmSync(svcDir, { recursive: true, force: true });
   }

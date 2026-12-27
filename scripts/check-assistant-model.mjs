@@ -11,7 +11,7 @@
  *
  *   npm run check:assistant-model
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -29,7 +29,10 @@ import {
   buildL1MemoryInjection,
   evaluateToolCallGuard,
   hashCanonicalArgs,
+  hashPromptText,
   isAssistantDisabledByEnv,
+  isAssistantMemoryPath,
+  isProtectedPiPath,
   normalizeAssistantDisplayName,
   normalizeAssistantSettings,
   resolveWorkerDirectory,
@@ -643,6 +646,61 @@ try {
       !grpDir.cwd.includes("?"),
     JSON.stringify({ repoDir, genDir, grpDir }),
   );
+
+  // 6f-2. 展开型提示词指纹归一化（#session: 与 /skill: 展开前后哈希一致）
+  const rawSessionRefPrompt = "请参考 [登录重构](#session:1111-2222) 继续补齐单测";
+  const expandedSessionRefPrompt =
+    '请参考 \n\n<session-reference id="1111-2222" title="登录重构" messages="6">\nUser: hi\n\nAssistant: ok\n</session-reference>\n\n 继续补齐单测';
+  const rawSkillPrompt = "/skill:jira 查询我名下未关闭问题";
+  const expandedSkillPrompt =
+    '<skill name="jira" location="C:/Users/demo/.pi/skills/jira/SKILL.md">\nReferences are relative to C:/Users/demo/.pi/skills/jira.\n\n# Jira Skill\n</skill>\n\n查询我名下未关闭问题';
+  check(
+    "hashPromptText 对 #session: 与 /skill: 上游展开前后的文本生成相同指纹",
+    hashPromptText(rawSessionRefPrompt) === hashPromptText(expandedSessionRefPrompt) &&
+      hashPromptText(rawSkillPrompt) === hashPromptText(expandedSkillPrompt) &&
+      hashPromptText(rawSessionRefPrompt) !== hashPromptText("完全不同的用户插话"),
+  );
+
+  // 6f-3. 软链接 / Windows Junction 防越界（memory/ 指向外部或 .pi 均拦截）
+  const symDir = mkdtempSync(join(tmpdir(), "pi-web-desktop-symlink-"));
+  try {
+    const symWs = assistantWorkspaceDir(symDir);
+    const outsideDir = join(symDir, "outside-secret");
+    mkdirSync(join(symWs, ".pi", "extensions"), { recursive: true });
+    mkdirSync(join(symWs, "memory"), { recursive: true });
+    mkdirSync(outsideDir, { recursive: true });
+    let junctionSupported = true;
+    try {
+      const linkType = process.platform === "win32" ? "junction" : "dir";
+      symlinkSync(join(symWs, ".pi"), join(symWs, "memory", "link-to-pi"), linkType);
+      symlinkSync(outsideDir, join(symWs, "memory", "link-outside"), linkType);
+    } catch {
+      junctionSupported = false;
+    }
+    if (junctionSupported) {
+      const viaLinkToPi = join(symWs, "memory", "link-to-pi", "APPEND_SYSTEM.md");
+      const viaLinkOutside = join(symWs, "memory", "link-outside", "secret.md");
+      check(
+        "软链接 / Junction 防越界：memory/ 内指向 .pi 被识别为受保护路径，指向外部目录拒绝 memory 白名单放行",
+        isProtectedPiPath(viaLinkToPi, symWs) === true &&
+          isAssistantMemoryPath(viaLinkOutside, symWs) === false &&
+          evaluateToolCallGuard({
+            permissionMode: "auto",
+            toolName: "write",
+            input: { path: viaLinkToPi },
+            workspaceDir: symWs,
+          }).action === "deny" &&
+          evaluateToolCallGuard({
+            permissionMode: "ask",
+            toolName: "write",
+            input: { path: viaLinkOutside },
+            workspaceDir: symWs,
+          }).action === "require_approval",
+      );
+    }
+  } finally {
+    rmSync(symDir, { recursive: true, force: true });
+  }
 
   // 6g. 内置扩展模板检查（绝不调用 setActiveTools）
   const extSrc = buildAssistantExtensionSource({

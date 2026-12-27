@@ -6,11 +6,15 @@
 
 ```
 %APPDATA%\Pi Web Desktop\
-├── settings.json     设置（端口、关闭行为、局域网开关…）
-├── tabs.json         页签（路径 / 标题 / 是否固定 / 激活索引 / 分屏窗格布局）
-├── secure.bin        局域网访问密码（系统凭据加密，不是明文）
-├── server.log        服务日志（超过 2MB 自动轮转为 server.1.log）
-└── shot-*.png        调试截图（只有设了对应环境变量才有）
+├── settings.json            设置（端口、关闭行为、通知总开关、助手设置、局域网开关…）
+├── tabs.json                页签（路径 / 标题 / 是否固定 / 激活索引 / 分屏窗格布局 / 可选 kind & sidebarScope）
+├── assistant-state.json     全局助手主会话绑定与工作区信任状态
+├── assistant-tasks.json     受托管 Worker 任务状态与接管基线（保留最近 200 条已完成任务）
+├── assistant-schedules.json 主进程常驻定时任务规则与运行游标
+├── assistant-workspace\     助手受信任专属工作区（.pi/ 配置与扩展、memory/ 分层记忆）
+├── secure.bin               局域网访问密码（系统凭据加密，不是明文）
+├── server.log               服务日志（超过 2MB 自动轮转为 server.1.log）
+└── shot-*.png               调试截图（只有设了对应环境变量才有）
 ```
 
 ## 主流程清单
@@ -76,6 +80,10 @@
 | 53 | Agent 运行中发送（steer / followUp） | 脚本按当前模式点 pi-web 自己的「引导」/「后续消息」按钮，不因 `fieldset.disabled` 被提前拒掉；`PI_WEB_DESKTOP_SELFTEST_DRAFT=1` 日志里 `send=true steer=true followUp=true imageOnly=true lockedByMode=true` |
 | 54 | 快速连续两次触发发送脚本 | 页面 realm 的 `__piDesktopDraftSending` 闸门在 `setTimeout` **之前**置位、所有出口统一释放，第二次立即被忽略；`check:composer-send` 覆盖 |
 | 55 | 发送失败后检查图片附件 | 草稿文本**和图片附件都保留**，不会被清空 |
+| 56 | 设置 → 窗口 → 取消勾选「启用桌面系统通知」 | 全部系统 Toast 弹窗静音（不回落 Chromium 原生通知），页签内转圈/蓝点/橙点状态提示仍正常 |
+| 57 | 设置 → 助手 → 启用全局助手并保存 | 页签栏最左下标 0 挂载无关闭按钮的助手专属固定页签（锁定自定义称呼、可参与分屏）；直接进入 `assistant-workspace` 就绪输入框，首条消息落盘后自动绑定 `mainSessionId`；关闭助手后隐藏页签且普通页签分屏布局零错位恢复 |
+| 58 | 在助手页签派发 Worker / 用 `#` 引用收编手动会话 / 在 Worker 中直接插话 | 助手侧栏顶部固定主目录并展示 `assistant-tasks/**` 任务组；Worker 回调无伪造用户气泡，点击完整记录链接在新页签打开且带任务组文件夹范围；人工在 Worker 插话后自动切换 `human_takeover` 停止续推 |
+| 59 | 设置 → 助手 → 定时任务（新建 / 睡眠蒸馏模板 / 立即运行）及退出保护 | 定时任务在后台临时会话执行后自动归档，摘要推送至主对话并写 `memory/daily/`；存在活跃托管 Worker 或运行中定时任务时，托盘/菜单/关窗退出均弹出二次确认 |
 
 ## 异常路径清单
 
@@ -132,6 +140,8 @@ $env:PI_WEB_DESKTOP_DISABLE_STATUS_PROBE = "1" # 单独关闭页签状态探测�
 $env:PI_WEB_DESKTOP_DISABLE_THEME_PROBE = "1"  # 单独关闭主题跟随
 $env:PI_WEB_DESKTOP_DISABLE_NOTIFICATION_PATCH = "1" # 单独关闭 Windows 通知增强
 $env:PI_WEB_DESKTOP_DISABLE_DRAFT_WORKSPACE = "1"  # 单独关闭独立输入工作区（原生 Composer 不受影响）
+$env:PI_WEB_DESKTOP_DISABLE_SIDEBAR_SCOPE = "1"    # 单独关闭左侧对话分组按文件夹筛选
+$env:PI_WEB_DESKTOP_DISABLE_ASSISTANT = "1"        # 单独关闭全局助手 Assistant（零目录/服务开销，无损还原普通页签）
 $env:PI_WEB_DESKTOP_SELFTEST_DRAFT = "1"          # 独立输入工作区 GUI 自测（不发真实消息）
 $env:PI_WEB_DESKTOP_SELFTEST_DRAFT_INCOMPAT = "1" # 配合上面：模拟 Composer DOM 不兼容并验证降级
 $env:PI_WEB_DESKTOP_DRAFT_SHOT = ".pi/draft.png"   # 配合上面：保存面板截图

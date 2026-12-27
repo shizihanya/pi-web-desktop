@@ -5,6 +5,7 @@
  * 本模块不 import electron，可被回归脚本直接调用。
  */
 
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
@@ -26,9 +27,31 @@ import {
 
 export function writeJsonAtomic(filePath: string, data: unknown): void {
   mkdirSync(dirname(filePath), { recursive: true });
-  const temp = `${filePath}.tmp`;
-  writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, "utf8");
-  renameSync(temp, filePath);
+  const payload = `${JSON.stringify(data, null, 2)}\n`;
+  const temp = `${filePath}.${process.pid}.${randomUUID().slice(0, 6)}.tmp`;
+  writeFileSync(temp, payload, "utf8");
+  try {
+    renameSync(temp, filePath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    // Windows 下杀毒软件/索引器短暂锁住目标文件时 renameSync 可能偶发 EPERM/EACCES/EBUSY：
+    // 尝试直接覆盖写目标文件并清理临时文件，防止后台轮询抛出未捕获异常。
+    try {
+      unlinkSync(temp);
+    } catch {
+      // ignore temp cleanup failure
+    }
+    if (code === "EPERM" || code === "EACCES" || code === "EBUSY") {
+      try {
+        writeFileSync(filePath, payload, "utf8");
+        return;
+      } catch {
+        // 目标仍被独占锁住时保留旧文件，不炸崩主进程
+        return;
+      }
+    }
+    throw error;
+  }
 }
 
 function normalizeAssistantState(raw: unknown): AssistantState {

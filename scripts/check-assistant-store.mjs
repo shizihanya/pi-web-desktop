@@ -257,6 +257,48 @@ try {
   );
 
   // GET /events SSE 无气泡回调通道（401 / 403 / 推送 / stop 立即释放）
+  // 以及回退路径下 /hooks/user-turn 传入回调标记不误清 callbackTurnActive
+  settings = { ...settings, permissionMode: "auto" };
+  taskStore.upsert({
+    id: "cb-turn-task",
+    title: "回调续推任务",
+    goal: "g",
+    sessionId: "s-cb-turn",
+    cwd: tempRoot,
+    groupKind: "general",
+    groupRoot: tempRoot,
+    status: "review_pending",
+    autoTurns: 0,
+    maxAutoTurns: 5,
+    lastKnownLeafId: null,
+    assistantPromptHashes: [],
+    adoptedFromManual: false,
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  });
+  await post("/hooks/user-turn", {
+    sessionId: "main-1",
+    prompt: `${ASSISTANT_CALLBACK_MARKER} 收到托管 Worker 状态更新`,
+  });
+  const sendInCb = await (
+    await post("/tools/worker_send", { taskId: "cb-turn-task", message: "继续下一步" })
+  ).json();
+  const suppressedOnCb = monitor.shouldSuppressSessionNotification("main-1");
+  await post("/hooks/user-turn", {
+    sessionId: "main-1",
+    prompt: `${ASSISTANT_CALLBACK_MARKER} 第二次回调`,
+  });
+  await post("/tools/worker_send", { taskId: "cb-turn-task", message: "继续第三步" });
+  // 真实用户新一轮输入应清除中间编排抑制
+  await post("/hooks/user-turn", { sessionId: "main-1", prompt: "帮我看看进度" });
+  const notSuppressedOnRealUser = !monitor.shouldSuppressSessionNotification("main-1");
+  check(
+    "ControlServer /hooks/user-turn 在回调消息时不误清 callbackTurnActive，真实用户轮次正常解除抑制",
+    sendInCb.ok === true && suppressedOnCb === true && notSuppressedOnRealUser === true,
+    JSON.stringify({ sendInCb, suppressedOnCb, notSuppressedOnRealUser }),
+  );
+  settings = { ...settings, permissionMode: "ask" };
+
   const sseNoAuth = await fetch(`http://127.0.0.1:${info.port}/events?sessionId=main-1`);
   const sseCsrf = await fetch(`http://127.0.0.1:${info.port}/events?sessionId=main-1`, {
     headers: { Authorization: `Bearer ${info.token}`, Origin: "https://evil.example" },
