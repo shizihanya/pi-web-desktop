@@ -13,7 +13,7 @@
  */
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   ASSISTANT_CALLBACK_MARKER,
   DEFAULT_ASSISTANT_DISPLAY_NAME,
@@ -983,6 +983,278 @@ try {
     pcSvc.dispose();
   } finally {
     rmSync(compactDir, { recursive: true, force: true });
+  }
+}
+
+/* ------------------------- 7. 审阅修复回归：Cookie 401 回退 Basic、git -p、control 文件保护、审批清理与重启对账 ------------------------- */
+{
+  // 7a. 过期 Cookie 遇 401 时单次切换 Basic Auth 重试成功且后续跳过已失效 Cookie
+  const calls = [];
+  const client = new PiWebClient({
+    getBaseUrl: () => "http://127.0.0.1:30141",
+    getSessionCookie: async () => "stale-cookie",
+    getPassword: () => "pw-good",
+    fetchImpl: async (_url, init) => {
+      const headers = init?.headers ?? {};
+      calls.push(headers);
+      if (headers.Cookie) return Response.json({ error: "expired" }, { status: 401 });
+      if (headers.Authorization === `Basic ${Buffer.from("pi:pw-good", "utf8").toString("base64")}`) {
+        return Response.json({ runningSessionIds: [], awaitingInputSessionIds: [], subagentsActiveSessionIds: [] });
+      }
+      return Response.json({ error: "unauthorized" }, { status: 401 });
+    },
+  });
+  const r1 = await client.getRunningSnapshot();
+  const r2 = await client.getRunningSnapshot();
+  check(
+    "过期 Cookie 401 自动单次切换 Basic Auth 重试成功，后续请求直接跳过失效 Cookie",
+    r1.ok && r2.ok && !client.isAuthCircuitOpen() && calls.length === 3 &&
+      calls[0].Cookie === "pi_web_session=stale-cookie" &&
+      Boolean(calls[1].Authorization) && !calls[1].Cookie &&
+      Boolean(calls[2].Authorization) && !calls[2].Cookie,
+    JSON.stringify({ r1: r1.ok, r2: r2.ok, calls }),
+  );
+
+  // 7b. 过期 Cookie 401 + 错误密码 → 2 次请求后熔断；无密码 → 1 次请求即熔断
+  let badCalls = 0;
+  const badBasicClient = new PiWebClient({
+    getBaseUrl: () => "http://127.0.0.1:30141",
+    getSessionCookie: async () => "stale-cookie",
+    getPassword: () => "pw-wrong",
+    fetchImpl: async () => {
+      badCalls += 1;
+      return Response.json({ error: "unauthorized" }, { status: 401 });
+    },
+  });
+  const b1 = await badBasicClient.getRunningSnapshot();
+  const b2 = await badBasicClient.getRunningSnapshot();
+  check(
+    "过期 Cookie 401 且 Basic 密码错误时最多重试 1 次后熔断",
+    !b1.ok && b1.circuitOpen === true && !b2.ok && b2.circuitOpen === true && badCalls === 2,
+    `badCalls=${badCalls}`,
+  );
+
+  let noPwCalls = 0;
+  const noPwClient = new PiWebClient({
+    getBaseUrl: () => "http://127.0.0.1:30141",
+    getSessionCookie: async () => "stale-cookie",
+    getPassword: () => null,
+    fetchImpl: async () => {
+      noPwCalls += 1;
+      return Response.json({ error: "unauthorized" }, { status: 401 });
+    },
+  });
+  const n1 = await noPwClient.getRunningSnapshot();
+  check(
+    "过期 Cookie 401 且无密码时立即熔断不重试",
+    !n1.ok && n1.circuitOpen === true && noPwCalls === 1,
+    `noPwCalls=${noPwCalls}`,
+  );
+
+  // 7c. classifyShellCommandRisk: git -p 不可判 readonly；git -P / --no-pager 仍为 readonly；禁止免批读取 assistant-control.json / 通配符
+  check(
+    "classifyShellCommandRisk 区分 git -p 与 git -P/--no-pager 并拦截读取 assistant-control.json 与通配符",
+    classifyShellCommandRisk("git -p log").risk === "normal" &&
+      classifyShellCommandRisk("git -P log").risk === "readonly" &&
+      classifyShellCommandRisk("git --no-pager log").risk === "readonly" &&
+      classifyShellCommandRisk("cat assistant-control.json").risk === "normal" &&
+      classifyShellCommandRisk("Get-Content C:\\data\\assistant-control.json").risk === "normal" &&
+      classifyShellCommandRisk("Get-Content assistant-control.*").risk === "normal" &&
+      classifyShellCommandRisk("Get-Content assistant-control.j?on").risk === "normal",
+    JSON.stringify({
+      gp: classifyShellCommandRisk("git -p log"),
+      gP: classifyShellCommandRisk("git -P log"),
+      catCtrl: classifyShellCommandRisk("cat assistant-control.json"),
+      globCtrl: classifyShellCommandRisk("Get-Content assistant-control.*"),
+    }),
+  );
+
+  // 7d. evaluateToolCallGuard: 全模式 deny read/grep/write assistant-control.json 及 grep dataDir 根目录（不误伤 workspace）
+  const secDataDir = mkdtempSync(join(tmpdir(), "pi-web-desktop-sec-"));
+  try {
+    const ctrlFile = assistantControlFilePath(secDataDir);
+    const wsDir = assistantWorkspaceDir(secDataDir);
+    const deniedModes = ["auto", "smart", "ask"].every(
+      (mode) =>
+        evaluateToolCallGuard({
+          permissionMode: mode,
+          toolName: "read",
+          input: { path: ctrlFile },
+          workspaceDir: wsDir,
+          cwd: wsDir,
+          dataDir: secDataDir,
+        }).action === "deny" &&
+        evaluateToolCallGuard({
+          permissionMode: mode,
+          toolName: "grep",
+          input: { pattern: "Bearer", path: ctrlFile },
+          workspaceDir: wsDir,
+          cwd: wsDir,
+          dataDir: secDataDir,
+        }).action === "deny" &&
+        evaluateToolCallGuard({
+          permissionMode: mode,
+          toolName: "grep",
+          input: { pattern: "Bearer", path: secDataDir },
+          workspaceDir: wsDir,
+          cwd: wsDir,
+          dataDir: secDataDir,
+        }).action === "deny" &&
+        evaluateToolCallGuard({
+          permissionMode: mode,
+          toolName: "grep",
+          input: { pattern: "Bearer", path: dirname(secDataDir) },
+          workspaceDir: wsDir,
+          cwd: wsDir,
+          dataDir: secDataDir,
+        }).action === "deny" &&
+        evaluateToolCallGuard({
+          permissionMode: mode,
+          toolName: "bash",
+          input: { command: `cat "${ctrlFile}"` },
+          workspaceDir: wsDir,
+          cwd: wsDir,
+          dataDir: secDataDir,
+        }).action === "deny" &&
+        evaluateToolCallGuard({
+          permissionMode: mode,
+          toolName: "powershell",
+          input: { command: "Get-Content assistant-control.*" },
+          workspaceDir: wsDir,
+          cwd: wsDir,
+          dataDir: secDataDir,
+        }).action === "deny" &&
+        evaluateToolCallGuard({
+          permissionMode: mode,
+          toolName: "grep",
+          input: { pattern: "TODO", path: wsDir },
+          workspaceDir: wsDir,
+          cwd: wsDir,
+          dataDir: secDataDir,
+        }).action === "allow" &&
+        evaluateToolCallGuard({
+          permissionMode: mode,
+          toolName: "write",
+          input: { path: ctrlFile, content: "x" },
+          workspaceDir: wsDir,
+          cwd: wsDir,
+          dataDir: secDataDir,
+        }).action === "deny",
+    );
+    check("evaluateToolCallGuard 全模式禁止 read/grep(含祖先目录)/write/shell 访问 assistant-control.json", deniedModes);
+
+    // 7e. onSettingsChanged 切换 permissionMode 清空 approvals；onServerRestarted 重置熔断、bootReconciled 并触发 scheduler missed-fire 复查
+    let runningSnapshotCalls = 0;
+    const missedFiredIds = [];
+    const svcClient = new PiWebClient({
+      getBaseUrl: () => "http://127.0.0.1:30141",
+      fetchImpl: async (url, init) => {
+        const u = new URL(url);
+        const method = (init?.method || "GET").toUpperCase();
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (method === "POST" && u.pathname === "/api/cwd/validate") {
+          return Response.json({ success: true, cwd: body.cwd, projectRoot: body.cwd, projectKey: body.cwd });
+        }
+        if (method === "GET" && u.pathname === "/api/project-trust") {
+          return Response.json({ requiresTrust: true, trusted: true });
+        }
+        if (method === "POST" && u.pathname === "/api/agent/new") {
+          missedFiredIds.push(body.message);
+          return Response.json({ success: true, sessionId: `missed-s-${missedFiredIds.length}` });
+        }
+        if (method === "GET" && u.pathname === "/api/agent/running") {
+          runningSnapshotCalls += 1;
+          return Response.json({
+            runningSessionIds: [],
+            awaitingInputSessionIds: [],
+            completionNotificationSuppressedSessionIds: [],
+            subagentsActiveSessionIds: [],
+          });
+        }
+        if (method === "GET" && u.pathname.startsWith("/api/agent/missed-s-")) {
+          return Response.json({ running: false });
+        }
+        if (method === "POST" && u.pathname.startsWith("/api/agent/missed-s-") && body?.type === "get_last_assistant_text") {
+          return Response.json({ success: true, data: { text: "补跑完成" } });
+        }
+        return Response.json({});
+      },
+    });
+    let currentSettings = { ...DEFAULT_ASSISTANT_SETTINGS, enabled: true, permissionMode: "ask" };
+    const svc = new AssistantService({
+      dataDir: secDataDir,
+      client: svcClient,
+      getSettings: () => currentSettings,
+      env: {},
+      startScheduler: true,
+      schedulerPollIntervalMs: 15,
+    });
+    await svc.ensureReady();
+    // 放入一条运行中任务 + 一条已漏跑的 run-once 一次性任务，确认托管重启后均得到对账/补跑
+    svc.taskStore.upsert({
+      id: "recon-task-1",
+      title: "重启对账测试任务",
+      goal: "g",
+      sessionId: "recon-s1",
+      cwd: secDataDir,
+      groupKind: "general",
+      groupRoot: secDataDir,
+      status: "running",
+      autoTurns: 0,
+      maxAutoTurns: 5,
+      lastKnownLeafId: null,
+      assistantPromptHashes: [],
+      adoptedFromManual: false,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+    svc.scheduleStore.upsert({
+      id: "missed-after-restart",
+      name: "重启后复查漏跑",
+      kind: "once",
+      cron: "",
+      runAt: Date.now() - 5_000,
+      prompt: "run-after-restart",
+      enabled: true,
+      timeoutMs: 5_000,
+      missedPolicy: "run-once",
+    });
+    const issued = svc.controlServer.approvals.checkOrIssue({
+      sessionId: "s-mode",
+      toolName: "worker_create",
+      canonicalArgsHash: hashCanonicalArgs("worker_create", { title: "a" }),
+    });
+    const nextSettings = { ...currentSettings, permissionMode: "smart" };
+    currentSettings = nextSettings;
+    await svc.onSettingsChanged(nextSettings, { ...DEFAULT_ASSISTANT_SETTINGS, enabled: true, permissionMode: "ask" });
+    svc.controlServer.approvals.recordUserTurn("s-mode", "同意");
+    const afterSwitch = svc.controlServer.approvals.checkOrIssue({
+      sessionId: "s-mode",
+      toolName: "worker_create",
+      canonicalArgsHash: hashCanonicalArgs("worker_create", { title: "a" }),
+    });
+    check(
+      "切换 permissionMode 清空旧审批记录",
+      !issued.allowed && !afterSwitch.allowed && afterSwitch.sameTurnBlocked === false,
+      JSON.stringify({ issued, afterSwitch }),
+    );
+
+    const callsBeforeRestart = runningSnapshotCalls;
+    svc.onServerRestarted({ managed: true });
+    await svc.ensureReady();
+    await new Promise((r) => setTimeout(r, 150));
+    const afterMissed = svc.scheduleStore.get("missed-after-restart");
+    check(
+      "onServerRestarted({ managed: true }) 重置 bootReconciled 并通过 recheckMissed 补跑遗漏定时任务",
+      runningSnapshotCalls > callsBeforeRestart &&
+        missedFiredIds.includes("run-after-restart") &&
+        afterMissed?.lastStatus === "ok" &&
+        afterMissed?.enabled === false,
+      JSON.stringify({ callsBeforeRestart, runningSnapshotCalls, missedFiredIds, afterMissed }),
+    );
+    svc.dispose();
+  } finally {
+    rmSync(secDataDir, { recursive: true, force: true });
   }
 }
 

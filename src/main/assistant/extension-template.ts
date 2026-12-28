@@ -30,6 +30,8 @@ const CONTROL_FILE = ${controlFileJson};
 const WORKSPACE_DIR = ${workspaceDirJson};
 const MEMORY_CUSTOM_TYPE = "assistant-l1-memory";
 const WRITE_TOOLS = new Set(["write", "edit"]);
+const SHELL_TOOLS = new Set(["bash", "powershell"]);
+const CONTROL_FILE_SHELL_RE = /(?:^|[\s"'\\/])assistant-control(?:\.|[*?]|$)/i;
 const CUSTOM_TOOLS = new Set([
   "worker_create",
   "worker_open_tab",
@@ -100,8 +102,9 @@ async function callControl(
 }
 
 function isLexicalInsideDir(targetFull: string, baseFull: string): boolean {
-  const a = process.platform === "win32" ? baseFull.toLowerCase() : baseFull;
-  const b = process.platform === "win32" ? targetFull.toLowerCase() : targetFull;
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  const a = caseInsensitive ? baseFull.toLowerCase() : baseFull;
+  const b = caseInsensitive ? targetFull.toLowerCase() : targetFull;
   const rel = relative(a, b);
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
@@ -129,6 +132,25 @@ function isProtectedPiPath(targetPath: string, cwd?: string): boolean {
   const resolvedTarget = resolve(cwd ?? WORKSPACE_DIR, targetPath);
   if (isLexicalInsideDir(resolvedTarget, base)) return true;
   return isLexicalInsideDir(resolveRealOrLexical(resolvedTarget), resolveRealOrLexical(base));
+}
+
+function isProtectedControlPath(
+  targetPath: string,
+  cwd?: string,
+  matchAncestorDir = false,
+): boolean {
+  const base = resolve(CONTROL_FILE);
+  const resolvedTarget = resolve(cwd ?? WORKSPACE_DIR, targetPath);
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  const samePath = (a: string, b: string): boolean =>
+    caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
+  if (samePath(resolvedTarget, base)) return true;
+  if (matchAncestorDir && isLexicalInsideDir(base, resolvedTarget)) return true;
+  const realTarget = resolveRealOrLexical(resolvedTarget);
+  const realBase = resolveRealOrLexical(base);
+  if (samePath(realTarget, realBase)) return true;
+  if (matchAncestorDir && isLexicalInsideDir(realBase, realTarget)) return true;
+  return false;
 }
 
 function extractTargetPath(input: unknown): string | null {
@@ -181,12 +203,14 @@ function toolResult(text: string, details?: unknown) {
 }
 
 export default function assistantCoreExtension(pi: ExtensionAPI): void {
+  let sseGen = 0;
   let sseStopped = false;
   let sseAbort: AbortController | null = null;
   let sseRetryTimer: ReturnType<typeof setTimeout> | null = null;
   let sseSessionId = "";
 
   const stopCallbackStream = (): void => {
+    sseGen += 1;
     sseStopped = true;
     if (sseRetryTimer !== null) {
       clearTimeout(sseRetryTimer);
@@ -198,20 +222,21 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
     }
   };
 
-  const scheduleReconnect = (): void => {
-    if (sseStopped || sseRetryTimer !== null || !sseSessionId) return;
+  const scheduleReconnect = (gen: number): void => {
+    if (sseStopped || gen !== sseGen || sseRetryTimer !== null || !sseSessionId) return;
     sseRetryTimer = setTimeout(() => {
       sseRetryTimer = null;
-      void connectCallbackStream();
+      if (sseStopped || gen !== sseGen) return;
+      void connectCallbackStream(gen);
     }, 2_000);
     (sseRetryTimer as { unref?: () => void }).unref?.();
   };
 
-  const connectCallbackStream = async (): Promise<void> => {
-    if (sseStopped || !sseSessionId) return;
+  const connectCallbackStream = async (gen: number): Promise<void> => {
+    if (sseStopped || gen !== sseGen || !sseSessionId) return;
     const info = readControlInfo();
     if (!info) {
-      scheduleReconnect();
+      scheduleReconnect(gen);
       return;
     }
     const controller = new AbortController();
@@ -225,8 +250,9 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
           signal: controller.signal,
         },
       );
+      if (sseStopped || gen !== sseGen) return;
       if (!res.ok || !res.body) {
-        scheduleReconnect();
+        scheduleReconnect(gen);
         return;
       }
       const reader = res.body.getReader();
@@ -259,9 +285,9 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
         dataLines = [];
       };
 
-      while (!sseStopped && !controller.signal.aborted) {
+      while (!sseStopped && gen === sseGen && !controller.signal.aborted) {
         const chunk = await reader.read();
-        if (chunk.done) break;
+        if (chunk.done || gen !== sseGen) break;
         buffer += decoder.decode(chunk.value, { stream: true });
         let nl = buffer.indexOf("\\n");
         while (nl >= 0) {
@@ -281,7 +307,9 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
       // reconnect below
     } finally {
       if (sseAbort === controller) sseAbort = null;
-      scheduleReconnect();
+      if (!sseStopped && gen === sseGen) {
+        scheduleReconnect(gen);
+      }
     }
   };
 
@@ -289,7 +317,8 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
     stopCallbackStream();
     sseStopped = false;
     sseSessionId = getSessionId(ctx);
-    void connectCallbackStream();
+    const gen = sseGen;
+    void connectCallbackStream(gen);
   });
 
   pi.on("session_shutdown", () => {
@@ -371,8 +400,29 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
     }
   });
 
-  // 5. 全模式保护 .pi/** + ask 跨用户轮次硬护栏（不隐藏内置工具）
+  // 5. 全模式保护 .pi/** 与控制文件 + ask 跨用户轮次硬护栏（不隐藏内置工具）
   pi.on("tool_call", async (event, ctx) => {
+    if (SHELL_TOOLS.has(event.toolName)) {
+      const cmd =
+        event.input && typeof event.input === "object" && !Array.isArray(event.input)
+          ? String((event.input as Record<string, unknown>).command ?? "")
+          : "";
+      if (CONTROL_FILE_SHELL_RE.test(cmd)) {
+        return {
+          block: true,
+          reason: "禁止通过命令行访问或修改助手控制文件 assistant-control.json",
+        };
+      }
+    }
+    if (event.toolName === "read" || event.toolName === "grep" || WRITE_TOOLS.has(event.toolName)) {
+      const target = extractTargetPath(event.input);
+      if (target && isProtectedControlPath(target, ctx.cwd, event.toolName === "grep")) {
+        return {
+          block: true,
+          reason: "禁止直接读取或修改助手控制文件 assistant-control.json",
+        };
+      }
+    }
     if (WRITE_TOOLS.has(event.toolName)) {
       const target = extractTargetPath(event.input);
       if (target && isProtectedPiPath(target, ctx.cwd)) {

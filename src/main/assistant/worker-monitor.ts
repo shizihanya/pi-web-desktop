@@ -139,6 +139,7 @@ const DEFAULT_MICRO_BATCH_MS = 1_500;
 const DEFAULT_SHARED_MAX_AGE_MS = 2_000;
 const MAX_SUMMARY_CHARS = 1_500;
 const MAX_PROMPT_HASHES = 50;
+const MAX_CALLBACK_RETRIES = 3;
 
 function truncateSummary(text: string): string {
   const cleaned = text.trim();
@@ -211,6 +212,8 @@ export class WorkerMonitor {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private batchTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingCallbacks: WorkerCallbackEvent[] = [];
+  private readonly reviewedDuringFlush = new Set<string>();
+  private callbackRetryCount = 0;
   private polling = false;
   private flushing = false;
   private disposed = false;
@@ -236,6 +239,7 @@ export class WorkerMonitor {
       void this.pollOnce();
     }, this.pollIntervalMs);
     this.pollTimer.unref?.();
+    this.scheduleBatchFlush(this.microBatchMs);
   }
 
   stop(): void {
@@ -247,12 +251,14 @@ export class WorkerMonitor {
       clearTimeout(this.batchTimer);
       this.batchTimer = null;
     }
+    this.callbackRetryCount = 0;
   }
 
   dispose(): void {
     this.disposed = true;
     this.stop();
     this.pendingCallbacks = [];
+    this.callbackRetryCount = 0;
   }
 
   isPolling(): boolean {
@@ -266,6 +272,9 @@ export class WorkerMonitor {
   /** 若模型已在本轮主动读取了某已结束任务，移除其尚未 flush 的回调，避免重复汇报 */
   markTaskReviewed(taskId: string): void {
     if (!taskId) return;
+    if (this.flushing) {
+      this.reviewedDuringFlush.add(taskId);
+    }
     this.pendingCallbacks = this.pendingCallbacks.filter((ev) => ev.taskId !== taskId);
   }
 
@@ -831,6 +840,14 @@ export class WorkerMonitor {
     };
   }
 
+  private isStaleTaskSnapshot(
+    latest: ManagedWorkerTask | null,
+    snapshot: ManagedWorkerTask,
+  ): boolean {
+    if (!latest || isTerminalWorkerStatus(latest.status)) return true;
+    return latest.updatedAt !== snapshot.updatedAt || latest.autoTurns !== snapshot.autoTurns;
+  }
+
   /**
    * 基于 leafId + assistantPromptHashes 识别人工接管：
    *  - 若 leafId 未变 → 无新消息 → false；
@@ -872,8 +889,14 @@ export class WorkerMonitor {
     }
 
     if (detail.leafId && detail.leafId !== task.lastKnownLeafId) {
-      task.lastKnownLeafId = detail.leafId;
-      this.options.taskStore.update(task.id, { lastKnownLeafId: detail.leafId });
+      const latest = this.options.taskStore.get(task.id);
+      if (!this.isStaleTaskSnapshot(latest, task)) {
+        const updated = this.options.taskStore.update(task.id, { lastKnownLeafId: detail.leafId });
+        if (updated) {
+          task.lastKnownLeafId = updated.lastKnownLeafId;
+          task.updatedAt = updated.updatedAt;
+        }
+      }
     }
     return false;
   }
@@ -1012,7 +1035,7 @@ export class WorkerMonitor {
 
         const takeover = await this.detectHumanTakeover(task);
         const latestBeforeWrite = this.options.taskStore.get(task.id);
-        if (!latestBeforeWrite || isTerminalWorkerStatus(latestBeforeWrite.status)) {
+        if (this.isStaleTaskSnapshot(latestBeforeWrite, task)) {
           continue;
         }
         if (takeover) {
@@ -1047,7 +1070,7 @@ export class WorkerMonitor {
           return;
         }
         const latestAfterText = this.options.taskStore.get(task.id);
-        if (!latestAfterText || isTerminalWorkerStatus(latestAfterText.status)) {
+        if (this.isStaleTaskSnapshot(latestAfterText, task)) {
           continue;
         }
         const summary = textRes.ok && textRes.data ? truncateSummary(textRes.data) : undefined;
@@ -1060,6 +1083,10 @@ export class WorkerMonitor {
             this.options.onLog?.(
               `[assistant] 自动归档一次性 Worker 会话失败 ${task.sessionId}：${archRes.error ?? archRes.status}`,
             );
+          }
+          const latestAfterArchive = this.options.taskStore.get(task.id);
+          if (this.isStaleTaskSnapshot(latestAfterArchive, task)) {
+            continue;
           }
           const updated =
             this.options.taskStore.update(task.id, {
@@ -1143,14 +1170,18 @@ export class WorkerMonitor {
     this.options.onNotifyHighPriority?.(event);
   }
 
-  private enqueueCallback(event: WorkerCallbackEvent): void {
-    this.pendingCallbacks.push(event);
-    if (this.batchTimer !== null || this.disposed) return;
+  private scheduleBatchFlush(delayMs = this.microBatchMs): void {
+    if (this.batchTimer !== null || this.disposed || this.pendingCallbacks.length === 0) return;
     this.batchTimer = setTimeout(() => {
       this.batchTimer = null;
       void this.flushPendingCallbacks();
-    }, this.microBatchMs);
+    }, delayMs);
     this.batchTimer.unref?.();
+  }
+
+  private enqueueCallback(event: WorkerCallbackEvent): void {
+    this.pendingCallbacks.push(event);
+    this.scheduleBatchFlush(this.microBatchMs);
   }
 
   async flushPendingCallbacks(): Promise<boolean> {
@@ -1158,19 +1189,33 @@ export class WorkerMonitor {
     const mainSessionId = this.options.getMainSessionId();
     if (!mainSessionId) {
       this.pendingCallbacks = [];
+      this.callbackRetryCount = 0;
       return false;
     }
 
     this.flushing = true;
+    this.reviewedDuringFlush.clear();
+    let retryDelayMs: number | null = null;
     const batch = this.pendingCallbacks.splice(0);
     try {
       const message = formatCallbackMessage(batch, (id) => this.options.client.sessionUrl(id));
       this.callbackTurnActive = true;
       this.orchestratedInCallbackTurn = false;
-      const deliveredHidden = this.options.deliverHiddenCallback
-        ? await this.options.deliverHiddenCallback(mainSessionId, message)
-        : false;
+      let deliveredHidden = false;
+      if (this.options.deliverHiddenCallback) {
+        try {
+          deliveredHidden = Boolean(
+            await this.options.deliverHiddenCallback(mainSessionId, message),
+          );
+        } catch (error) {
+          this.options.onLog?.(
+            `[assistant] 无气泡回调投递异常，回退 promptSession：${error instanceof Error ? error.message : String(error)}`,
+          );
+          deliveredHidden = false;
+        }
+      }
       if (deliveredHidden) {
+        this.callbackRetryCount = 0;
         this.options.onRefreshMainTab?.(mainSessionId);
         return true;
       }
@@ -1180,13 +1225,33 @@ export class WorkerMonitor {
         this.options.onLog?.(
           `[assistant] 回调投递主会话失败：${res.error ?? res.status}`,
         );
-        if (res.circuitOpen) this.stop();
+        if (res.circuitOpen) {
+          this.stop();
+          return false;
+        }
+        const remaining = batch.filter((ev) => !this.reviewedDuringFlush.has(ev.taskId));
+        if (res.status !== 404 && remaining.length > 0 && this.callbackRetryCount < MAX_CALLBACK_RETRIES) {
+          this.callbackRetryCount += 1;
+          this.pendingCallbacks.unshift(...remaining);
+          retryDelayMs = this.microBatchMs * this.callbackRetryCount;
+        } else {
+          this.callbackRetryCount = 0;
+        }
         return false;
       }
+      this.callbackRetryCount = 0;
       this.options.onRefreshMainTab?.(mainSessionId);
       return true;
     } finally {
+      this.reviewedDuringFlush.clear();
       this.flushing = false;
+      if (
+        !this.disposed &&
+        this.pendingCallbacks.length > 0 &&
+        !this.options.client.isAuthCircuitOpen()
+      ) {
+        this.scheduleBatchFlush(retryDelayMs ?? this.microBatchMs);
+      }
     }
   }
 

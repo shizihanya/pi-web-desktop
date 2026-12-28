@@ -6,8 +6,8 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import {
   DEFAULT_ASSISTANT_STATE,
   DEFAULT_SCHEDULE_TIMEOUT_MS,
@@ -27,11 +27,18 @@ import {
   type WorkerGroupKind,
 } from "./types.ts";
 
-export function writeJsonAtomic(filePath: string, data: unknown): void {
+export function writeTextAtomic(
+  filePath: string,
+  content: string,
+  options?: { mode?: number },
+): void {
   mkdirSync(dirname(filePath), { recursive: true });
-  const payload = `${JSON.stringify(data, null, 2)}\n`;
   const temp = `${filePath}.${process.pid}.${randomUUID().slice(0, 6)}.tmp`;
-  writeFileSync(temp, payload, "utf8");
+  const writeOpts: { encoding: "utf8"; mode?: number } = { encoding: "utf8" };
+  if (options?.mode !== undefined) {
+    writeOpts.mode = options.mode;
+  }
+  writeFileSync(temp, content, writeOpts);
   try {
     renameSync(temp, filePath);
   } catch (error) {
@@ -45,15 +52,23 @@ export function writeJsonAtomic(filePath: string, data: unknown): void {
     }
     if (code === "EPERM" || code === "EACCES" || code === "EBUSY") {
       try {
-        writeFileSync(filePath, payload, "utf8");
+        writeFileSync(filePath, content, writeOpts);
         return;
       } catch {
-        // 目标仍被独占锁住时保留旧文件，不炸崩主进程
+        // 目标仍被独占锁住时保留旧文件，避免抛异常中断主进程
         return;
       }
     }
     throw error;
   }
+}
+
+export function writeJsonAtomic(
+  filePath: string,
+  data: unknown,
+  options?: { mode?: number },
+): void {
+  writeTextAtomic(filePath, `${JSON.stringify(data, null, 2)}\n`, options);
 }
 
 function normalizeAssistantState(raw: unknown): AssistantState {
@@ -273,7 +288,7 @@ export class AssistantTaskStore {
       ...patch,
       id: list[idx].id,
       createdAt: list[idx].createdAt,
-      updatedAt: patch.updatedAt ?? Date.now(),
+      updatedAt: patch.updatedAt ?? Math.max(Date.now(), list[idx].updatedAt + 1),
     };
     list[idx] = updated;
     this.save(list);
@@ -410,7 +425,7 @@ export class AssistantScheduleStore {
 
 export function writeAssistantControlFile(dataDir: string, info: AssistantControlInfo): string {
   const filePath = assistantControlFilePath(dataDir);
-  writeJsonAtomic(filePath, info);
+  writeJsonAtomic(filePath, info, { mode: 0o600 });
   return filePath;
 }
 
@@ -440,7 +455,19 @@ export function readAssistantControlFile(dataDir: string): AssistantControlInfo 
 
 export function removeAssistantControlFile(dataDir: string): void {
   const filePath = assistantControlFilePath(dataDir);
-  for (const target of [filePath, `${filePath}.tmp`]) {
+  const name = basename(filePath);
+  const targets = [filePath, `${filePath}.tmp`];
+  try {
+    const prefix = `${name}.${process.pid}.`;
+    for (const entry of readdirSync(dirname(filePath))) {
+      if (entry.startsWith(prefix) && entry.endsWith(".tmp")) {
+        targets.push(join(dirname(filePath), entry));
+      }
+    }
+  } catch {
+    // 目录不存在或不可读时忽略
+  }
+  for (const target of targets) {
     try {
       unlinkSync(target);
     } catch {

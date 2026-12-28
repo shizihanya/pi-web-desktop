@@ -10,14 +10,17 @@
  */
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import {
   AssistantScheduleStore,
   AssistantStateStore,
   AssistantTaskStore,
   readAssistantControlFile,
+  removeAssistantControlFile,
 } from "../src/main/assistant/stores.ts";
 import { ControlServer } from "../src/main/assistant/control-server.ts";
+import { buildAssistantExtensionSource } from "../src/main/assistant/extension-template.ts";
 import { PiWebClient } from "../src/main/assistant/pi-web-client.ts";
 import { WorkerMonitor } from "../src/main/assistant/worker-monitor.ts";
 import {
@@ -295,13 +298,18 @@ try {
     dailyText,
   );
 
-  // schedule_* 工具 CRUD
+  // schedule_* 工具 CRUD（含本地时区可读时间戳格式）
   const sUpsert = await (await post("/tools/schedule_upsert", { id: "s1", name: "早报", cron: "0 9 * * *", prompt: "生成早报" })).json();
   const sList = await (await post("/tools/schedule_list", {})).json();
   const sDel = await (await post("/tools/schedule_delete", { id: "s1" })).json();
   check(
-    "schedule_upsert / schedule_list / schedule_delete 正常协作",
-    sUpsert.ok && sList.text.includes("早报") && sDel.ok,
+    "schedule_upsert / schedule_list / schedule_delete 正常协作且输出本地时区时间",
+    sUpsert.ok &&
+      /UTC[+-]\d{2}:\d{2}/.test(sUpsert.text) &&
+      sList.text.includes("早报") &&
+      /UTC[+-]\d{2}:\d{2}/.test(sList.text) &&
+      sDel.ok,
+    JSON.stringify({ upsertText: sUpsert.text, listText: sList.text }),
   );
 
   // GET /events SSE 无气泡回调通道（401 / 403 / 推送 / stop 立即释放）
@@ -382,10 +390,96 @@ try {
     JSON.stringify({ s1: sseNoAuth.status, s2: sseCsrf.status, pushed, frameText }),
   );
 
-  // stop() 清理 assistant-control.json（即使曾连过 SSE 也能立即结束）
+  // 生成的扩展 SSE 代际号回归：连续 4 次 session_start 后即使超过 2s 重连间隔也仅保留 1 条连接、收到 1 次回调
+  const extSource = buildAssistantExtensionSource({
+    controlFilePath: controlPath,
+    workspaceDir: assistantWorkspaceDir(tempRoot),
+  });
+  const runnableExtSource = extSource
+    .replace('import { Type } from "typebox";', 'const Type = new Proxy({}, { get: () => () => ({}) });')
+    .replace('import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";', "");
+  const extFile = join(tempRoot, "ext-sse-check.ts");
+  writeFileSync(extFile, runnableExtSource, "utf8");
+  const { default: assistantCoreExtension } = await import(pathToFileURL(extFile).href);
+  const handlers = new Map();
+  const sentMessages = [];
+  assistantCoreExtension({
+    on: (name, fn) => handlers.set(name, fn),
+    registerTool: () => {},
+    sendMessage: (msg, opts) => sentMessages.push({ msg, opts }),
+  });
+  const onStart = handlers.get("session_start");
+  const onShutdown = handlers.get("session_shutdown");
+  const ctx = { sessionManager: { getSessionId: () => "sse-gen-session" } };
+  for (let i = 0; i < 4; i += 1) {
+    onStart({}, ctx);
+  }
+  await new Promise((r) => setTimeout(r, 100));
+  control.pushSessionCallback("sse-gen-session", "first-push");
+  await new Promise((r) => setTimeout(r, 2_200));
+  control.pushSessionCallback("sse-gen-session", "second-push");
+  await new Promise((r) => setTimeout(r, 100));
+  onShutdown?.();
+  check(
+    "扩展 SSE 代际号防止多次 session_start 后重连累积重复投递",
+    sentMessages.length === 2 &&
+      sentMessages[0].msg.content === "first-push" &&
+      sentMessages[1].msg.content === "second-push",
+    JSON.stringify(sentMessages),
+  );
+
+  // 验证生成模板的本地 tool_call 兜底拦截 read/grep/write 控制文件及 grep 数据根目录
+  const onToolCall = handlers.get("tool_call");
+  const wsDir = assistantWorkspaceDir(tempRoot);
+  const blockReadCtrl = await onToolCall({ toolName: "read", input: { path: controlPath } }, { cwd: wsDir });
+  const blockGrepCtrl = await onToolCall({ toolName: "grep", input: { pattern: "Bearer", path: controlPath } }, { cwd: wsDir });
+  const blockGrepRoot = await onToolCall({ toolName: "grep", input: { pattern: "Bearer", path: tempRoot } }, { cwd: wsDir });
+  const blockGrepAncestor = await onToolCall({ toolName: "grep", input: { pattern: "Bearer", path: dirname(tempRoot) } }, { cwd: wsDir });
+  const blockBashCtrl = await onToolCall({ toolName: "bash", input: { command: `cat "${controlPath}"` } }, { cwd: wsDir });
+  const blockPsCtrl = await onToolCall({ toolName: "powershell", input: { command: "Get-Content assistant-control.*" } }, { cwd: wsDir });
+  const blockWriteCtrl = await onToolCall({ toolName: "write", input: { path: controlPath, content: "x" } }, { cwd: wsDir });
+  const allowGrepWs = await onToolCall({ toolName: "grep", input: { pattern: "TODO", path: wsDir } }, { cwd: wsDir });
+  check(
+    "生成扩展模板本地 tool_call 兜底拦截 read/grep(含祖先目录)/write/shell 控制文件",
+    blockReadCtrl?.block === true &&
+      blockGrepCtrl?.block === true &&
+      blockGrepRoot?.block === true &&
+      blockGrepAncestor?.block === true &&
+      blockBashCtrl?.block === true &&
+      blockPsCtrl?.block === true &&
+      blockWriteCtrl?.block === true &&
+      !allowGrepWs?.block,
+    JSON.stringify({ blockReadCtrl, blockGrepCtrl, blockGrepRoot, blockGrepAncestor, blockBashCtrl, blockPsCtrl, blockWriteCtrl, allowGrepWs }),
+  );
+
+  // stop() 清空 approvals 并清理 assistant-control.json（仅清当前 PID 随机 .tmp，不误删他进程）
+  control.approvals.checkOrIssue({
+    sessionId: "stop-clear",
+    toolName: "worker_create",
+    canonicalArgsHash: "hash-stop-clear",
+  });
+  const ownRandomTmp = `${controlPath}.${process.pid}.abcdef.tmp`;
+  const otherPidTmp = `${controlPath}.${process.pid + 1}.xyz789.tmp`;
+  writeFileSync(ownRandomTmp, "{}", "utf8");
+  writeFileSync(otherPidTmp, "{}", "utf8");
   await control.stop();
+  control.approvals.recordUserTurn("stop-clear", "next turn");
+  const afterStopApproval = control.approvals.checkOrIssue({
+    sessionId: "stop-clear",
+    toolName: "worker_create",
+    canonicalArgsHash: "hash-stop-clear",
+  });
+  removeAssistantControlFile(tempRoot);
   monitor.dispose();
-  check("ControlServer.stop() 后立即删除 assistant-control.json", !existsSync(controlPath));
+  check(
+    "ControlServer.stop() 清空审批记录并仅清理本进程随机临时文件",
+    !existsSync(controlPath) &&
+      !existsSync(ownRandomTmp) &&
+      existsSync(otherPidTmp) &&
+      !afterStopApproval.allowed &&
+      afterStopApproval.sameTurnBlocked === false,
+    JSON.stringify({ existsCtrl: existsSync(controlPath), existsOwnTmp: existsSync(ownRandomTmp), existsOtherTmp: existsSync(otherPidTmp), afterStopApproval }),
+  );
 } finally {
   rmSync(tempRoot, { recursive: true, force: true });
 }

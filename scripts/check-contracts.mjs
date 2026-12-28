@@ -393,6 +393,7 @@ const FEATURES = [
           "SCHEDULE_NO_ALERT_MARKER",
           "resolveWorkerDirectory",
           "buildQuitConfirmPrompt",
+          "isProtectedControlPath",
         ],
       },
       {
@@ -428,6 +429,7 @@ const FEATURES = [
           "tool_call",
           "registerTool",
           "worker_complete",
+          "sseGen",
         ],
       },
       {

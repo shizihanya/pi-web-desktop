@@ -11,8 +11,8 @@
  * 本模块不 import electron，可被回归脚本使用临时目录 + mock PiWebClient 直接验证。
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { SidebarScope } from "../../shared/types.ts";
 import type { CompatVerdict } from "../tabs/compat.ts";
 import { normalizeFolderPath } from "../tabs/sidebar-scope-model.ts";
@@ -25,7 +25,12 @@ import {
   previewScheduleTrigger,
   type ScheduleNotificationEvent,
 } from "./scheduler.ts";
-import { AssistantScheduleStore, AssistantStateStore, AssistantTaskStore } from "./stores.ts";
+import {
+  AssistantScheduleStore,
+  AssistantStateStore,
+  AssistantTaskStore,
+  writeTextAtomic,
+} from "./stores.ts";
 import {
   assistantControlFilePath,
   assistantTasksGeneralDir,
@@ -97,10 +102,7 @@ function writeTextIfChanged(filePath: string, content: string): boolean {
       // 读取失败则覆盖写
     }
   }
-  mkdirSync(dirname(filePath), { recursive: true });
-  const temp = `${filePath}.tmp`;
-  writeFileSync(temp, content, "utf8");
-  renameSync(temp, filePath);
+  writeTextAtomic(filePath, content);
   return true;
 }
 
@@ -389,6 +391,16 @@ export class AssistantService {
     return this.ensureReady();
   }
 
+  onServerRestarted(options: { managed: boolean }): void {
+    this.options.client.resetAuthCircuit();
+    if (options.managed) {
+      this.bootReconciled = false;
+      if (this.scheduler.isStarted()) {
+        this.scheduler.recheckMissed();
+      }
+    }
+  }
+
   async onSettingsChanged(
     next: AssistantSettings,
     prev: AssistantSettings,
@@ -428,6 +440,9 @@ export class AssistantService {
       }
 
       // 保持启用：同步磁盘资源并按需热重载到存活主对话
+      if (next.permissionMode !== prev.permissionMode) {
+        this.controlServer.approvals.clearAll();
+      }
       const files = this.syncWorkspaceFiles(next);
       const nameChanged = next.displayName !== prev.displayName;
       const modelChanged = !sameAssistantModel(next.model, prev.model);

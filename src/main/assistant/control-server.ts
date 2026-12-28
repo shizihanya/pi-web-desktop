@@ -16,9 +16,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
-  renameSync,
   statSync,
-  writeFileSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { dirname, join, relative, resolve } from "node:path";
@@ -26,6 +24,7 @@ import type { PiWebClient } from "./pi-web-client.ts";
 import {
   removeAssistantControlFile,
   writeAssistantControlFile,
+  writeTextAtomic,
   type AssistantScheduleStore,
   type AssistantTaskStore,
 } from "./stores.ts";
@@ -76,11 +75,21 @@ export interface ControlServerOptions {
   approvalTtlMs?: number;
 }
 
-function writeTextAtomic(filePath: string, content: string): void {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const temp = `${filePath}.tmp`;
-  writeFileSync(temp, content, "utf8");
-  renameSync(temp, filePath);
+function formatLocalTimestamp(ts: number): string {
+  if (!Number.isFinite(ts)) return "—";
+  const date = new Date(ts);
+  const y = String(date.getFullYear());
+  const mo = String(date.getMonth() + 1).padStart(2, "0");
+  const d = String(date.getDate()).padStart(2, "0");
+  const h = String(date.getHours()).padStart(2, "0");
+  const mi = String(date.getMinutes()).padStart(2, "0");
+  const s = String(date.getSeconds()).padStart(2, "0");
+  const offsetMin = -date.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const abs = Math.abs(offsetMin);
+  const oh = String(Math.floor(abs / 60)).padStart(2, "0");
+  const om = String(abs % 60).padStart(2, "0");
+  return `${y}-${mo}-${d} ${h}:${mi}:${s} (UTC${sign}${oh}:${om})`;
 }
 
 function formatDateIso(date = new Date()): string {
@@ -309,10 +318,12 @@ export class ControlServer {
     this.server = null;
     this.info = null;
     removeAssistantControlFile(this.options.dataDir);
-    if (!server) return;
-    await new Promise<void>((resolveClose) => {
-      server.close(() => resolveClose());
-    });
+    if (server) {
+      await new Promise<void>((resolveClose) => {
+        server.close(() => resolveClose());
+      });
+    }
+    this.approvals.clearAll();
   }
 
   /** 同步清理控制发现文件（用于退出 / dispose 兜底） */
@@ -435,6 +446,7 @@ export class ControlServer {
           input,
           workspaceDir: this.options.workspaceDir,
           cwd,
+          dataDir: this.options.dataDir,
         });
 
         if (decision.action === "allow") {
@@ -857,10 +869,10 @@ export class ControlServer {
           .map((s) => {
             const triggerDesc =
               s.kind === "once"
-                ? `once="${s.runAt ? new Date(s.runAt).toISOString() : "—"}"`
+                ? `once="${s.runAt ? formatLocalTimestamp(s.runAt) : "—"}"`
                 : `cron="${s.cron}"`;
             const notifyDesc = s.notifyOn === "alert-only" ? ", notifyOn=alert-only" : "";
-            return `- [${s.enabled ? "启用" : "停用"}] ${s.name} (id=${s.id}, ${triggerDesc}${notifyDesc}, missed=${s.missedPolicy}, last=${s.lastStatus ?? "—"}, next=${s.nextRunAt ? new Date(s.nextRunAt).toISOString() : "—"})`;
+            return `- [${s.enabled ? "启用" : "停用"}] ${s.name} (id=${s.id}, ${triggerDesc}${notifyDesc}, missed=${s.missedPolicy}, last=${s.lastStatus ?? "—"}, next=${s.nextRunAt ? formatLocalTimestamp(s.nextRunAt) : "—"})`;
           })
           .join("\n");
         return { ok: true, text, details: { schedules: list } };
@@ -916,11 +928,11 @@ export class ControlServer {
         this.options.onScheduleChanged?.();
         const triggerInfo =
           saved.kind === "once"
-            ? `kind=once, runAt=${saved.runAt ? new Date(saved.runAt).toISOString() : "—"}`
+            ? `kind=once, runAt=${saved.runAt ? formatLocalTimestamp(saved.runAt) : "—"}`
             : `cron="${saved.cron}"`;
         return {
           ok: true,
-          text: `已保存定时任务：${saved.name} (id=${saved.id}, ${triggerInfo}${saved.notifyOn === "alert-only" ? ", notifyOn=alert-only" : ""}${saved.nextRunAt ? `, next=${new Date(saved.nextRunAt).toISOString()}` : ""})`,
+          text: `已保存定时任务：${saved.name} (id=${saved.id}, ${triggerInfo}${saved.notifyOn === "alert-only" ? ", notifyOn=alert-only" : ""}${saved.nextRunAt ? `, next=${formatLocalTimestamp(saved.nextRunAt)}` : ""})`,
           details: saved,
         };
       }

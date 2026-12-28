@@ -81,6 +81,7 @@ export const CONTROLLED_CUSTOM_TOOLS = new Set([
 
 export const BUILTIN_SHELL_TOOLS = new Set(["bash", "powershell"]);
 export const BUILTIN_WRITE_TOOLS = new Set(["write", "edit"]);
+const CONTROL_FILE_SHELL_RE = /(?:^|[\s"'\\/])assistant-control(?:\.|[*?]|$)/i;
 
 export type WorkerGroupKind = "repo" | "general" | "task-group";
 
@@ -362,6 +363,32 @@ export function isAssistantMemoryPath(targetPath: string, workspaceDir: string, 
   });
 }
 
+export function isProtectedControlPath(
+  targetPath: string,
+  appDataDir: string,
+  cwd?: string,
+  options?: { matchParentDir?: boolean; matchAncestorDir?: boolean },
+): boolean {
+  if (!targetPath || !appDataDir) return false;
+  const controlPath = resolve(assistantControlFilePath(appDataDir));
+  const resolvedTarget = resolve(cwd ?? appDataDir, targetPath);
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  const samePath = (a: string, b: string): boolean =>
+    caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b;
+  const checkAncestor = options?.matchAncestorDir === true || options?.matchParentDir === true;
+  if (samePath(resolvedTarget, controlPath)) return true;
+  if (checkAncestor && isLexicalInsideDir(controlPath, resolvedTarget, caseInsensitive)) {
+    return true;
+  }
+  const realTarget = resolveRealOrLexicalPath(resolvedTarget);
+  const realControl = resolveRealOrLexicalPath(controlPath);
+  if (samePath(realTarget, realControl)) return true;
+  if (checkAncestor && isLexicalInsideDir(realControl, realTarget, caseInsensitive)) {
+    return true;
+  }
+  return false;
+}
+
 export function extractToolTargetPath(input: unknown): string | null {
   if (!input || typeof input !== "object" || Array.isArray(input)) return null;
   const rec = input as Record<string, unknown>;
@@ -448,18 +475,15 @@ const GIT_DISCARD_RE = new RegExp(
 const GIT_BRANCH_RE = new RegExp(`${GIT_CMD_PREFIX_RE.source}branch\\b`, "i");
 const GIT_STASH_DROP_RE = new RegExp(`${GIT_CMD_PREFIX_RE.source}stash\\s+(?:drop|clear)\\b`, "i");
 const GIT_READONLY_PREFIX_RE =
-  /^git(?:\s+(?:-C\s+(?:"[^"]*"|'[^']*'|[^\s]+)|--no-pager|-P))*\s+/i;
+  /^[Gg][Ii][Tt](?:\s+(?:-C\s+(?:"[^"]*"|'[^']*'|[^\s]+)|--no-pager|-P))*\s+/;
 const GIT_READONLY_INSPECT_RE = new RegExp(
   `${GIT_READONLY_PREFIX_RE.source}(?:status|log|diff|show|rev-parse|shortlog|describe|ls-files|ls-tree)\\b`,
-  "i",
 );
 const GIT_READONLY_REMOTE_RE = new RegExp(
   `${GIT_READONLY_PREFIX_RE.source}remote(?:\\s+-v|\\s+show(?:\\s+[^\\s]+)?)?$`,
-  "i",
 );
 const GIT_READONLY_BRANCH_RE = new RegExp(
   `${GIT_READONLY_PREFIX_RE.source}branch(?:\\s+(?:-a|-r|--all|--remotes|--list|-v|-vv|--show-current))*$`,
-  "i",
 );
 
 /**
@@ -571,6 +595,9 @@ export function classifyShellCommandRisk(rawCommand: string): ShellCommandRisk {
   if (SHELL_READONLY_FORBIDDEN_RE.test(cmd) || SHELL_DANGEROUS_INVOKE_RE.test(cmd)) {
     return { risk: "normal" };
   }
+  if (CONTROL_FILE_SHELL_RE.test(cmd)) {
+    return { risk: "normal" };
+  }
 
   if (
     GIT_READONLY_INSPECT_RE.test(cmd) &&
@@ -623,8 +650,43 @@ export function evaluateToolCallGuard(params: {
   input: unknown;
   workspaceDir: string;
   cwd?: string;
+  dataDir?: string;
 }): ToolGuardDecision {
-  const { permissionMode, toolName, input, workspaceDir, cwd } = params;
+  const { permissionMode, toolName, input, workspaceDir, cwd, dataDir } = params;
+
+  const shellCommand = BUILTIN_SHELL_TOOLS.has(toolName)
+    ? input && typeof input === "object" && !Array.isArray(input)
+      ? String((input as Record<string, unknown>).command ?? "")
+      : ""
+    : "";
+
+  // 全模式硬护栏：禁止模型直接 read/grep/write/edit 或通过 shell 访问 <dataDir>/assistant-control.json
+  if (
+    BUILTIN_SHELL_TOOLS.has(toolName) &&
+    CONTROL_FILE_SHELL_RE.test(shellCommand)
+  ) {
+    return {
+      action: "deny",
+      reason: "禁止通过命令行访问或修改助手控制文件 assistant-control.json",
+    };
+  }
+  if (
+    dataDir &&
+    (toolName === "read" || toolName === "grep" || BUILTIN_WRITE_TOOLS.has(toolName))
+  ) {
+    const targetPath = extractToolTargetPath(input);
+    if (
+      targetPath &&
+      isProtectedControlPath(targetPath, dataDir, cwd ?? workspaceDir, {
+        matchAncestorDir: toolName === "grep",
+      })
+    ) {
+      return {
+        action: "deny",
+        reason: "禁止直接读取或修改助手控制文件 assistant-control.json",
+      };
+    }
+  }
 
   // 全模式硬护栏：禁止模型直接 write/edit <assistant-workspace>/.pi/**
   if (BUILTIN_WRITE_TOOLS.has(toolName)) {
@@ -640,12 +702,6 @@ export function evaluateToolCallGuard(params: {
   if (permissionMode === "auto") {
     return { action: "allow" };
   }
-
-  const shellCommand = BUILTIN_SHELL_TOOLS.has(toolName)
-    ? input && typeof input === "object" && !Array.isArray(input)
-      ? String((input as Record<string, unknown>).command ?? "")
-      : ""
-    : "";
 
   if (permissionMode === "smart") {
     if (BUILTIN_SHELL_TOOLS.has(toolName)) {

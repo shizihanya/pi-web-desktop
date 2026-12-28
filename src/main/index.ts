@@ -306,10 +306,13 @@ async function boot(): Promise<void> {
     if (state.phase === "ready" && state.url) {
       if (lastReadyUrl && state.url !== lastReadyUrl) {
         manager?.log(`[ui] 服务地址变化 ${lastReadyUrl} → ${state.url}，重建窗口`);
-        piWebClient?.resetAuthCircuit();
+        if (assistantService) assistantService.onServerRestarted({ managed: state.managed });
+        else piWebClient?.resetAuthCircuit();
         void showMainWindow(state.url);
       } else if (lastReadyUrl === state.url) {
         // 服务断过又恢复了（例如外部实例被关、我们接管重拉）：把页签刷一遍
+        if (assistantService) assistantService.onServerRestarted({ managed: state.managed });
+        else piWebClient?.resetAuthCircuit();
         tabs?.reloadAll();
         if (assistantService?.isEffectivelyEnabled()) {
           void assistantService.ensureReady().then(() => syncAssistantToTabs());

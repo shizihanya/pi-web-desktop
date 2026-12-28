@@ -23,6 +23,7 @@ import {
   DEFAULT_ASSISTANT_SETTINGS,
   assistantTasksGeneralDir,
   assistantTasksRootDir,
+  hashPromptText,
 } from "../src/main/assistant/types.ts";
 
 let failed = 0;
@@ -631,6 +632,439 @@ try {
         uiStateCalls.some((c) => c.archived === true && c.ids.includes(normalTask.task.sessionId)),
       JSON.stringify(completedRes),
     );
+  }
+
+  /* ------------------------- 10. 审阅修复回归：回调重排/失败重试/异常回退与 pollOnce TOCTOU ------------------------- */
+  {
+    // 10a. flushing 期间入队的新事件在首轮 finally 后继续调度送出；deliverHiddenCallback 抛错回退 promptSession；503 自动 requeue 重试
+    const deliveredPrompts = [];
+    let hiddenCalls = 0;
+    let promptAttempts = 0;
+    let releaseFirstFlush;
+    const firstFlushStarted = new Promise((resolve) => {
+      releaseFirstFlush = resolve;
+    });
+    let allowFirstFinish;
+    const firstFlushGate = new Promise((resolve) => {
+      allowFirstFinish = resolve;
+    });
+
+    const retryClient = new PiWebClient({
+      getBaseUrl: () => "http://127.0.0.1:30141",
+      fetchImpl: async (url, init) => {
+        const u = new URL(url);
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (u.pathname === "/api/agent/main-retry" && body?.type === "prompt") {
+          promptAttempts += 1;
+          if (promptAttempts === 1) {
+            return Response.json({ error: "temporary unavailable" }, { status: 503 });
+          }
+          deliveredPrompts.push(body.message);
+          return Response.json({ success: true });
+        }
+        return Response.json({});
+      },
+    });
+    const retryStore = new AssistantTaskStore(join(tempRoot, "retry-store"));
+    const retryMon = new WorkerMonitor({
+      client: retryClient,
+      taskStore: retryStore,
+      dataDir: tempRoot,
+      getSettings: () => ({ ...settings, workerNotifyMode: "alerts-only" }),
+      getMainSessionId: () => "main-retry",
+      deliverHiddenCallback: async (_sid, msg) => {
+        hiddenCalls += 1;
+        if (hiddenCalls === 1) {
+          releaseFirstFlush();
+          await firstFlushGate;
+          throw new Error("sse push boom");
+        }
+        deliveredPrompts.push(msg);
+        return true;
+      },
+      microBatchMs: 20,
+      pollIntervalMs: 10_000,
+    });
+    retryMon.enqueueCallback({
+      taskId: "cb-1",
+      title: "首条回调",
+      sessionId: "s-cb-1",
+      kind: "turn_completed",
+      autoTurns: 0,
+      maxAutoTurns: 5,
+    });
+    const flushPromise = retryMon.flushPendingCallbacks();
+    await firstFlushStarted;
+    // 首轮 flushing 进行中入队第二条回调，并等待其 batchTimer 提前触发撞上 flushing=true
+    retryMon.enqueueCallback({
+      taskId: "cb-2",
+      title: "并发入队回调",
+      sessionId: "s-cb-2",
+      kind: "turn_completed",
+      autoTurns: 0,
+      maxAutoTurns: 5,
+    });
+    await new Promise((r) => setTimeout(r, 40));
+    allowFirstFinish();
+    const firstResult = await flushPromise;
+    await new Promise((r) => setTimeout(r, 150));
+    check(
+      "deliverHiddenCallback 抛错回退 promptSession，503 自动 requeue 重试且 flushing 期间新入队回调不滞留",
+      firstResult === false &&
+        hiddenCalls === 2 &&
+        promptAttempts === 1 &&
+        deliveredPrompts.length === 1 &&
+        deliveredPrompts[0].includes("首条回调") &&
+        deliveredPrompts[0].includes("并发入队回调") &&
+        retryMon.pendingCallbackCount() === 0,
+      JSON.stringify({ firstResult, hiddenCalls, promptAttempts, deliveredPrompts, pending: retryMon.pendingCallbackCount() }),
+    );
+    retryMon.dispose();
+
+    // 10b. pollOnce 中途被 sendToWorker 推进新一轮（updatedAt / autoTurns 变更）时不覆盖为 review_pending
+    let textRequested;
+    const textGate = new Promise((resolve) => {
+      textRequested = resolve;
+    });
+    let releaseText;
+    const textResponseGate = new Promise((resolve) => {
+      releaseText = resolve;
+    });
+    const toctouStore = new AssistantTaskStore(join(tempRoot, "toctou-store"));
+    const baseTs = Date.now() - 500;
+    toctouStore.save([
+      {
+        id: "toctou-1",
+        title: "并发续推测试",
+        goal: "g",
+        sessionId: "s-toctou-1",
+        cwd: tempRoot,
+        groupKind: "general",
+        groupRoot: tempRoot,
+        status: "running",
+        autoTurns: 0,
+        maxAutoTurns: 5,
+        lastKnownLeafId: "leaf-1",
+        assistantPromptHashes: [],
+        adoptedFromManual: false,
+        createdAt: baseTs,
+        updatedAt: baseTs,
+      },
+    ]);
+    const toctouClient = new PiWebClient({
+      getBaseUrl: () => "http://127.0.0.1:30141",
+      fetchImpl: async (url, init) => {
+        const u = new URL(url);
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (u.pathname === "/api/agent/running") {
+          return Response.json({
+            runningSessionIds: [],
+            awaitingInputSessionIds: [],
+            completionNotificationSuppressedSessionIds: [],
+            subagentsActiveSessionIds: [],
+          });
+        }
+        if (u.pathname === "/api/agent/s-toctou-1" && (init?.method || "GET") === "GET") {
+          return Response.json({ running: false });
+        }
+        if (u.pathname === "/api/sessions/s-toctou-1") {
+          return Response.json({
+            sessionId: "s-toctou-1",
+            leafId: "leaf-1",
+            context: { messages: [] },
+          });
+        }
+        if (u.pathname === "/api/agent/s-toctou-1" && body?.type === "get_last_assistant_text") {
+          textRequested();
+          await textResponseGate;
+          return Response.json({ success: true, data: { text: "旧轮次输出" } });
+        }
+        return Response.json({});
+      },
+    });
+    const toctouMon = new WorkerMonitor({
+      client: toctouClient,
+      taskStore: toctouStore,
+      dataDir: tempRoot,
+      getSettings: () => ({ ...settings, workerNotifyMode: "alerts-only" }),
+      getMainSessionId: () => "main-toctou",
+      pollIntervalMs: 10_000,
+      microBatchMs: 500,
+    });
+    const pollPromise = toctouMon.pollOnce();
+    await textGate;
+    // 模拟并发 sendToWorker 更新同一任务为新一轮 running
+    toctouStore.update("toctou-1", {
+      status: "running",
+      autoTurns: 1,
+      updatedAt: baseTs + 1_000,
+    });
+    releaseText();
+    await pollPromise;
+    const afterToctou = toctouStore.get("toctou-1");
+    check(
+      "pollOnce 中途发生并发 sendToWorker（autoTurns/updatedAt 变化）时不覆盖为 review_pending",
+      afterToctou?.status === "running" &&
+        afterToctou?.autoTurns === 1 &&
+        toctouMon.pendingCallbackCount() === 0,
+      JSON.stringify({ afterToctou, pending: toctouMon.pendingCallbackCount() }),
+    );
+    toctouMon.dispose();
+
+    // 10c. ephemeral 分支归档 await 期间发生并发 sendToWorker 时不覆盖为 completed 终态
+    let archiveStarted;
+    const archiveGate = new Promise((resolve) => {
+      archiveStarted = resolve;
+    });
+    let releaseArchive;
+    const archiveHold = new Promise((resolve) => {
+      releaseArchive = resolve;
+    });
+    const ephToctouStore = new AssistantTaskStore(join(tempRoot, "eph-toctou-store"));
+    const ephTs = Date.now() - 500;
+    ephToctouStore.save([
+      {
+        id: "eph-toctou-1",
+        title: "一次性并发测试",
+        goal: "g",
+        sessionId: "s-eph-toctou",
+        cwd: tempRoot,
+        groupKind: "general",
+        groupRoot: tempRoot,
+        status: "running",
+        autoTurns: 0,
+        maxAutoTurns: 5,
+        ephemeral: true,
+        lastKnownLeafId: "leaf-1",
+        assistantPromptHashes: [],
+        adoptedFromManual: false,
+        createdAt: ephTs,
+        updatedAt: ephTs,
+      },
+    ]);
+    const ephToctouClient = new PiWebClient({
+      getBaseUrl: () => "http://127.0.0.1:30141",
+      fetchImpl: async (url, init) => {
+        const u = new URL(url);
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (u.pathname === "/api/agent/running") {
+          return Response.json({
+            runningSessionIds: [],
+            awaitingInputSessionIds: [],
+            completionNotificationSuppressedSessionIds: [],
+            subagentsActiveSessionIds: [],
+          });
+        }
+        if (u.pathname === "/api/agent/s-eph-toctou" && (init?.method || "GET") === "GET") {
+          return Response.json({ running: false });
+        }
+        if (u.pathname === "/api/sessions/s-eph-toctou") {
+          return Response.json({ sessionId: "s-eph-toctou", leafId: "leaf-1", context: { messages: [] } });
+        }
+        if (u.pathname === "/api/agent/s-eph-toctou" && body?.type === "get_last_assistant_text") {
+          return Response.json({ success: true, data: { text: "old eph output" } });
+        }
+        if (u.pathname === "/api/sessions/ui-state") {
+          archiveStarted();
+          await archiveHold;
+          return Response.json({ state: {} });
+        }
+        return Response.json({});
+      },
+    });
+    const ephToctouMon = new WorkerMonitor({
+      client: ephToctouClient,
+      taskStore: ephToctouStore,
+      dataDir: tempRoot,
+      getSettings: () => ({ ...settings, workerNotifyMode: "alerts-only" }),
+      getMainSessionId: () => "main-eph-toctou",
+      pollIntervalMs: 10_000,
+      microBatchMs: 500,
+    });
+    const ephPollPromise = ephToctouMon.pollOnce();
+    await archiveGate;
+    ephToctouStore.update("eph-toctou-1", { status: "running", autoTurns: 1 });
+    releaseArchive();
+    await ephPollPromise;
+    const afterEphToctou = ephToctouStore.get("eph-toctou-1");
+    check(
+      "ephemeral 分支在归档请求期间发生并发续推时不覆盖为 completed 终态",
+      afterEphToctou?.status === "running" &&
+        afterEphToctou?.autoTurns === 1 &&
+        ephToctouMon.pendingCallbackCount() === 0,
+      JSON.stringify({ afterEphToctou, pending: ephToctouMon.pendingCallbackCount() }),
+    );
+    ephToctouMon.dispose();
+
+    // 10d. detectHumanTakeover 在 leafId 变化且均为已知助手消息时 self-refresh 后，pollOnce 仍能正常收敛为 review_pending
+    const selfRefreshStore = new AssistantTaskStore(join(tempRoot, "self-refresh-store"));
+    const srTs = Date.now() - 500;
+    const knownPrompt = "请继续检查测试覆盖";
+    selfRefreshStore.save([
+      {
+        id: "sr-1",
+        title: "leafId 自刷新测试",
+        goal: "g",
+        sessionId: "s-sr-1",
+        cwd: tempRoot,
+        groupKind: "general",
+        groupRoot: tempRoot,
+        status: "running",
+        autoTurns: 0,
+        maxAutoTurns: 5,
+        lastKnownLeafId: "leaf-old",
+        assistantPromptHashes: [hashPromptText(knownPrompt)],
+        adoptedFromManual: false,
+        createdAt: srTs,
+        updatedAt: srTs,
+      },
+    ]);
+    const srClient = new PiWebClient({
+      getBaseUrl: () => "http://127.0.0.1:30141",
+      fetchImpl: async (url, init) => {
+        const u = new URL(url);
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (u.pathname === "/api/agent/running") {
+          return Response.json({
+            runningSessionIds: [],
+            awaitingInputSessionIds: [],
+            completionNotificationSuppressedSessionIds: [],
+            subagentsActiveSessionIds: [],
+          });
+        }
+        if (u.pathname === "/api/agent/s-sr-1" && (init?.method || "GET") === "GET") {
+          return Response.json({ running: false });
+        }
+        if (u.pathname === "/api/sessions/s-sr-1") {
+          return Response.json({
+            sessionId: "s-sr-1",
+            leafId: "leaf-new",
+            context: {
+              messages: [
+                { id: "m-1", role: "user", content: knownPrompt },
+                { id: "m-2", role: "assistant", content: "已完成" },
+              ],
+            },
+          });
+        }
+        if (u.pathname === "/api/agent/s-sr-1" && body?.type === "get_last_assistant_text") {
+          return Response.json({ success: true, data: { text: "已完成" } });
+        }
+        return Response.json({});
+      },
+    });
+    const srMon = new WorkerMonitor({
+      client: srClient,
+      taskStore: selfRefreshStore,
+      dataDir: tempRoot,
+      getSettings: () => ({ ...settings, workerNotifyMode: "alerts-only" }),
+      getMainSessionId: () => "main-sr",
+      pollIntervalMs: 10_000,
+      microBatchMs: 500,
+    });
+    await srMon.pollOnce();
+    const afterSr = selfRefreshStore.get("sr-1");
+    check(
+      "detectHumanTakeover 自刷新 leafId 与 updatedAt 后 pollOnce 不误判 stale 并正常收敛 review_pending",
+      afterSr?.status === "review_pending" &&
+        afterSr?.lastKnownLeafId === "leaf-new" &&
+        srMon.pendingCallbackCount() === 1,
+      JSON.stringify({ afterSr, pending: srMon.pendingCallbackCount() }),
+    );
+    srMon.dispose();
+
+    // 10e. flushing 期间调用 markTaskReviewed 且遇 503 失败时，已读任务不回队；遇 404 不重试
+    let markRespStatus = 503;
+    let markAttempts = 0;
+    const markClient = new PiWebClient({
+      getBaseUrl: () => "http://127.0.0.1:30141",
+      fetchImpl: async (url, init) => {
+        const u = new URL(url);
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (u.pathname === "/api/agent/main-mark" && body?.type === "prompt") {
+          markAttempts += 1;
+          return Response.json({ error: "err" }, { status: markRespStatus });
+        }
+        return Response.json({});
+      },
+    });
+    const markStore = new AssistantTaskStore(join(tempRoot, "mark-store"));
+    const markMon = new WorkerMonitor({
+      client: markClient,
+      taskStore: markStore,
+      dataDir: tempRoot,
+      getSettings: () => ({ ...settings, workerNotifyMode: "alerts-only" }),
+      getMainSessionId: () => "main-mark",
+      deliverHiddenCallback: async () => {
+        markMon.markTaskReviewed("mark-t1");
+        return false;
+      },
+      pollIntervalMs: 10_000,
+      microBatchMs: 50,
+    });
+    markMon.enqueueCallback({
+      taskId: "mark-t1",
+      title: "已读任务",
+      sessionId: "s-mark-1",
+      kind: "turn_completed",
+      autoTurns: 0,
+      maxAutoTurns: 5,
+    });
+    await markMon.flushPendingCallbacks();
+    const pendingAfterReviewed = markMon.pendingCallbackCount();
+
+    markRespStatus = 404;
+    markMon.enqueueCallback({
+      taskId: "mark-404",
+      title: "主会话已删",
+      sessionId: "s-mark-404",
+      kind: "turn_completed",
+      autoTurns: 0,
+      maxAutoTurns: 5,
+    });
+    await markMon.flushPendingCallbacks();
+    const pendingAfter404 = markMon.pendingCallbackCount();
+    check(
+      "flushing 期间 markTaskReviewed 的任务遇 503 不再回队，404 主会话不重试",
+      pendingAfterReviewed === 0 && pendingAfter404 === 0 && markAttempts === 2,
+      JSON.stringify({ pendingAfterReviewed, pendingAfter404, markAttempts }),
+    );
+    markMon.dispose();
+
+    // 10f. stop() 清空 timer 后积压在 pendingCallbacks 里的事件在下次 start() 时自动续排送出
+    const backlogSent = [];
+    const backlogMon = new WorkerMonitor({
+      client: markClient,
+      taskStore: markStore,
+      dataDir: tempRoot,
+      getSettings: () => ({ ...settings, workerNotifyMode: "alerts-only" }),
+      getMainSessionId: () => "main-backlog",
+      deliverHiddenCallback: async (_sid, msg) => {
+        backlogSent.push(msg);
+        return true;
+      },
+      pollIntervalMs: 10_000,
+      microBatchMs: 25,
+    });
+    backlogMon.enqueueCallback({
+      taskId: "bg-1",
+      title: "积压回调",
+      sessionId: "s-bg-1",
+      kind: "turn_completed",
+      autoTurns: 0,
+      maxAutoTurns: 5,
+    });
+    backlogMon.stop();
+    await new Promise((r) => setTimeout(r, 60));
+    const beforeStart = backlogSent.length;
+    backlogMon.start();
+    await new Promise((r) => setTimeout(r, 80));
+    check(
+      "start() 自动续排 stop() 前积压的 pendingCallbacks",
+      beforeStart === 0 && backlogSent.length === 1 && backlogSent[0].includes("积压回调"),
+      JSON.stringify({ beforeStart, backlogSent }),
+    );
+    backlogMon.dispose();
   }
 
   monitor.dispose();

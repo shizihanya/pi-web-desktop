@@ -7,8 +7,8 @@
  * 鉴权与保护：
  *  - 不发送 Origin / Sec-Fetch-Site 头，回环请求天然通过上游 CSRF 校验；
  *  - 优先复用 persist:piweb 分区的 pi_web_session Cookie（兼容复用外部实例）；
- *  - 回退 Basic Auth（用户名固定为 "pi"）；
- *  - 一旦收到 401 或 429 立即熔断停请求，防止触发上游指数退避封禁 127.0.0.1。
+ *  - 携带 Cookie 返回 401 且存在本地密码时，跳过失效 Cookie 单次改用 Basic Auth 重试；
+ *  - 其余 401 / 429 立即熔断停请求，防止触发上游指数退避封禁 127.0.0.1。
  *
  * 本模块不 import electron，可被回归脚本注入 fetchImpl 直接测试。
  */
@@ -305,6 +305,7 @@ export class PiWebClient {
   private authCircuitOpen = false;
   private authCircuitStatus: number | null = null;
   private authCircuitReason: string | null = null;
+  private rejectedCookieToken: string | null = null;
 
   constructor(options: PiWebClientOptions) {
     this.getBaseUrl = options.getBaseUrl;
@@ -331,6 +332,7 @@ export class PiWebClient {
     this.authCircuitOpen = false;
     this.authCircuitStatus = null;
     this.authCircuitReason = null;
+    this.rejectedCookieToken = null;
   }
 
   baseUrl(): string | null {
@@ -348,22 +350,33 @@ export class PiWebClient {
     return `${base.replace(/\/+$/, "")}${rel}`;
   }
 
-  private async buildHeaders(hasJsonBody: boolean): Promise<Record<string, string>> {
+  private async buildHeaders(
+    hasJsonBody: boolean,
+    options?: { skipCookie?: boolean },
+  ): Promise<{
+    headers: Record<string, string>;
+    authMode: "cookie" | "basic" | "none";
+    cookieToken: string | null;
+  }> {
     const headers: Record<string, string> = {};
     if (hasJsonBody) {
       headers["Content-Type"] = "application/json";
     }
-    const cookieToken = this.getSessionCookie ? await this.getSessionCookie() : null;
-    if (typeof cookieToken === "string" && cookieToken.trim()) {
-      headers.Cookie = `pi_web_session=${cookieToken.trim()}`;
-      return headers;
+    if (!options?.skipCookie) {
+      const rawCookie = this.getSessionCookie ? await this.getSessionCookie() : null;
+      const cookieToken = typeof rawCookie === "string" ? rawCookie.trim() : "";
+      if (cookieToken && cookieToken !== this.rejectedCookieToken) {
+        headers.Cookie = `pi_web_session=${cookieToken}`;
+        return { headers, authMode: "cookie", cookieToken };
+      }
     }
     const password = this.getPassword?.();
     if (typeof password === "string" && password.length > 0) {
       const encoded = Buffer.from(`pi:${password}`, "utf8").toString("base64");
       headers.Authorization = `Basic ${encoded}`;
+      return { headers, authMode: "basic", cookieToken: null };
     }
-    return headers;
+    return { headers, authMode: "none", cookieToken: null };
   }
 
   private tripAuthCircuit(status: number, reason: string): void {
@@ -381,6 +394,7 @@ export class PiWebClient {
     path: string,
     body?: unknown,
     options?: { timeoutMs?: number; signal?: AbortSignal },
+    internal?: { skipCookie?: boolean; retriedBasic?: boolean },
   ): Promise<PiWebResult<T>> {
     if (this.authCircuitOpen) {
       return {
@@ -402,7 +416,9 @@ export class PiWebClient {
     const hasJsonBody = body !== undefined;
 
     try {
-      const headers = await this.buildHeaders(hasJsonBody);
+      const { headers, authMode, cookieToken } = await this.buildHeaders(hasJsonBody, {
+        skipCookie: internal?.skipCookie,
+      });
       const timeoutSignal = AbortSignal.timeout(options?.timeoutMs ?? this.timeoutMs);
       const signal = options?.signal
         ? AbortSignal.any([options.signal, timeoutSignal])
@@ -428,6 +444,16 @@ export class PiWebClient {
       }
 
       if (response.status === 401 || response.status === 429) {
+        if (response.status === 401 && authMode === "cookie") {
+          this.rejectedCookieToken = cookieToken;
+          const password = this.getPassword?.();
+          if (!internal?.retriedBasic && typeof password === "string" && password.length > 0) {
+            return this.request<T>(method, path, body, options, {
+              skipCookie: true,
+              retriedBasic: true,
+            });
+          }
+        }
         const extracted = extractErrorFields(
           parsed,
           response.status === 429

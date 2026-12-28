@@ -852,6 +852,117 @@ try {
       JSON.stringify({ manualOnceRes, afterManualOnce }),
     );
     p4Scheduler.dispose();
+
+    // 8d. 审阅修复回归：空文本输出不得判 ok；首拍空闲+空文本在启动宽限期内继续轮询等待真实结果
+    const emptyClient = new PiWebClient({
+      getBaseUrl: () => "http://127.0.0.1:30141",
+      fetchImpl: async (url, init) => {
+        const u = new URL(url);
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (u.pathname === "/api/agent/new") {
+          return Response.json({ success: true, sessionId: "empty-sched-s1" });
+        }
+        if (u.pathname === "/api/agent/running") {
+          return Response.json({
+            runningSessionIds: [],
+            awaitingInputSessionIds: [],
+            completionNotificationSuppressedSessionIds: [],
+            subagentsActiveSessionIds: [],
+          });
+        }
+        if (u.pathname.startsWith("/api/agent/") && (init?.method || "GET") === "GET") {
+          return Response.json({ running: false });
+        }
+        if (u.pathname.startsWith("/api/agent/") && body?.type === "get_last_assistant_text") {
+          return Response.json({ success: true, data: { text: "   " } });
+        }
+        return Response.json({});
+      },
+    });
+    const emptyStore = new AssistantScheduleStore(join(previewDir, "empty-sched"));
+    emptyStore.upsert({
+      id: "empty-1",
+      name: "空输出任务",
+      cron: "0 9 * * *",
+      prompt: "test empty",
+      enabled: true,
+      timeoutMs: 5_000,
+      missedPolicy: "skip",
+    });
+    const emptyScheduler = new AssistantScheduler({
+      client: emptyClient,
+      scheduleStore: emptyStore,
+      workspaceDir: p4Workspace,
+      getSettings: () => ({ ...DEFAULT_ASSISTANT_SETTINGS, enabled: true }),
+      getMainSessionId: () => "main-empty",
+      deliverHiddenCallback: async () => true,
+      pollIntervalMs: 15,
+    });
+    const emptyOutcome = await emptyScheduler.runNow("empty-1");
+    check(
+      "定时任务返回空输出时判定 failed 而非 ok",
+      !emptyOutcome.ok && emptyOutcome.status === "failed",
+      JSON.stringify(emptyOutcome),
+    );
+    emptyScheduler.dispose();
+
+    let gracePoll = 0;
+    const graceClient = new PiWebClient({
+      getBaseUrl: () => "http://127.0.0.1:30141",
+      fetchImpl: async (url, init) => {
+        const u = new URL(url);
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (u.pathname === "/api/agent/new") {
+          return Response.json({ success: true, sessionId: "grace-sched-s1" });
+        }
+        if (u.pathname === "/api/agent/running") {
+          gracePoll += 1;
+          // 第 1 拍误报空闲，第 2 拍进入 running，第 3 拍完成
+          return Response.json({
+            runningSessionIds: gracePoll === 2 ? ["grace-sched-s1"] : [],
+            awaitingInputSessionIds: [],
+            completionNotificationSuppressedSessionIds: [],
+            subagentsActiveSessionIds: [],
+          });
+        }
+        if (u.pathname.startsWith("/api/agent/") && (init?.method || "GET") === "GET") {
+          return Response.json({ running: gracePoll === 2, state: { isStreaming: gracePoll === 2 } });
+        }
+        if (u.pathname.startsWith("/api/agent/") && body?.type === "get_last_assistant_text") {
+          return Response.json({ success: true, data: { text: gracePoll >= 3 ? "宽限后真实结果" : "" } });
+        }
+        return Response.json({});
+      },
+    });
+    const graceStore = new AssistantScheduleStore(join(previewDir, "grace-sched"));
+    graceStore.upsert({
+      id: "grace-1",
+      name: "启动宽限任务",
+      cron: "0 9 * * *",
+      prompt: "test grace",
+      enabled: true,
+      timeoutMs: 5_000,
+      missedPolicy: "skip",
+    });
+    const graceScheduler = new AssistantScheduler({
+      client: graceClient,
+      scheduleStore: graceStore,
+      workspaceDir: p4Workspace,
+      getSettings: () => ({ ...DEFAULT_ASSISTANT_SETTINGS, enabled: true }),
+      getMainSessionId: () => "main-grace",
+      deliverHiddenCallback: async () => true,
+      pollIntervalMs: 15,
+    });
+    const graceOutcome = await graceScheduler.runNow("grace-1");
+    check(
+      "定时任务首拍空闲+空输出在启动宽限期内等待进入 busy 并最终拿到真实结果判 ok",
+      graceOutcome.ok &&
+        graceOutcome.status === "ok" &&
+        graceOutcome.summary === "宽限后真实结果" &&
+        gracePoll >= 3,
+      JSON.stringify({ graceOutcome, gracePoll }),
+    );
+    graceScheduler.dispose();
   } finally {
     rmSync(previewDir, { recursive: true, force: true });
   }

@@ -547,6 +547,12 @@ export class AssistantScheduler {
     this.syncSchedules({ checkMissed: false });
   }
 
+  /** 服务重启后复查遗漏触发，不清空尚未补跑完成的 missedQueue */
+  recheckMissed(): void {
+    if (!this.started || this.disposed) return;
+    this.syncSchedules({ checkMissed: true });
+  }
+
   private syncSchedules(params: { checkMissed: boolean }): void {
     this.clearScheduledTriggers();
 
@@ -982,6 +988,13 @@ export class AssistantScheduler {
       }
     };
 
+    let sawBusy = false;
+    const waitStartedAt = this.now();
+    const startupGraceMs =
+      this.pollIntervalMs >= 100
+        ? Math.max(this.pollIntervalMs * 2 + 500, 2_000)
+        : Math.max(this.pollIntervalMs * 2, 100);
+
     while (true) {
       if (run.timedOut) {
         abortSessionOnce();
@@ -1021,6 +1034,7 @@ export class AssistantScheduler {
         snap.runningSessionIds.includes(sessionId) ||
         snap.subagentsActiveSessionIds.includes(sessionId);
       if (inRunningList) {
+        sawBusy = true;
         continue;
       }
 
@@ -1030,6 +1044,7 @@ export class AssistantScheduler {
         return { status: "failed", error: live.error ?? "pi-web 鉴权已熔断" };
       }
       if (live.ok && live.data?.running && isBusyAgentState(live.data.state)) {
+        sawBusy = true;
         continue;
       }
 
@@ -1041,7 +1056,17 @@ export class AssistantScheduler {
       if (!textRes.ok) {
         return { status: "failed", error: textRes.error ?? "读取定时任务输出失败" };
       }
-      return { status: "ok", summary: textRes.data ?? "" };
+      const trimmed = (textRes.data ?? "").trim();
+      if (trimmed.length > 0) {
+        return { status: "ok", summary: textRes.data ?? "" };
+      }
+      if (!sawBusy && this.now() - waitStartedAt < startupGraceMs) {
+        continue;
+      }
+      return {
+        status: "failed",
+        error: "定时任务未产出有效回复（模型可能报错或返回空内容）",
+      };
     }
   }
 
