@@ -14,6 +14,8 @@ import {
 } from "../../shared/split";
 // 桌面增强：独立输入工作区面板（只往窗口自己的渲染层挂 UI，不改 pi-web 页面）
 import "./draft-panel";
+// 桌面增强：任务 & 收件箱右侧抽屉（与独立输入工作区互斥）
+import "./task-panel";
 
 const tabsBox = document.getElementById("tabs") as HTMLDivElement;
 const tabbar = document.getElementById("tabbar") as HTMLDivElement;

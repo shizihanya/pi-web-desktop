@@ -38,6 +38,32 @@
             </svg>
           </button>
           <button
+            class="tool-button tasks-toggle"
+            id="tasks-toggle"
+            title="任务 & 收件箱 (Ctrl+Shift+J)"
+            aria-label="任务 & 收件箱"
+            type="button"
+            hidden
+          >
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+              <path
+                d="M2.5 4.2h11a1 1 0 0 1 1 1v6.6a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V5.2a1 1 0 0 1 1-1Z"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.3"
+              />
+              <path
+                d="M2 8.7h3.2l1.2 1.6h3.2l1.2-1.6H14"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.3"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="tasks-running-dot" id="tasks-running-dot" hidden></span>
+            <span class="tasks-badge" id="tasks-badge" hidden></span>
+          </button>
+          <button
             class="tool-button draft-toggle"
             id="draft-toggle"
             title="独立输入工作区（右侧编辑长文本）"
@@ -165,6 +191,47 @@
           <img id="draft-lightbox-img" alt="图片预览" />
         </div>
       </div>
+    </section>
+
+    <!-- 桌面增强：任务 & 收件箱右侧抽屉（与独立输入工作区通过 RightDockCoordinator 互斥） -->
+    <section class="task-panel" id="task-panel" hidden aria-label="任务 & 收件箱">
+      <div class="task-resizer" id="task-resizer" title="拖动调整宽度"></div>
+      <header class="task-header">
+        <span class="task-title">任务 &amp; 收件箱</span>
+        <button class="task-mark-all" id="task-mark-all-read" type="button" title="将当前待处理条目全部标为已读">全部已读</button>
+        <button
+          class="task-close"
+          id="task-close"
+          type="button"
+          title="收起 (Esc)"
+          aria-label="收起任务面板"
+        >×</button>
+      </header>
+      <nav class="task-tabs" role="tablist" aria-label="任务面板视图">
+        <button class="task-tab is-active" type="button" role="tab" aria-selected="true" data-tab="inbox">
+          <span>待处理</span>
+          <span class="task-tab-count" id="task-count-inbox">0</span>
+        </button>
+        <button class="task-tab" type="button" role="tab" aria-selected="false" data-tab="running">
+          <span>进行中</span>
+          <span class="task-tab-count" id="task-count-running">0</span>
+        </button>
+        <button class="task-tab" type="button" role="tab" aria-selected="false" data-tab="done">
+          <span>已完成</span>
+          <span class="task-tab-count" id="task-count-done">0</span>
+        </button>
+      </nav>
+      <div class="task-search-wrap" id="task-search-wrap" hidden>
+        <input
+          class="task-search"
+          id="task-search"
+          type="search"
+          placeholder="筛选标题、幂等键或摘要…"
+          aria-label="筛选已完成任务"
+        />
+      </div>
+      <div class="task-feedback" id="task-feedback" hidden></div>
+      <div class="task-list" id="task-list"></div>
     </section>
 
     <script type="module" src="./tabbar.ts"></script>

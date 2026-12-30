@@ -2,9 +2,10 @@ import { app, BrowserWindow, dialog, nativeTheme, session, shell } from "electro
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { trayIconPath, windowIconPath } from "./assets";
-import { DRAFT_IPC, IPC } from "../shared/types";
+import { ASSISTANT_INBOX_IPC, DRAFT_IPC, IPC } from "../shared/types";
 import type { SplitPreset } from "../shared/split";
 import {
+  registerAssistantTaskIpc,
   registerDraftIpc,
   registerIpc,
   registerNotificationIpc,
@@ -20,10 +21,10 @@ import { SettingsService } from "./settings-service";
 import { openSettingsWindow } from "./settings-window";
 import { TabManager, type AssistantTabConfig } from "./tabs/tab-manager";
 import { AssistantService } from "./assistant/assistant-service";
+import { TaskPanelController } from "./assistant/task-panel-controller";
 import { PiWebClient } from "./assistant/pi-web-client";
 import {
   assistantExcludedRoots,
-  assistantTasksRootDir,
   assistantWorkspaceDir,
   buildQuitConfirmPrompt,
   isAssistantDisabledByEnv,
@@ -34,6 +35,7 @@ import {
 } from "./tabs/notification-bridge";
 import { installNotificationHost, type NotificationHostHandle } from "./tabs/notification-host";
 import { DraftWorkspace, type DraftContents } from "./tabs/draft-workspace";
+import { RightDockCoordinator } from "./tabs/right-dock";
 import {
   COMPOSER_DIAGNOSE_SCRIPT,
   COMPOSER_PROBE_SCRIPT,
@@ -77,6 +79,8 @@ let piWebClient: PiWebClient | null = null;
 let assistantService: AssistantService | null = null;
 /** 桌面增强：独立输入工作区（与 TabManager 解耦，服务重启重建页签时保留草稿） */
 let draftWorkspace: DraftWorkspace | null = null;
+let rightDock: RightDockCoordinator | null = null;
+let taskPanel: TaskPanelController | null = null;
 let tray: AppTray | null = null;
 let settingsService: SettingsService | null = null;
 let notificationHost: NotificationHostHandle | null = null;
@@ -151,7 +155,6 @@ async function boot(): Promise<void> {
     onCompat: (verdict) => tabs?.setAssistantCompat(verdict),
     onLog: (message) => manager?.log(message),
     getSharedRunningSnapshot: () => tabs?.currentRunningSnapshot() ?? null,
-    isSessionOpenInAnyTab: (sessionId) => tabs?.isSessionOpenInAnyTab(sessionId) ?? false,
     onOpenWorkerTab: (sessionId, opts) => {
       showMainWindowIfPossible();
       tabs?.openWorkerTab(sessionId, opts);
@@ -178,7 +181,6 @@ async function boot(): Promise<void> {
         event.targetPath,
       );
     },
-    onRefreshMainTab: (mainSessionId) => tabs?.refreshAssistantTabIfIdle(mainSessionId),
   });
 
   settingsService = new SettingsService({
@@ -232,18 +234,34 @@ async function boot(): Promise<void> {
   }
   settingsService.registerIpc();
 
+  const currentWindowWidth = (): number =>
+    mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize()[0] : 1_440;
+
+  // 右侧停靠槽协调器：统一互斥管理「独立输入工作区」与「任务 & 收件箱」抽屉
+  rightDock = new RightDockCoordinator({
+    getWindowWidth: currentWindowWidth,
+    setReservedRightWidth: (px) => tabs?.setReservedRightWidth(px),
+    onSlotClosed: (slot) => {
+      if (slot === "draft") {
+        draftWorkspace?.closeFromDock();
+      } else {
+        taskPanel?.scheduleBroadcast();
+      }
+    },
+  });
+
   // 独立输入工作区：只用 provider 访问 TabManager，服务重启重建页签不会丢草稿。
   draftWorkspace = new DraftWorkspace({
     enabled: process.env.PI_WEB_DESKTOP_DISABLE_DRAFT_WORKSPACE !== "1",
     dataDir: dataDir(),
+    rightDock,
     tabs: {
       activeTabId: () => tabs?.snapshot().activeId ?? null,
       tabContext: (id) => tabs?.draftContext(id) ?? null,
       allContexts: () => tabs?.allDraftContexts() ?? [],
       contents: (id) => (tabs?.draftContents(id) ?? null) as DraftContents | null,
       setReservedRightWidth: (px) => tabs?.setReservedRightWidth(px),
-      windowWidth: () =>
-        mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize()[0] : 1_440,
+      windowWidth: currentWindowWidth,
     },
     onChange: (snapshot) => {
       for (const win of BrowserWindow.getAllWindows()) {
@@ -254,6 +272,24 @@ async function boot(): Promise<void> {
     onDebug: (message) => manager?.log(message),
   });
   registerDraftIpc(() => draftWorkspace);
+
+  taskPanel = new TaskPanelController({
+    service: assistantService,
+    rightDock,
+    getWindowWidth: currentWindowWidth,
+    onOpenSession: ({ sessionId, splitRight }) => {
+      if (!tabs) return false;
+      showMainWindowIfPossible();
+      const opened = tabs.openWorkerTab(sessionId, { splitRight });
+      return Boolean(opened);
+    },
+    onChange: (snapshot) => {
+      for (const win of BrowserWindow.getAllWindows()) {
+        if (!win.isDestroyed()) win.webContents.send(ASSISTANT_INBOX_IPC.changedEvent, snapshot);
+      }
+    },
+  });
+  registerAssistantTaskIpc(() => taskPanel);
 
   tray = new AppTray({
     getState: () => manager?.getState() ?? IDLE_STATE,
@@ -290,6 +326,7 @@ async function boot(): Promise<void> {
       const win = mainWindow;
       if (win) win.setFullScreen(!win.isFullScreen());
     },
+    toggleTaskPanel: () => taskPanel?.toggle(),
     openSettings: () => openSettingsWindow(mainWindow),
     restartServer: () => void restartServer(),
     openLog: () => void shell.openPath(logFilePath()),
@@ -569,9 +606,6 @@ async function showMainWindow(baseUrl: string): Promise<void> {
     customTitleBar: customTitleBarEnabled(),
     initialTheme: cachedTheme,
     assistant: assistantTabConfig(),
-    onAssistantSessionBound: (sessionId) => {
-      void assistantService?.bindMainSession(sessionId);
-    },
     resolveSessionScope: (sessionId) => assistantService?.sidebarScopeForSession(sessionId) ?? null,
     onTabCreated: (_tabId, wc) => draftWorkspace?.attach(wc as unknown as DraftContents),
     onTabClosed: (tabId) => {
@@ -579,6 +613,12 @@ async function showMainWindow(baseUrl: string): Promise<void> {
       notificationHost?.clearTab(tabId);
     },
     onTabContextChanged: () => draftWorkspace?.refreshContext(),
+    onWindowResize: (windowWidth) => {
+      rightDock?.onWindowResize(windowWidth);
+      draftWorkspace?.onWindowResize(windowWidth);
+      if (rightDock?.isOpen("tasks")) taskPanel?.scheduleBroadcast();
+    },
+    onToggleTaskPanel: () => taskPanel?.toggle(),
   });
   if (assistantService) {
     tabs.setAssistantCompat(assistantService.compatVerdict());
@@ -596,6 +636,8 @@ async function showMainWindow(baseUrl: string): Promise<void> {
   // 页签 id 每次启动都会变：把 drafts.json 里的草稿按 path + sessionKey 一对一恢复
   draftWorkspace?.onTabsReplaced();
   draftWorkspace?.hydrate(tabs.allDraftContexts());
+  rightDock?.reapply();
+  taskPanel?.syncEnabled();
   loadPage(win, "tabbar");
   mainWindowActivated = true;
   if (!startHidden || mainWindowShownOnce) {
@@ -790,16 +832,14 @@ function assistantTabConfig(): AssistantTabConfig {
   const status = assistantService?.status();
   return {
     enabled,
-    displayName: settings.displayName,
-    mainSessionId: status?.mainSessionId ?? null,
     workspaceDir: status?.workspaceDir ?? assistantWorkspaceDir(appDataDir),
-    tasksRootDir: assistantTasksRootDir(appDataDir),
     hideAssistantInNormalTabs: settings.hideAssistantInNormalTabs,
     excludedRoots: enabled && settings.hideAssistantInNormalTabs ? assistantExcludedRoots(appDataDir) : [],
   };
 }
 
 function syncAssistantToTabs(): void {
+  taskPanel?.syncEnabled();
   if (!tabs) return;
   tabs.syncAssistant(assistantTabConfig());
   if (assistantService) {
@@ -818,6 +858,8 @@ async function applyRuntimeSettings(settings: AppSettings, previous: AppSettings
   if (assistantService) {
     await assistantService.onSettingsChanged(settings.assistant, previous.assistant);
     syncAssistantToTabs();
+  } else {
+    taskPanel?.syncEnabled();
   }
   tray?.refresh();
 }
@@ -1373,11 +1415,13 @@ function requestQuit(): Promise<boolean> {
   if (quitConfirmPromise) return quitConfirmPromise;
 
   const active = assistantService?.activeTaskSummary() ?? {
+    jobs: 0,
     workers: 0,
     schedules: 0,
     total: 0,
   };
   const prompt = buildQuitConfirmPrompt({
+    activeJobs: active.jobs,
     activeWorkers: active.workers,
     activeSchedules: active.schedules,
     serverManaged: manager?.getState().managed ?? false,
@@ -1449,6 +1493,8 @@ app.on("before-quit", (event) => {
   void (async () => {
     try {
       await assistantService?.shutdown();
+      taskPanel?.dispose();
+      taskPanel = null;
       draftWorkspace?.dispose();
       notificationHost?.dispose();
       notificationHost = null;

@@ -35,6 +35,7 @@ import {
   type DraftContext,
   type DraftTarget,
 } from "./draft-model.ts";
+import type { RightDockCoordinator } from "./right-dock.ts";
 import { loadDrafts, loadPanelWidth, saveDrafts } from "./draft-persistence.ts";
 import type {
   DraftAttachment,
@@ -72,6 +73,8 @@ export interface DraftWorkspaceOptions {
   onChange(snapshot: DraftSnapshot): void;
   /** 转发给 TabManager 的 CompatibilityTracker，复用 [compat] 日志 */
   onCompat(verdict: CompatVerdict): void;
+  /** 可选右侧停靠槽协调器：提供后与任务面板严格互斥，并由协调器统一写 setReservedRightWidth */
+  rightDock?: RightDockCoordinator;
   onDebug?(message: string): void;
 }
 
@@ -130,6 +133,7 @@ export class DraftWorkspace {
     this.options = options;
     const savedWidth = loadPanelWidth(options.dataDir);
     if (savedWidth) this.panelWidth = clampPanelWidth(savedWidth, options.tabs.windowWidth());
+    options.rightDock?.setWidth("draft", this.panelWidth, options.tabs.windowWidth());
     this.compat = evaluateComposer(null, { enabled: options.enabled });
     this.options.onCompat(this.compat);
     this.refreshContext();
@@ -142,6 +146,7 @@ export class DraftWorkspace {
     if (!this.options.enabled || this.panelOpen) return;
     this.panelOpen = true;
     this.lastResult = null;
+    this.options.rightDock?.open("draft");
     this.options.onDebug?.("[draft] 独立输入工作区已展开");
     this.emit();
     // 打开时立刻读一次：面板刚展开时按钮文案不能停留在上一次的 send/steer 结论
@@ -153,7 +158,17 @@ export class DraftWorkspace {
     if (!this.panelOpen) return;
     this.panelOpen = false;
     this.flushPersist();
+    this.options.rightDock?.close("draft");
     this.options.onDebug?.("[draft] 独立输入工作区已收起（草稿保留）");
+    this.emit();
+  }
+
+  /** 由 RightDockCoordinator 互斥收起时调用：不反向通知 rightDock.close("draft") */
+  closeFromDock(): void {
+    if (!this.panelOpen) return;
+    this.panelOpen = false;
+    this.flushPersist();
+    this.options.onDebug?.("[draft] 独立输入工作区已由右侧停靠槽收起（草稿保留）");
     this.emit();
   }
 
@@ -164,7 +179,22 @@ export class DraftWorkspace {
 
   /** 拖动分隔条：宽度钳到 [min, min(max, 60% 窗口宽)]，并同步给 pi-web 视图让出空间 */
   setWidth(px: number): void {
-    const next = clampPanelWidth(px, this.options.tabs.windowWidth());
+    const winW = this.options.tabs.windowWidth();
+    const next = this.options.rightDock
+      ? this.options.rightDock.setWidth("draft", px, winW)
+      : clampPanelWidth(px, winW);
+    if (next === this.panelWidth) return;
+    this.panelWidth = next;
+    this.schedulePersist();
+    this.emit();
+  }
+
+  /** 主窗口缩窄/缩放后同步回写 panelWidth，避免 HTML 面板宽于原生视图预留宽度而被遮挡 */
+  onWindowResize(windowWidth?: number): void {
+    const winW = windowWidth ?? this.options.tabs.windowWidth();
+    const next = this.options.rightDock
+      ? this.options.rightDock.width("draft")
+      : clampPanelWidth(this.panelWidth, winW);
     if (next === this.panelWidth) return;
     this.panelWidth = next;
     this.schedulePersist();
@@ -453,7 +483,8 @@ export class DraftWorkspace {
     this.contextSignature = "";
     this.activeContext = null;
     this.refreshContext();
-    this.applyLayout();
+    if (this.options.rightDock) this.options.rightDock.reapply();
+    else this.applyLayout();
     void this.probeActive();
   }
 
@@ -590,6 +621,7 @@ export class DraftWorkspace {
   }
 
   private applyLayout(): void {
+    if (this.options.rightDock) return;
     const width = this.panelOpen ? this.panelWidth : 0;
     if (width === this.appliedWidth) return;
     this.appliedWidth = width;

@@ -286,7 +286,7 @@ npm run app            # 再按下面 8 条人工过一遍
 
 | 命令 | 作用 | 需要 GUI / 联网 |
 | --- | --- | --- |
-| `npm run check` | typecheck + 27 项静态/纯逻辑回归（契约、主题、状态、分屏、页签、生命周期、Runtime、草稿、Composer 桥接、发送脚本行为、工作区编排、左侧文件夹筛选、全局助手与调度） | 否 / 否 |
+| `npm run check` | typecheck + 29 项静态/纯逻辑回归（契约、主题、状态、分屏、页签、生命周期、Runtime、草稿、Composer 桥接、发送脚本行为、工作区编排、左侧文件夹筛选、全局助手编排/调度/任务收件箱） | 否 / 否 |
 | `npm run check:all` | `check` + `smoke`（真起临时 pi-web 服务） | 否 / 否（需本机装了 pi-web） |
 | `npm run check:contracts` | 内部依赖漂移 + 上游 `.next` 只读契约扫描 + 零侵入硬约束 | 否 / 否 |
 | `check:status` / `check:status-model` / `check:status-manager` | 注入脚本 / 状态计算 / 编排 | 否 / 否 |
@@ -294,7 +294,7 @@ npm run app            # 再按下面 8 条人工过一遍
 | `check:compat` / `check:split` / `check:lifecycle` / `check:tab-model` / `check:runtime-update` | 兼容性 / 分屏 / 生命周期 / 页签 / Runtime 回滚 | 否 / 否 |
 | `check:draft-model` / `check:composer-bridge` / `check:composer-send` / `check:draft-workspace` | 草稿隔离 / 注入脚本安全契约 / **发送脚本真跑**（空闲 send、运行中 steer/followUp、纯文字、纯图片、失败保留、连点去重、fieldset 不一刀切）/ 工作区编排（成功清空、失败保留、连点去重、不兼容禁止发送） | 否 / 否 |
 | `check:sidebar-scope-model` / `check:sidebar-scope-bridge` | 左侧分组按文件夹筛选路径规范化 / 响应过滤桥、未读保护、助手锁定 `extraRoots` 与 `#` 选择器无损放行 | 否 / 否 |
-| `check:assistant-model` / `check:assistant-store` / `check:worker-monitor` / `check:scheduler` | 全局助手配置与权限护栏（`.pi/**` 与软链接防越界、`ask` 跨轮次核销、L1 记忆 2KB 截断）/ 版本化原子存储与 `ControlServer` / Worker 微批回调、`human_takeover` 指纹对账与启动恢复 / `croner` 定时调度、互斥锁、超时强杀、睡眠蒸馏模板与退出优雅收尾 | 否 / 否 |
+| `check:assistant-model` / `check:assistant-store` / `check:worker-monitor` / `check:scheduler` / `check:assistant-inbox` | 全局助手通用编排模型与硬护栏（`.pi/**` 与外部目录 `write/edit` 硬拒绝、`ask` 跨轮次核销、`buildActiveTasksSnapshot <= 512B`）/ 版本化原子存储（v2/v1）与 `ControlServer` 12 工具及 `/hooks/context-tasks` / 同仓并发自动 Git Worktree 矩阵、双模式回调分桶、2 层活跃 Job 兜底与启动对账 / `croner` 定时调度、`ask` 无头约束、留存编排 vs 归档与 `[NO_ALERT]` 静默 / `RightDockCoordinator` 互斥与窄窗分屏自动收起、`TaskPanelController` 100ms 节流、收件箱去重/消解、验收清理 Worktree 与级联中止 | 否 / 否 |
 | `PI_WEB_DESKTOP_SELFTEST_DRAFT=1 npm run app` | 真实 Electron GUI 自测（打开关闭、长文本、页签隔离、视图 bounds、重启恢复、原生 Composer 探针；不发真实消息） | 是 / 视服务而定 |
 | `PI_WEB_DESKTOP_DEBUG_COMPAT=1 npm run app` | 在 `server.log` 打印全部兼容性结论 | 是 / 视服务而定 |
 | `docs/TESTING.md` | 人工自测清单（页签 / 分屏 / 托盘 / 通知 / 主题 / 崩溃 / 异常路径） | 是 / 视服务而定 |

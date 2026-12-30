@@ -11,6 +11,7 @@ export interface MenuContext {
   devTools: () => void;
   zoom: (direction: "in" | "out" | "reset") => void;
   toggleFullScreen: () => void;
+  toggleTaskPanel?: () => void;
   openSettings: () => void;
   restartServer: () => void;
   openLog: () => void;
@@ -70,6 +71,8 @@ export function installAppMenu(context: MenuContext): void {
         { type: "separator" },
         { label: "向右拆分\tCtrl+\\", click: () => context.splitRight() },
         { label: "关闭当前窗格\tCtrl+Shift+\\", click: () => context.closeGroup() },
+        { type: "separator" },
+        { label: "任务 & 收件箱\tCtrl+Shift+J", click: () => context.toggleTaskPanel?.() },
       ],
     },
     {

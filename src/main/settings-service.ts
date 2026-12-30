@@ -104,7 +104,6 @@ export class SettingsService {
           ready: false,
           degraded: false,
           workspaceTrusted: false,
-          mainSessionId: null,
           workspaceDir: assistantWorkspaceDir(dataDir()),
           reason: disabledByEnv
             ? "已由环境变量 PI_WEB_DESKTOP_DISABLE_ASSISTANT=1 禁用"
@@ -529,7 +528,7 @@ export class SettingsService {
           models: [],
           defaultModel: null,
           defaultThinkingLevel: null,
-          error: "助手服务尚未初始化",
+          error: "工作台服务尚未初始化",
         };
       }
       return assistant.listModels();
@@ -549,7 +548,7 @@ export class SettingsService {
       (_event, input: AssistantScheduleUpsertInput): AssistantScheduleActionResult => {
         const assistant = this.deps.getAssistant?.();
         if (!assistant) {
-          return { ok: false, error: "助手服务尚未初始化", schedules: [] };
+          return { ok: false, error: "工作台服务尚未初始化", schedules: [] };
         }
         return assistant.upsertSchedule(input);
       },
@@ -559,7 +558,7 @@ export class SettingsService {
       (_event, id: string): AssistantScheduleActionResult => {
         const assistant = this.deps.getAssistant?.();
         if (!assistant) {
-          return { ok: false, error: "助手服务尚未初始化", schedules: [] };
+          return { ok: false, error: "工作台服务尚未初始化", schedules: [] };
         }
         return assistant.deleteSchedule(String(id ?? ""));
       },
@@ -569,7 +568,7 @@ export class SettingsService {
       (_event, id: string): AssistantScheduleActionResult => {
         const assistant = this.deps.getAssistant?.();
         if (!assistant) {
-          return { ok: false, error: "助手服务尚未初始化", schedules: [] };
+          return { ok: false, error: "工作台服务尚未初始化", schedules: [] };
         }
         return assistant.runScheduleNow(String(id ?? ""));
       },

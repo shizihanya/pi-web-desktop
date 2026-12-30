@@ -1,12 +1,13 @@
 /**
- * 项目级内置 Pi Extension 模板生成（PLAN-05 Phase 2）。
+ * 项目级内置 Pi Extension 模板生成（PLAN-06）。
  *
  * 自动同步到 <dataDir>/assistant-workspace/.pi/extensions/assistant-core.ts：
  *  - 仅依赖 Node 内置模块与 pi-coding-agent 的 VIRTUAL_MODULES（typebox、@earendil-works/pi-coding-agent）；
  *  - 每次请求按需读取 <dataDir>/assistant-control.json（工作区之外，支持热开关端口/Token）；
- *  - 绝不调用 setActiveTools()，保留全部内置工具与全局 Skills；
- *  - 全模式本地兜底拦截直接写/改 .pi/**，即使 ControlServer 离线也不破防；
- *  - context 钩子瞬态注入 L1 记忆（不写 JSONL）；压缩前后 Fail-Open 归档（绝无重入死锁）。
+ *  - 绝不调用 setActiveTools()，保留全部内置工具与全局/本地 Skills；
+ *  - 全模式本地硬护栏拦截：控制文件访问、.pi/** 修改，以及 <assistant-workspace> 以外目录的 write/edit；
+ *  - context 钩子尾部瞬态注入 <= 512B [Active Tasks]（插在最后一条 user 消息前，保住前缀缓存）；
+ *  - 五参 execute 透传 _callerSessionId，支持多编排对话并发物理隔离。
  */
 
 export const ASSISTANT_EXTENSION_FILENAME = "assistant-core.ts";
@@ -28,24 +29,21 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const CONTROL_FILE = ${controlFileJson};
 const WORKSPACE_DIR = ${workspaceDirJson};
-const MEMORY_CUSTOM_TYPE = "assistant-l1-memory";
+const ACTIVE_TASKS_CUSTOM_TYPE = "assistant-active-tasks";
+const EXTERNAL_WRITE_DENY_REASON =
+  "编排工作台会话禁止直接修改外部目录文件，请调用 task_dispatch 派发目标目录的执行对话处理。";
 const WRITE_TOOLS = new Set(["write", "edit"]);
 const SHELL_TOOLS = new Set(["bash", "powershell"]);
-const CONTROL_FILE_SHELL_RE = /(?:^|[\s"'\\/])assistant-control(?:\.|[*?]|$)/i;
+const CONTROL_FILE_SHELL_RE = /(?:^|[\\s"'\\\\/])assistant-control(?:\\.|[*?]|$)/i;
 const CUSTOM_TOOLS = new Set([
-  "worker_create",
-  "worker_open_tab",
-  "worker_send",
-  "worker_complete",
-  "worker_adopt",
-  "worker_list",
-  "worker_read",
-  "worker_search",
-  "worker_archive_group",
-  "memory_read",
-  "memory_search",
-  "memory_write",
-  "scratchpad",
+  "task_plan",
+  "task_dispatch",
+  "task_send",
+  "task_adopt",
+  "task_finish",
+  "task_list",
+  "task_read",
+  "task_open_tab",
   "schedule_list",
   "schedule_upsert",
   "schedule_delete",
@@ -134,6 +132,13 @@ function isProtectedPiPath(targetPath: string, cwd?: string): boolean {
   return isLexicalInsideDir(resolveRealOrLexical(resolvedTarget), resolveRealOrLexical(base));
 }
 
+function isInsideWorkspace(targetPath: string, cwd?: string): boolean {
+  const base = resolve(WORKSPACE_DIR);
+  const resolvedTarget = resolve(cwd ?? WORKSPACE_DIR, targetPath);
+  if (!isLexicalInsideDir(resolvedTarget, base)) return false;
+  return isLexicalInsideDir(resolveRealOrLexical(resolvedTarget), resolveRealOrLexical(base));
+}
+
 function isProtectedControlPath(
   targetPath: string,
   cwd?: string,
@@ -163,36 +168,15 @@ function extractTargetPath(input: unknown): string | null {
   return null;
 }
 
-function getSessionId(ctx: { sessionManager?: { getSessionId?: () => string; getHeader?: () => { id?: string } | null } }): string {
+function getSessionId(
+  ctx?: { sessionManager?: { getSessionId?: () => string; getHeader?: () => { id?: string } | null } },
+): string {
   try {
-    const id = ctx.sessionManager?.getSessionId?.() || ctx.sessionManager?.getHeader?.()?.id;
+    const id = ctx?.sessionManager?.getSessionId?.() || ctx?.sessionManager?.getHeader?.()?.id;
     return typeof id === "string" && id.trim() ? id.trim() : "default";
   } catch {
     return "default";
   }
-}
-
-function extractTextFromEntries(entries: unknown): string {
-  if (!Array.isArray(entries)) return "";
-  const lines: string[] = [];
-  for (const item of entries) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    const msg = (rec.message && typeof rec.message === "object" ? rec.message : rec) as Record<string, unknown>;
-    const content = msg.content;
-    if (typeof content === "string") {
-      lines.push(content);
-    } else if (Array.isArray(content)) {
-      for (const block of content) {
-        if (block && typeof block === "object" && (block as Record<string, unknown>).type === "text") {
-          const t = (block as Record<string, unknown>).text;
-          if (typeof t === "string") lines.push(t);
-        }
-      }
-    }
-    if (lines.join("\\n").length > 20_000) break;
-  }
-  return lines.join("\\n").slice(0, 20_000);
 }
 
 function toolResult(text: string, details?: unknown) {
@@ -325,7 +309,7 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
     stopCallbackStream();
   });
 
-  // 1. 记录真实用户轮次（忽略回调消息，供 ask 模式跨轮次核销；回调轮次同步激活中间通知抑制）
+  // 1. 记录真实用户轮次与回调轮次（供 ask/smart 跨轮次核销与中间通知抑制）
   pi.on("before_agent_start", async (event, ctx) => {
     if (event.messageType === "custom") {
       if (event.message?.customType === "assistant-monitor-callback") {
@@ -343,64 +327,41 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
     });
   });
 
-  // 2. 瞬态注入 L1 精简记忆（不写入 JSONL，固定 timestamp: 0 保住 Prompt Cache）
+  // 2. 尾部瞬态注入 <= 512B [Active Tasks]（插在最后一条 user 消息前，保住长对话前缀缓存）
   pi.on("context", async (event, ctx) => {
-    const res = await callControl("/hooks/context-memory", {
+    const res = await callControl("/hooks/context-tasks", {
       sessionId: getSessionId(ctx),
     });
     if (!res || !res.ok) return;
     const text = typeof res.data.text === "string" ? res.data.text : "";
     const filtered = event.messages.filter(
-      (msg) => !(msg.role === "custom" && msg.customType === MEMORY_CUSTOM_TYPE),
+      (msg) => !(msg.role === "custom" && msg.customType === ACTIVE_TASKS_CUSTOM_TYPE),
     );
     if (!text) return { messages: filtered };
-    return {
-      messages: [
-        {
-          role: "custom",
-          customType: MEMORY_CUSTOM_TYPE,
-          content: text,
-          display: false,
-          timestamp: 0,
-        },
-        ...filtered,
-      ],
+
+    let lastUserIdx = -1;
+    for (let i = filtered.length - 1; i >= 0; i -= 1) {
+      if (filtered[i]?.role === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
+    const injected = {
+      role: "custom" as const,
+      customType: ACTIVE_TASKS_CUSTOM_TYPE,
+      content: text,
+      display: false,
+      timestamp: 0,
     };
-  });
-
-  // 3. 压缩前快速抽取（<= 15s 超时，联动 event.signal，Fail-Open 绝不阻塞或重入死锁）
-  pi.on("session_before_compact", async (event, ctx) => {
-    try {
-      const prep = event.preparation as unknown as Record<string, unknown> | undefined;
-      const sourceEntries = Array.isArray(prep?.messagesToSummarize)
-        ? prep?.messagesToSummarize
-        : event.branchEntries;
-      const text = extractTextFromEntries(sourceEntries);
-      if (!text) return;
-      await callControl(
-        "/hooks/before-compact",
-        { sessionId: getSessionId(ctx), text },
-        { timeoutMs: 15_000, signal: event.signal },
-      );
-    } catch {
-      // Fail-Open
+    if (lastUserIdx >= 0) {
+      const next = [...filtered];
+      next.splice(lastUserIdx, 0, injected);
+      return { messages: next };
     }
+    return { messages: [...filtered, injected] };
   });
 
-  // 4. 压缩后零成本归档
-  pi.on("session_compact", async (event, ctx) => {
-    try {
-      const summary = event.compactionEntry?.summary ?? "";
-      await callControl("/hooks/after-compact", {
-        sessionId: getSessionId(ctx),
-        summary,
-      });
-    } catch {
-      // Fail-Open
-    }
-  });
-
-  // 5. 全模式保护 .pi/** 与控制文件 + ask 跨用户轮次硬护栏（不隐藏内置工具）
+  // 3. 全模式本地硬护栏（控制文件、.pi/**、外部目录 write/edit）+ ControlServer 权限核销
   pi.on("tool_call", async (event, ctx) => {
     if (SHELL_TOOLS.has(event.toolName)) {
       const cmd =
@@ -410,7 +371,7 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
       if (CONTROL_FILE_SHELL_RE.test(cmd)) {
         return {
           block: true,
-          reason: "禁止通过命令行访问或修改助手控制文件 assistant-control.json",
+          reason: "禁止通过命令行访问或修改工作台控制文件 assistant-control.json",
         };
       }
     }
@@ -419,7 +380,7 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
       if (target && isProtectedControlPath(target, ctx.cwd, event.toolName === "grep")) {
         return {
           block: true,
-          reason: "禁止直接读取或修改助手控制文件 assistant-control.json",
+          reason: "禁止直接读取或修改工作台控制文件 assistant-control.json",
         };
       }
     }
@@ -428,7 +389,13 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
       if (target && isProtectedPiPath(target, ctx.cwd)) {
         return {
           block: true,
-          reason: "禁止直接修改助手专属目录的 .pi/ 配置与扩展文件（仅主进程维护）",
+          reason: "禁止直接修改工作台专属目录的 .pi/ 配置与扩展文件（仅主进程维护）",
+        };
+      }
+      if (!target || !isInsideWorkspace(target, ctx.cwd)) {
+        return {
+          block: true,
+          reason: EXTERNAL_WRITE_DENY_REASON,
         };
       }
     }
@@ -443,10 +410,9 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
       if (CUSTOM_TOOLS.has(event.toolName)) {
         return {
           block: true,
-          reason: "助手控制服务未运行（可能已在设置中关闭助手），暂不可调用该工具。",
+          reason: "工作台控制服务未运行（可能已在设置中关闭工作台），暂不可调用该工具。",
         };
       }
-      // 内置工具 Fail-Open，保障原生对话不受影响
       return;
     }
     if (res.data.allow === false) {
@@ -471,10 +437,16 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
       description,
       promptSnippet,
       parameters,
-      async execute(_toolCallId, params) {
-        const res = await callControl(\`/tools/\${encodeURIComponent(name)}\`, params as Record<string, unknown>);
+      async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+        const fromCtx = getSessionId(ctx);
+        const callerSessionId =
+          fromCtx !== "default" ? fromCtx : sseSessionId || "default";
+        const res = await callControl(\`/tools/\${encodeURIComponent(name)}\`, {
+          ...(params as Record<string, unknown>),
+          _callerSessionId: callerSessionId,
+        });
         if (!res) {
-          return toolResult("助手控制服务不可达（请确认设置中助手已开启）。");
+          return toolResult("工作台控制服务不可达（请确认设置中工作台已开启）。");
         }
         const text = typeof res.data.text === "string" ? res.data.text : JSON.stringify(res.data);
         return toolResult(text, res.data.details);
@@ -483,21 +455,53 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
   };
 
   registerControlTool(
-    "worker_create",
-    "创建托管 Worker",
-    "按三级目录（repo / general / task-group）后台创建普通 pi-web Worker 会话并发送首轮提示。一次性轻调研可设 ephemeral=true 自动归档；派发后请直接结束本轮等待异步回调，勿轮询。",
-    "Create a new pi-web conversation/worker session and send its first prompt (supports ephemeral auto-archive, optional provider/modelId/thinkingLevel and git worktree)",
+    "task_plan",
+    "登记多步任务计划",
+    "创建或更新当前编排会话关联的结构化任务单（AssistantTaskJob）与步骤清单，支持 externalKey 幂等防重。",
+    "Create or update a multi-step task job plan for the current orchestration conversation",
     Type.Object({
-      title: Type.String(),
-      goal: Type.String(),
-      prompt: Type.String(),
-      groupKind: Type.Union([Type.Literal("repo"), Type.Literal("general"), Type.Literal("task-group")]),
-      repoPath: Type.Optional(Type.String()),
-      worktreeBranch: Type.Optional(Type.String()),
-      groupSlug: Type.Optional(Type.String()),
-      groupLabel: Type.Optional(Type.String()),
+      jobId: Type.Optional(Type.String({ description: "可选：更新指定任务单 ID" })),
+      title: Type.String({ description: "任务单标题" }),
+      brief: Type.Optional(Type.String({ description: "任务背景与验收要点简述" })),
+      externalKey: Type.Optional(Type.String({ description: "可选：外部幂等防重键" })),
+      steps: Type.Array(
+        Type.Object({
+          id: Type.Optional(Type.String()),
+          title: Type.String(),
+          status: Type.Optional(
+            Type.Union([
+              Type.Literal("pending"),
+              Type.Literal("running"),
+              Type.Literal("done"),
+              Type.Literal("blocked"),
+            ]),
+          ),
+          workerTaskId: Type.Optional(Type.String()),
+          note: Type.Optional(Type.String()),
+        }),
+      ),
+    }),
+  );
+
+  registerControlTool(
+    "task_dispatch",
+    "派发目标目录执行对话",
+    "在目标项目目录后台创建执行对话（同仓并发自动创建隔离 Git Worktree）。独立任务默认 awaitCallback=false 派完即结束本轮由宿主盯梢入收件箱；多步串行依赖传 awaitCallback=true 等待无气泡回调接力。",
+    "Dispatch a background execution conversation in a target directory (auto Git worktree on concurrent same-repo tasks; default fire-and-track into inbox)",
+    Type.Object({
+      cwd: Type.String({ description: "目标执行目录绝对路径" }),
+      title: Type.String({ description: "执行任务标题" }),
+      goal: Type.Optional(Type.String({ description: "任务目标简述" })),
+      prompt: Type.String({ description: "发往执行对话的首轮完整指令与验收要求" }),
+      jobId: Type.Optional(Type.String({ description: "可选：关联任务单 ID" })),
+      stepId: Type.Optional(Type.String({ description: "可选：关联步骤 ID" })),
+      externalKey: Type.Optional(Type.String({ description: "可选：外部幂等防重键" })),
+      worktreeBranch: Type.Optional(Type.String({ description: "可选：显式指定创建的 Git Worktree 分支名" })),
+      awaitCallback: Type.Optional(
+        Type.Boolean({ description: "默认 false（派完即退场直推收件箱）；串行依赖需后续接力时设为 true" }),
+      ),
       ephemeral: Type.Optional(
-        Type.Boolean({ description: "一次性轻调研设为 true，首轮完成后自动标记 completed 并归档会话" }),
+        Type.Boolean({ description: "一次性轻任务设为 true，首轮完成后直接标 completed 并自动归档" }),
       ),
       provider: Type.Optional(Type.String({ description: "可选：指定模型 provider" })),
       modelId: Type.Optional(Type.String({ description: "可选：指定模型 modelId" })),
@@ -506,25 +510,12 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
   );
 
   registerControlTool(
-    "worker_open_tab",
-    "打开 Worker 页签",
-    "在桌面端打开或聚焦指定 Worker 会话页签，可选右侧分屏对照。",
-    "Open or focus a conversation/worker tab in the desktop window (optionally split to the right)",
-    Type.Object({
-      sessionId: Type.Optional(Type.String()),
-      taskId: Type.Optional(Type.String()),
-      splitRight: Type.Optional(Type.Boolean()),
-    }),
-  );
-
-  registerControlTool(
-    "worker_send",
-    "向 Worker 发送指令",
-    "向受托管 Worker 发送下一轮提示（prompt / steer / followUp）或中止（abort）。",
-    "Send a follow-up/steer prompt to a managed worker conversation or abort it",
+    "task_send",
+    "续推或中止执行对话",
+    "向受托管执行对话发送后续指令（prompt / steer / followUp，上限 10 次）或中止运行（abort）。",
+    "Send a follow-up/steer prompt to a managed execution conversation or abort it",
     Type.Object({
       taskId: Type.String(),
-      message: Type.Optional(Type.String()),
       mode: Type.Optional(
         Type.Union([
           Type.Literal("prompt"),
@@ -533,134 +524,103 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
           Type.Literal("abort"),
         ]),
       ),
-      resumeFromTakeover: Type.Optional(Type.Boolean()),
+      message: Type.Optional(Type.String()),
     }),
   );
 
   registerControlTool(
-    "worker_complete",
-    "结项并归档 Worker",
-    "将已完成使命的受托管 Worker 标记为 completed，默认同时归档会话以免堆积。",
-    "Mark a finished managed worker task as completed and archive its session",
-    Type.Object({
-      taskId: Type.String(),
-      archive: Type.Optional(Type.Boolean({ description: "是否同时归档会话（默认 true）" })),
-      summary: Type.Optional(Type.String({ description: "可选结项摘要" })),
-    }),
-  );
-
-  registerControlTool(
-    "worker_adopt",
-    "接管手动会话",
-    "把用户通过 # 引用移交的手动 pi-web 会话收编为受托管 Worker。",
-    "Adopt a user-referenced (#session) manual pi-web conversation as a managed worker",
+    "task_adopt",
+    "收编现有会话",
+    "将既有 pi-web 会话（如 #session:<UUID>）纳入后台盯梢与收件箱管理。",
+    "Adopt an existing pi-web conversation (#session) into managed task tracking",
     Type.Object({
       sessionId: Type.String(),
-      goal: Type.String(),
       title: Type.Optional(Type.String()),
+      goal: Type.Optional(Type.String()),
+      jobId: Type.Optional(Type.String()),
+      externalKey: Type.Optional(Type.String()),
+      awaitCallback: Type.Optional(Type.Boolean()),
     }),
   );
 
   registerControlTool(
-    "worker_list",
-    "列出托管 Worker",
-    "查看当前受托管的 Worker 任务列表与状态。",
-    "List managed worker conversations and their status",
-    Type.Object({ includeFinished: Type.Optional(Type.Boolean()) }),
+    "task_finish",
+    "结项并推送收件箱",
+    "完成当前任务单（或独立任务/巡检报告），写入桌面任务收件箱并默认自动归档当前已完结的编排会话。",
+    "Finish a task job or patrol summary, push result to desktop inbox, and auto-archive the orchestrator conversation",
+    Type.Object({
+      jobId: Type.Optional(Type.String()),
+      taskId: Type.Optional(Type.String()),
+      status: Type.Optional(
+        Type.Union([
+          Type.Literal("ready_for_review"),
+          Type.Literal("completed"),
+          Type.Literal("failed"),
+          Type.Literal("cancelled"),
+        ]),
+      ),
+      summary: Type.String({ description: "面向用户验收的清晰结果摘要" }),
+      archiveOrchestrator: Type.Optional(
+        Type.Boolean({ description: "无运行中子任务时是否自动归档当前编排会话（默认 true）" }),
+      ),
+    }),
   );
 
   registerControlTool(
-    "worker_read",
-    "读取 Worker 会话摘要",
-    "读取指定 taskId 或 sessionId 的近期对话条目。",
-    "Read recent messages from a worker or pi-web conversation",
+    "task_list",
+    "查询任务台账",
+    "列出当前活跃（及可选历史）任务单步骤进度与执行会话状态、目录、Worktree 分支摘要。",
+    "List active (and optionally finished) task jobs and managed execution conversations",
+    Type.Object({
+      includeFinished: Type.Optional(Type.Boolean()),
+      jobId: Type.Optional(Type.String()),
+      externalKey: Type.Optional(Type.String()),
+    }),
+  );
+
+  registerControlTool(
+    "task_read",
+    "读取执行会话消息",
+    "读取指定 taskId 或 sessionId 的近期对话尾部消息摘要。",
+    "Read recent tail messages from a managed task or pi-web conversation",
     Type.Object({
       taskId: Type.Optional(Type.String()),
       sessionId: Type.Optional(Type.String()),
-      tail: Type.Optional(Type.Number()),
+      tail: Type.Optional(Type.Number({ description: "默认 12，上限 50" })),
     }),
   );
 
   registerControlTool(
-    "worker_search",
-    "搜索 pi-web 会话",
-    "调用上游 /api/sessions/search 跨会话关键词检索。",
-    "Search across pi-web conversations by keyword",
-    Type.Object({ query: Type.String() }),
-  );
-
-  registerControlTool(
-    "worker_archive_group",
-    "归档 Worker 任务组",
-    "批量归档任务组下会话，可选安全清理干净的 Git worktree（脏工作区自动保留）。",
-    "Archive a worker task group and optionally clean up clean git worktrees",
+    "task_open_tab",
+    "在桌面打开会话页签",
+    "在桌面窗口打开或聚焦目标会话页签，可选右侧分屏对照。",
+    "Open or focus a task/conversation tab in the desktop window (optionally split right)",
     Type.Object({
-      groupRoot: Type.Optional(Type.String()),
-      taskIds: Type.Optional(Type.Array(Type.String())),
-      cleanupWorktrees: Type.Optional(Type.Boolean()),
-    }),
-  );
-
-  registerControlTool(
-    "memory_read",
-    "读取助手记忆",
-    "读取 memory/ 目录下的文件（如 MEMORY.md、SCRATCHPAD.md、daily/YYYY-MM-DD.md、notes/*.md）。",
-    "Read a file under assistant memory/ (MEMORY.md, SCRATCHPAD.md, daily/, notes/)",
-    Type.Object({ path: Type.String({ description: "相对于 memory/ 的路径" }) }),
-  );
-
-  registerControlTool(
-    "memory_search",
-    "搜索助手记忆",
-    "在 memory/ 目录下按多词相关性与近期权重检索历史笔记与日志（支持空格多词与双引号短语）。",
-    "Search assistant memory/ markdown files with multi-term relevance scoring",
-    Type.Object({ query: Type.String({ description: "检索关键词（支持空格分隔多词）" }) }),
-  );
-
-  registerControlTool(
-    "memory_write",
-    "写入助手记忆",
-    "写入或追加 memory/ 目录下的文件。",
-    "Write or append to a file under assistant memory/",
-    Type.Object({
-      path: Type.String({ description: "相对于 memory/ 的路径" }),
-      content: Type.String({ description: "写入内容" }),
-      mode: Type.Optional(Type.Union([Type.Literal("overwrite"), Type.Literal("append")])),
-    }),
-  );
-
-  registerControlTool(
-    "scratchpad",
-    "活跃待办清单",
-    "读取、覆盖或追加 memory/SCRATCHPAD.md 当前活跃待办。",
-    "Read or update active TODO items in memory/SCRATCHPAD.md",
-    Type.Object({
-      action: Type.Union([Type.Literal("read"), Type.Literal("set"), Type.Literal("append")]),
-      content: Type.Optional(Type.String({ description: "写入或追加内容" })),
+      taskId: Type.Optional(Type.String()),
+      sessionId: Type.Optional(Type.String()),
+      splitRight: Type.Optional(Type.Boolean()),
     }),
   );
 
   registerControlTool(
     "schedule_list",
     "查看定时任务",
-    "列出所有定时任务及下次触发时间。",
-    "List scheduled assistant tasks",
+    "列出全部定时/延时任务与下次触发时间。",
+    "List scheduled tasks and their next trigger timestamps",
     Type.Object({}),
   );
 
   registerControlTool(
     "schedule_upsert",
     "创建或更新定时任务",
-    "创建或修改主进程常驻定时任务：支持周期 cron（标准 5 字段）或一次性延时触发（kind=once + delaySeconds/runAt），以及 notifyOn=alert-only 无事静默巡检。",
-    "Create or update a scheduled assistant task (supports cron or one-shot delaySeconds/runAt, and alert-only silent heartbeat)",
+    "创建或更新主进程常驻定时任务：支持周期 cron（标准 5 字段）或一次性延时触发（kind=once + delaySeconds/runAt），以及 notifyOn=alert-only 无异常回复 [NO_ALERT] 静默巡检。",
+    "Create or update a scheduled task (supports 5-field cron or one-shot delaySeconds/runAt, and alert-only [NO_ALERT] silent heartbeat)",
     Type.Object({
       id: Type.Optional(Type.String()),
       name: Type.String(),
       kind: Type.Optional(Type.Union([Type.Literal("cron"), Type.Literal("once")])),
       cron: Type.Optional(Type.String({ description: "kind=cron 时的标准 5 字段 cron 表达式" })),
-      delaySeconds: Type.Optional(
-        Type.Number({ description: "kind=once 时的延时秒数（如 1200 表示 20 分钟后触发）" }),
-      ),
+      delaySeconds: Type.Optional(Type.Number({ description: "kind=once 时的延时秒数" })),
       runAt: Type.Optional(
         Type.Union([Type.String(), Type.Number()], {
           description: "kind=once 时的触发时间（ISO 8601 字符串或毫秒时间戳）",
@@ -671,11 +631,10 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
           description: "alert-only 表示无异常回复 [NO_ALERT] 时静默归档不打扰用户",
         }),
       ),
-      prompt: Type.Optional(Type.String({ description: "template=memory-sleep-review 时可省略" })),
+      prompt: Type.String({ description: "触发时执行的任务提示词" }),
       enabled: Type.Optional(Type.Boolean()),
       timeoutMs: Type.Optional(Type.Number()),
       missedPolicy: Type.Optional(Type.Union([Type.Literal("skip"), Type.Literal("run-once")])),
-      template: Type.Optional(Type.Union([Type.Literal("custom"), Type.Literal("memory-sleep-review")])),
       provider: Type.Optional(Type.String({ description: "可选：指定模型 provider" })),
       modelId: Type.Optional(Type.String({ description: "可选：指定模型 modelId" })),
       thinkingLevel: Type.Optional(Type.String({ description: "可选：指定 thinkingLevel" })),
@@ -686,15 +645,15 @@ export default function assistantCoreExtension(pi: ExtensionAPI): void {
     "schedule_delete",
     "删除定时任务",
     "删除指定 ID 的定时任务。",
-    "Delete a scheduled assistant task by id",
+    "Delete a scheduled task by id",
     Type.Object({ id: Type.String() }),
   );
 
   registerControlTool(
     "schedule_run_now",
-    "立即运行定时任务",
-    "立即触发一次指定定时任务。",
-    "Trigger a scheduled assistant task immediately",
+    "立即触发定时任务",
+    "非阻塞立即在后台触发一次指定定时任务。",
+    "Trigger a scheduled task immediately in the background",
     Type.Object({ id: Type.String() }),
   );
 }

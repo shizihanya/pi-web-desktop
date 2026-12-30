@@ -31,7 +31,6 @@ const assistantStatusText = el<HTMLSpanElement>("assistant-status-text");
 const assistantRetryTrust = el<HTMLButtonElement>("assistant-retry-trust");
 const assistantEnabledRow = el<HTMLLabelElement>("assistant-enabled-row");
 const assistantEnabled = el<HTMLInputElement>("assistant-enabled");
-const assistantDisplayName = el<HTMLInputElement>("assistant-display-name");
 const assistantModelMode = el<HTMLSelectElement>("assistant-model-mode");
 const assistantRefreshModels = el<HTMLButtonElement>("assistant-refresh-models");
 const assistantModelCustomRow = el<HTMLDivElement>("assistant-model-custom-row");
@@ -40,14 +39,11 @@ const assistantThinkingLevel = el<HTMLSelectElement>("assistant-thinking-level")
 const assistantModelsNote = el<HTMLElement>("assistant-models-note");
 const assistantPermissionMode = el<HTMLSelectElement>("assistant-permission-mode");
 const assistantWorkerNotify = el<HTMLSelectElement>("assistant-worker-notify");
-const assistantMaxAutoTurns = el<HTMLInputElement>("assistant-max-auto-turns");
 const assistantHideNormal = el<HTMLInputElement>("assistant-hide-normal");
-const assistantBuiltinMemory = el<HTMLInputElement>("assistant-builtin-memory");
 const schedNewBtn = el<HTMLButtonElement>("assistant-schedule-new");
 const schedRefreshBtn = el<HTMLButtonElement>("assistant-schedule-refresh");
 const schedForm = el<HTMLDivElement>("assistant-schedule-form");
 const schedName = el<HTMLInputElement>("sched-name");
-const schedTemplate = el<HTMLSelectElement>("sched-template");
 const schedPreset = el<HTMLSelectElement>("sched-preset");
 const schedCronField = el<HTMLLabelElement>("sched-cron-field");
 const schedCron = el<HTMLInputElement>("sched-cron");
@@ -56,7 +52,6 @@ const schedDelayMinutes = el<HTMLInputElement>("sched-delay-minutes");
 const schedNotifyOn = el<HTMLSelectElement>("sched-notify-on");
 const schedMissed = el<HTMLSelectElement>("sched-missed");
 const schedPreviewNote = el<HTMLDivElement>("sched-preview-note");
-const schedPromptLabel = el<HTMLSpanElement>("sched-prompt-label");
 const schedPrompt = el<HTMLTextAreaElement>("sched-prompt");
 const schedCancelBtn = el<HTMLButtonElement>("sched-cancel");
 const schedSaveBtn = el<HTMLButtonElement>("sched-save");
@@ -103,29 +98,8 @@ let schedulePollTimer: ReturnType<typeof setTimeout> | null = null;
 let schedulePreviewTimer: ReturnType<typeof setTimeout> | null = null;
 let schedulePreviewSeq = 0;
 let scheduleDelayTouched = false;
-let scheduleCronTouched = false;
 
 const KNOWN_CRON_PRESETS = new Set(["0 9 * * *", "0 9 * * 1-5", "0 23 * * *", "*/30 * * * *"]);
-
-const SLEEP_REVIEW_DEFAULT_PROMPT = [
-  "执行一次记忆睡眠蒸馏（只生成提案，禁止直接修改或覆盖 MEMORY.md）：",
-  "1. 使用 memory_read 读取 memory/MEMORY.md（如存在）以及下列近期 memory/daily/ 日志；",
-  "2. 去重、消解矛盾、剔除已过期临时过程垃圾，提炼值得长期沉淀的偏好、约定、事实与项目别名；",
-  "3. 输出一份结构化「MEMORY.md 更新提案」，明确标注【新增】/【修改】/【建议移除】及依据来源；",
-  "4. 不要调用 memory_write 覆盖 MEMORY.md，等待用户在助手主对话确认后再合并写入。",
-].join("\n");
-
-function stripSleepDefaultPrompt(raw?: string): string {
-  const trimmed = raw?.trim() ?? "";
-  if (!trimmed || trimmed === SLEEP_REVIEW_DEFAULT_PROMPT) return "";
-  if (trimmed.startsWith(SLEEP_REVIEW_DEFAULT_PROMPT)) {
-    return trimmed
-      .slice(SLEEP_REVIEW_DEFAULT_PROMPT.length)
-      .replace(/^\s*补充要求[:：]?\s*/u, "")
-      .trim();
-  }
-  return trimmed;
-}
 
 function clearSchedulePollTimer(): void {
   if (schedulePollTimer !== null) {
@@ -309,30 +283,10 @@ async function refreshScheduleTriggerPreview(): Promise<void> {
   }
 }
 
-function updateScheduleTemplateHint(): void {
-  const isSleep = schedTemplate.value === "memory-sleep-review";
-  schedPromptLabel.textContent = isSleep ? "补充要求（留空使用睡眠蒸馏默认提示词）" : "任务提示词";
-  schedPrompt.placeholder = isSleep
-    ? "留空即可自动读取近期 daily/ 日志生成 MEMORY.md 更新提案…"
-    : "定时触发时在后台临时会话中执行的指令…";
-  if (isSleep) {
-    if (!schedName.value.trim()) schedName.value = "睡眠记忆蒸馏";
-    if (!isOnceScheduleMode() && (!schedCron.value.trim() || (!editingScheduleId && !scheduleCronTouched))) {
-      schedCron.value = "0 23 * * *";
-      schedPreset.value = "cron:0 23 * * *";
-    }
-    schedNotifyOn.value = "always";
-  }
-  scheduleTriggerPreviewRefresh();
-}
-
 function openScheduleForm(item?: AssistantScheduleListItem): void {
   editingScheduleId = item?.id ?? null;
   scheduleDelayTouched = false;
-  scheduleCronTouched = Boolean(item?.cron?.trim());
   schedName.value = item?.name ?? "";
-  const isSleep = item?.template === "memory-sleep-review";
-  schedTemplate.value = isSleep ? "memory-sleep-review" : "custom";
   if (item?.kind === "once") {
     schedPreset.value = "once:delay";
     const remainMin =
@@ -349,10 +303,10 @@ function openScheduleForm(item?: AssistantScheduleListItem): void {
   }
   schedNotifyOn.value = item?.notifyOn === "alert-only" ? "alert-only" : "always";
   schedMissed.value = item?.missedPolicy === "run-once" ? "run-once" : "skip";
-  schedPrompt.value = isSleep ? stripSleepDefaultPrompt(item?.prompt) : item?.prompt ?? "";
+  schedPrompt.value = item?.prompt ?? "";
   syncScheduleModeVisibility();
   schedForm.hidden = false;
-  updateScheduleTemplateHint();
+  scheduleTriggerPreviewRefresh();
   schedName.focus();
 }
 
@@ -374,7 +328,7 @@ function renderAssistantSchedules(list: AssistantScheduleListItem[]): void {
   if (list.length === 0) {
     const empty = document.createElement("li");
     empty.className = "schedule-empty";
-    empty.textContent = "暂无定时任务。可点击右上角「新建任务」或在助手对话中直接添加。";
+    empty.textContent = "暂无定时任务。可点击右上角「新建任务」或在工作台对话中直接添加。";
     schedList.append(empty);
     return;
   }
@@ -407,7 +361,6 @@ function renderAssistantSchedules(list: AssistantScheduleListItem[]): void {
           enabled: toggle.checked,
           timeoutMs: item.timeoutMs,
           missedPolicy: item.missedPolicy,
-          template: item.template,
         });
         renderAssistantSchedules(res.schedules);
         setStatus(
@@ -433,12 +386,6 @@ function renderAssistantSchedules(list: AssistantScheduleListItem[]): void {
       const badge = document.createElement("span");
       badge.className = "schedule-badge";
       badge.textContent = "静默巡检";
-      titleWrap.append(badge);
-    }
-    if (item.template === "memory-sleep-review") {
-      const badge = document.createElement("span");
-      badge.className = "schedule-badge is-template";
-      badge.textContent = "睡眠蒸馏";
       titleWrap.append(badge);
     }
     if (item.running) {
@@ -680,14 +627,14 @@ function renderAssistantStatus(next: SettingsView): void {
   if (st.degraded) {
     assistantStatusBox.hidden = false;
     assistantStatusBox.className = "assistant-status is-err";
-    assistantStatusText.textContent = st.reason ?? "助手处于降级状态，不影响普通聊天。";
+    assistantStatusText.textContent = st.reason ?? "工作台处于降级状态，不影响普通聊天。";
     assistantRetryTrust.hidden = false;
     return;
   }
   if (next.assistant.enabled && st.ready && !st.workspaceTrusted) {
     assistantStatusBox.hidden = false;
     assistantStatusBox.className = "assistant-status is-warn";
-    assistantStatusText.textContent = "助手专属工作区尚未完成信任授权。";
+    assistantStatusText.textContent = "工作台专属目录尚未完成信任授权。";
     assistantRetryTrust.hidden = false;
     return;
   }
@@ -708,10 +655,6 @@ function syncDirtyState(): void {
     remoteEnabled.checked !== view.remoteAccessEnabled ||
     (passwordTouched && password.value.trim().length > 0);
   const selectedModel = readSelectedModel();
-  const parsedTurns = Math.trunc(Number(assistantMaxAutoTurns.value));
-  const clampedTurns = Number.isFinite(parsedTurns)
-    ? Math.min(20, Math.max(1, parsedTurns))
-    : view.assistant.maxAutoTurns;
   const dirty =
     restartChanged ||
     (closeBehavior.value === "quit" ? "quit" : "tray") !== view.closeBehavior ||
@@ -720,13 +663,10 @@ function syncDirtyState(): void {
     restoreTabs.checked !== view.restoreTabs ||
     notificationsEnabled.checked !== view.notificationsEnabled ||
     assistantEnabled.checked !== view.assistant.enabled ||
-    (assistantDisplayName.value.trim() || "助手") !== view.assistant.displayName ||
     !sameModel(selectedModel, view.assistant.model) ||
     assistantPermissionMode.value !== view.assistant.permissionMode ||
     assistantWorkerNotify.value !== view.assistant.workerNotifyMode ||
-    clampedTurns !== view.assistant.maxAutoTurns ||
-    assistantHideNormal.checked !== view.assistant.hideAssistantInNormalTabs ||
-    assistantBuiltinMemory.checked !== view.assistant.builtinMemoryEnabled;
+    assistantHideNormal.checked !== view.assistant.hideAssistantInNormalTabs;
 
   saveButton.classList.toggle("primary", !restartChanged);
   saveRestartButton.classList.toggle("primary", restartChanged);
@@ -781,15 +721,12 @@ function render(next: SettingsView): void {
   assistantEnabled.checked = next.assistant.enabled;
   assistantEnabled.disabled = next.assistantStatus.disabledByEnv;
   assistantEnabledRow.classList.toggle("disabled", next.assistantStatus.disabledByEnv);
-  assistantDisplayName.value = next.assistant.displayName;
   assistantModelMode.value = next.assistant.model ? "custom" : "default";
   assistantModelCustomRow.hidden = !next.assistant.model;
   renderAssistantModelOptions(assistantSavedModel);
   assistantPermissionMode.value = next.assistant.permissionMode;
   assistantWorkerNotify.value = next.assistant.workerNotifyMode;
-  assistantMaxAutoTurns.value = String(next.assistant.maxAutoTurns);
   assistantHideNormal.checked = next.assistant.hideAssistantInNormalTabs;
-  assistantBuiltinMemory.checked = next.assistant.builtinMemoryEnabled;
   renderAssistantStatus(next);
   port.value = String(next.port);
   portNote.textContent = `端口被占用时会自动尝试 ${next.portFallbackRange[0]}–${next.portFallbackRange[1]}。`;
@@ -828,11 +765,6 @@ function render(next: SettingsView): void {
 
 function collect(): Parameters<typeof window.piWebSettings.save>[0] {
   const passwordValue = password.value.trim();
-  const displayName = assistantDisplayName.value.trim() || "助手";
-  const maxTurnsRaw = Math.trunc(Number(assistantMaxAutoTurns.value));
-  const maxAutoTurns = Number.isFinite(maxTurnsRaw)
-    ? Math.min(20, Math.max(1, maxTurnsRaw))
-    : 5;
   const permissionMode: AssistantPermissionMode =
     assistantPermissionMode.value === "auto" || assistantPermissionMode.value === "ask"
       ? assistantPermissionMode.value
@@ -850,13 +782,10 @@ function collect(): Parameters<typeof window.piWebSettings.save>[0] {
     notificationsEnabled: notificationsEnabled.checked,
     assistant: {
       enabled: assistantEnabled.checked,
-      displayName,
       model: readSelectedModel(),
       permissionMode,
       workerNotifyMode,
-      maxAutoTurns,
       hideAssistantInNormalTabs: assistantHideNormal.checked,
-      builtinMemoryEnabled: assistantBuiltinMemory.checked,
     },
     remoteAccess: {
       enabled: remoteEnabled.checked,
@@ -1028,7 +957,6 @@ async function main(): Promise<void> {
     assistantPermissionMode,
     assistantWorkerNotify,
     assistantHideNormal,
-    assistantBuiltinMemory,
     assistantThinkingLevel,
     port,
   ]) {
@@ -1037,7 +965,7 @@ async function main(): Promise<void> {
       syncDirtyState();
     });
   }
-  for (const field of [port, assistantDisplayName, assistantMaxAutoTurns]) {
+  for (const field of [port]) {
     field.addEventListener("input", () => {
       lastExplicitStatus = false;
       syncDirtyState();
@@ -1064,13 +992,13 @@ async function main(): Promise<void> {
   });
   assistantRetryTrust.addEventListener("click", async () => {
     assistantRetryTrust.disabled = true;
-    setStatus("正在重试助手工作区授权…");
+    setStatus("正在重试工作台目录授权…");
     try {
       const next = await window.piWebSettings.retryAssistantTrust();
       render(next);
       void refreshAssistantSchedules();
       setStatus(
-        next.assistantStatus.ready ? "助手工作区授权已完成。" : next.assistantStatus.reason ?? "授权仍未完成。",
+        next.assistantStatus.ready ? "工作台目录授权已完成。" : next.assistantStatus.reason ?? "授权仍未完成。",
         next.assistantStatus.ready ? "ok" : "err",
       );
     } catch (error) {
@@ -1081,21 +1009,18 @@ async function main(): Promise<void> {
   });
   schedNewBtn.addEventListener("click", () => openScheduleForm());
   schedRefreshBtn.addEventListener("click", () => void refreshAssistantSchedules());
-  schedTemplate.addEventListener("change", () => updateScheduleTemplateHint());
   schedPreset.addEventListener("change", () => {
     const val = schedPreset.value;
     if (val === "once:delay") {
       scheduleDelayTouched = true;
       schedMissed.value = "run-once";
     } else if (val.startsWith("cron:") && val !== "cron:custom") {
-      scheduleCronTouched = true;
       schedCron.value = val.slice("cron:".length);
     }
     syncScheduleModeVisibility();
     scheduleTriggerPreviewRefresh();
   });
   schedCron.addEventListener("input", () => {
-    scheduleCronTouched = true;
     const trimmed = schedCron.value.trim();
     schedPreset.value = KNOWN_CRON_PRESETS.has(trimmed) ? `cron:${trimmed}` : "cron:custom";
     scheduleTriggerPreviewRefresh();
@@ -1106,8 +1031,6 @@ async function main(): Promise<void> {
   });
   schedCancelBtn.addEventListener("click", () => closeScheduleForm());
   schedSaveBtn.addEventListener("click", () => {
-    const template =
-      schedTemplate.value === "memory-sleep-review" ? "memory-sleep-review" : "custom";
     const existing = editingScheduleId
       ? assistantSchedules.find((s) => s.id === editingScheduleId)
       : undefined;
@@ -1132,7 +1055,6 @@ async function main(): Promise<void> {
         notifyOn,
         prompt: schedPrompt.value.trim(),
         missedPolicy: schedMissed.value === "run-once" ? "run-once" : "skip",
-        template,
       });
       renderAssistantSchedules(res.schedules);
       if (res.ok) {

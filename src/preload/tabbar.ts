@@ -1,5 +1,11 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type {
+  AssistantTaskAbortInput,
+  AssistantTaskAcceptInput,
+  AssistantTaskActionResult,
+  AssistantTaskOpenSessionInput,
+  AssistantTaskPanelApi,
+  AssistantTaskPanelSnapshot,
   DraftApi,
   DraftImageData,
   DraftSendResult,
@@ -164,3 +170,50 @@ const draftApi: DraftApi = {
 contextBridge.exposeInMainWorld("piWebTabs", api);
 contextBridge.exposeInMainWorld("piWebShell", shellApi);
 contextBridge.exposeInMainWorld("piWebDrafts", draftApi);
+
+// 任务 & 收件箱抽屉：同样内联通道名（sandbox 模式不能 require 共享 chunk），
+// 必须与 src/shared/types.ts 的 ASSISTANT_INBOX_IPC 保持一致。
+const TASK_CH = {
+  get: "assistant-tasks:get",
+  open: "assistant-tasks:open",
+  close: "assistant-tasks:close",
+  toggle: "assistant-tasks:toggle",
+  setWidth: "assistant-tasks:set-width",
+  markRead: "assistant-tasks:mark-read",
+  markAllRead: "assistant-tasks:mark-all-read",
+  dismiss: "assistant-tasks:dismiss",
+  restore: "assistant-tasks:restore",
+  accept: "assistant-tasks:accept",
+  abort: "assistant-tasks:abort",
+  openSession: "assistant-tasks:open-session",
+  changedEvent: "assistant-tasks:changed",
+} as const;
+
+const assistantTaskApi: AssistantTaskPanelApi = {
+  get: () => ipcRenderer.invoke(TASK_CH.get) as Promise<AssistantTaskPanelSnapshot>,
+  open: () => ipcRenderer.invoke(TASK_CH.open) as Promise<void>,
+  close: () => ipcRenderer.invoke(TASK_CH.close) as Promise<void>,
+  toggle: () => ipcRenderer.invoke(TASK_CH.toggle) as Promise<void>,
+  setWidth: (px: number) => ipcRenderer.invoke(TASK_CH.setWidth, px) as Promise<void>,
+  markRead: (itemId: string) =>
+    ipcRenderer.invoke(TASK_CH.markRead, itemId) as Promise<AssistantTaskActionResult>,
+  markAllRead: () =>
+    ipcRenderer.invoke(TASK_CH.markAllRead) as Promise<AssistantTaskActionResult>,
+  dismiss: (itemId: string) =>
+    ipcRenderer.invoke(TASK_CH.dismiss, itemId) as Promise<AssistantTaskActionResult>,
+  restore: (itemId: string) =>
+    ipcRenderer.invoke(TASK_CH.restore, itemId) as Promise<AssistantTaskActionResult>,
+  accept: (input: AssistantTaskAcceptInput) =>
+    ipcRenderer.invoke(TASK_CH.accept, input) as Promise<AssistantTaskActionResult>,
+  abort: (input: AssistantTaskAbortInput) =>
+    ipcRenderer.invoke(TASK_CH.abort, input) as Promise<AssistantTaskActionResult>,
+  openSession: (input: AssistantTaskOpenSessionInput) =>
+    ipcRenderer.invoke(TASK_CH.openSession, input) as Promise<AssistantTaskActionResult>,
+  onChange: (cb) => {
+    const handler = (_event: unknown, snapshot: AssistantTaskPanelSnapshot) => cb(snapshot);
+    ipcRenderer.on(TASK_CH.changedEvent, handler);
+    return () => ipcRenderer.off(TASK_CH.changedEvent, handler);
+  },
+};
+
+contextBridge.exposeInMainWorld("piWebAssistantTasks", assistantTaskApi);

@@ -1,6 +1,12 @@
 import { app, BrowserWindow, ipcMain, shell, type WebContents } from "electron";
-import { DRAFT_IPC, IPC, NOTIFICATION_IPC, TAB_IPC } from "../shared/types";
+import { ASSISTANT_INBOX_IPC, DRAFT_IPC, IPC, NOTIFICATION_IPC, TAB_IPC } from "../shared/types";
+import type {
+  AssistantTaskAbortInput,
+  AssistantTaskAcceptInput,
+  AssistantTaskOpenSessionInput,
+} from "../shared/types";
 import type { DraftWorkspace } from "./tabs/draft-workspace";
+import type { TaskPanelController } from "./assistant/task-panel-controller";
 import type { SplitPreset } from "../shared/split";
 import type { DropSide } from "../shared/split-model";
 import type { DropPreview } from "../shared/types";
@@ -108,6 +114,52 @@ export function registerDraftIpc(provider: () => DraftWorkspace | null): void {
   ipcMain.handle(DRAFT_IPC.send, () =>
     withDrafts((drafts) => drafts.send()) ??
     ({ ok: false, reason: "独立输入工作区尚未就绪" } as const),
+  );
+}
+
+/**
+ * 任务 & 收件箱抽屉 IPC：页签栏抽屉 UI ↔ TaskPanelController。
+ */
+export function registerAssistantTaskIpc(provider: () => TaskPanelController | null): void {
+  const withPanel = <T>(fn: (panel: TaskPanelController) => T): T | null => {
+    const panel = provider();
+    return panel ? fn(panel) : null;
+  };
+
+  ipcMain.handle(ASSISTANT_INBOX_IPC.get, () => withPanel((panel) => panel.snapshot()));
+  ipcMain.handle(ASSISTANT_INBOX_IPC.open, () => withPanel((panel) => panel.open()));
+  ipcMain.handle(ASSISTANT_INBOX_IPC.close, () => withPanel((panel) => panel.close()));
+  ipcMain.handle(ASSISTANT_INBOX_IPC.toggle, () => withPanel((panel) => panel.toggle()));
+  ipcMain.handle(ASSISTANT_INBOX_IPC.setWidth, (_event, px: number) =>
+    withPanel((panel) => panel.setWidth(Number(px))),
+  );
+  ipcMain.handle(ASSISTANT_INBOX_IPC.markRead, (_event, itemId: string) =>
+    withPanel((panel) => panel.markRead(String(itemId ?? ""))) ??
+    ({ ok: false, error: "任务面板尚未就绪" } as const),
+  );
+  ipcMain.handle(ASSISTANT_INBOX_IPC.markAllRead, () =>
+    withPanel((panel) => panel.markAllRead()) ??
+    ({ ok: false, error: "任务面板尚未就绪" } as const),
+  );
+  ipcMain.handle(ASSISTANT_INBOX_IPC.dismiss, (_event, itemId: string) =>
+    withPanel((panel) => panel.dismiss(String(itemId ?? ""))) ??
+    ({ ok: false, error: "任务面板尚未就绪" } as const),
+  );
+  ipcMain.handle(ASSISTANT_INBOX_IPC.restore, (_event, itemId: string) =>
+    withPanel((panel) => panel.restore(String(itemId ?? ""))) ??
+    ({ ok: false, error: "任务面板尚未就绪" } as const),
+  );
+  ipcMain.handle(ASSISTANT_INBOX_IPC.accept, (_event, input: AssistantTaskAcceptInput) =>
+    withPanel((panel) => panel.accept(input ?? {})) ??
+    ({ ok: false, error: "任务面板尚未就绪" } as const),
+  );
+  ipcMain.handle(ASSISTANT_INBOX_IPC.abort, (_event, input: AssistantTaskAbortInput) =>
+    withPanel((panel) => panel.abort(input ?? {})) ??
+    ({ ok: false, error: "任务面板尚未就绪" } as const),
+  );
+  ipcMain.handle(ASSISTANT_INBOX_IPC.openSession, (_event, input: AssistantTaskOpenSessionInput) =>
+    withPanel((panel) => panel.openSession(input ?? { sessionId: "" })) ??
+    ({ ok: false, error: "任务面板尚未就绪" } as const),
   );
 }
 

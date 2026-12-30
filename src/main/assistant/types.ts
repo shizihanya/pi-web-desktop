@@ -1,5 +1,5 @@
 /**
- * 全局助手 Assistant（PLAN-05 Phase 1）核心类型与纯逻辑。
+ * 通用双层任务编排与桌面任务收件箱（PLAN-06）核心类型与纯逻辑。
  *
  * 注意：本模块不 import electron，以便 node --experimental-strip-types 回归脚本直接导入。
  */
@@ -8,6 +8,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type {
+  AssistantInboxItem,
+  AssistantInboxKind,
+  AssistantInboxSeverity,
   AssistantModelOption,
   AssistantModelOverride,
   AssistantModelsCatalog,
@@ -23,10 +26,26 @@ import type {
   AssistantScheduleUpsertInput,
   AssistantSettings,
   AssistantSettingsPatch,
+  AssistantTaskAbortInput,
+  AssistantTaskAcceptInput,
+  AssistantTaskActionResult,
+  AssistantTaskJob,
+  AssistantTaskOpenSessionInput,
+  AssistantTaskPanelApi,
+  AssistantTaskPanelSnapshot,
+  AssistantTaskStep,
+  ManagedWorkerStatus,
+  ManagedWorkerTask,
+  TaskJobSource,
+  TaskJobStatus,
+  TaskStepStatus,
   WorkerNotifyMode,
 } from "../../shared/types.ts";
 
 export type {
+  AssistantInboxItem,
+  AssistantInboxKind,
+  AssistantInboxSeverity,
   AssistantModelOption,
   AssistantModelOverride,
   AssistantModelsCatalog,
@@ -42,25 +61,47 @@ export type {
   AssistantScheduleUpsertInput,
   AssistantSettings,
   AssistantSettingsPatch,
+  AssistantTaskAbortInput,
+  AssistantTaskAcceptInput,
+  AssistantTaskActionResult,
+  AssistantTaskJob,
+  AssistantTaskOpenSessionInput,
+  AssistantTaskPanelApi,
+  AssistantTaskPanelSnapshot,
+  AssistantTaskStep,
+  ManagedWorkerStatus,
+  ManagedWorkerTask,
+  TaskJobSource,
+  TaskJobStatus,
+  TaskStepStatus,
   WorkerNotifyMode,
 };
 
 export interface AssistantState {
-  version: 1;
-  mainSessionId: string | null;
+  version: 2;
   workspaceTrusted: boolean;
   bootReconciledAt?: number;
 }
 
-export const DEFAULT_ASSISTANT_DISPLAY_NAME = "助手";
-export const MAX_ASSISTANT_DISPLAY_NAME_LENGTH = 24;
-export const MIN_AUTO_TURNS = 1;
-export const MAX_AUTO_TURNS = 20;
-export const DEFAULT_MAX_AUTO_TURNS = 5;
+export interface PersistedTaskStoreV2 {
+  version: 2;
+  jobs: AssistantTaskJob[];
+  tasks: ManagedWorkerTask[];
+}
+
+export interface PersistedInboxStoreV1 {
+  version: 1;
+  items: AssistantInboxItem[];
+}
+
+export const WORKBENCH_DISPLAY_NAME = "工作台";
 
 export const ASSISTANT_CONTROL_FILENAME = "assistant-control.json";
+export const MAX_FINISHED_TASK_JOBS = 200;
 export const MAX_FINISHED_WORKER_TASKS = 200;
-export const L1_MEMORY_MAX_BYTES = 2048;
+export const MAX_ARCHIVED_INBOX_ITEMS = 200;
+export const ACTIVE_TASKS_SNAPSHOT_MAX_BYTES = 512;
+export const MAX_TASK_SENDS = 10;
 export const TOOL_APPROVAL_TTL_MS = 5 * 60 * 1000;
 export const ASSISTANT_CALLBACK_MARKER = "[assistant-monitor-callback]";
 export const SCHEDULE_NO_ALERT_MARKER = "[NO_ALERT]";
@@ -69,11 +110,24 @@ export const MIN_SCHEDULE_TIMEOUT_MS = 10 * 1000;
 export const MAX_SCHEDULE_TIMEOUT_MS = 60 * 60 * 1000;
 
 export const CONTROLLED_CUSTOM_TOOLS = new Set([
-  "worker_create",
-  "worker_send",
-  "worker_complete",
-  "worker_adopt",
-  "worker_archive_group",
+  "task_dispatch",
+  "task_send",
+  "task_adopt",
+  "schedule_upsert",
+  "schedule_delete",
+  "schedule_run_now",
+]);
+
+export const ALL_ASSISTANT_CUSTOM_TOOLS = new Set([
+  "task_plan",
+  "task_dispatch",
+  "task_send",
+  "task_adopt",
+  "task_finish",
+  "task_list",
+  "task_read",
+  "task_open_tab",
+  "schedule_list",
   "schedule_upsert",
   "schedule_delete",
   "schedule_run_now",
@@ -82,43 +136,6 @@ export const CONTROLLED_CUSTOM_TOOLS = new Set([
 export const BUILTIN_SHELL_TOOLS = new Set(["bash", "powershell"]);
 export const BUILTIN_WRITE_TOOLS = new Set(["write", "edit"]);
 const CONTROL_FILE_SHELL_RE = /(?:^|[\s"'\\/])assistant-control(?:\.|[*?]|$)/i;
-
-export type WorkerGroupKind = "repo" | "general" | "task-group";
-
-export type ManagedWorkerStatus =
-  | "running"
-  | "waiting_input"
-  | "review_pending"
-  | "human_takeover"
-  | "interrupted"
-  | "completed"
-  | "failed"
-  | "cancelled";
-
-export interface ManagedWorkerTask {
-  id: string;
-  title: string;
-  goal: string;
-  sessionId: string;
-  cwd: string;
-  groupKind: WorkerGroupKind;
-  groupRoot: string;
-  groupLabel?: string;
-  worktreePath?: string;
-  status: ManagedWorkerStatus;
-  autoTurns: number;
-  maxAutoTurns: number;
-  /** 防 human_takeover 误判基线：最近一次核对的会话树 leafId + 助手注入提示词指纹集合 */
-  lastKnownLeafId: string | null;
-  assistantPromptHashes: string[];
-  lastSummary?: string;
-  lastNotifiedState?: string;
-  /** 一次性轻调研任务：首轮正常结束后自动标记为 completed 并归档会话 */
-  ephemeral?: boolean;
-  adoptedFromManual: boolean;
-  createdAt: number;
-  updatedAt: number;
-}
 
 export interface PendingToolApproval {
   id: string;
@@ -138,18 +155,14 @@ export interface AssistantControlInfo {
 
 export const DEFAULT_ASSISTANT_SETTINGS: AssistantSettings = {
   enabled: false,
-  displayName: DEFAULT_ASSISTANT_DISPLAY_NAME,
   model: null,
   permissionMode: "smart",
   workerNotifyMode: "alerts-only",
-  maxAutoTurns: DEFAULT_MAX_AUTO_TURNS,
   hideAssistantInNormalTabs: true,
-  builtinMemoryEnabled: true,
 };
 
 export const DEFAULT_ASSISTANT_STATE: AssistantState = {
-  version: 1,
-  mainSessionId: null,
+  version: 2,
   workspaceTrusted: false,
 };
 
@@ -157,16 +170,6 @@ export function isAssistantDisabledByEnv(
   env: Record<string, string | undefined> = process.env,
 ): boolean {
   return env.PI_WEB_DESKTOP_DISABLE_ASSISTANT === "1";
-}
-
-export function normalizeAssistantDisplayName(
-  raw: unknown,
-  fallback = DEFAULT_ASSISTANT_DISPLAY_NAME,
-): string {
-  if (typeof raw !== "string") return fallback;
-  const cleaned = raw.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
-  if (!cleaned) return fallback;
-  return Array.from(cleaned).slice(0, MAX_ASSISTANT_DISPLAY_NAME_LENGTH).join("");
 }
 
 export function normalizeAssistantModel(raw: unknown): AssistantModelOverride | null {
@@ -193,15 +196,9 @@ function normalizeWorkerNotifyMode(raw: unknown, fallback: WorkerNotifyMode): Wo
   return raw === "alerts-only" || raw === "all-turns" || raw === "silent" ? raw : fallback;
 }
 
-function normalizeMaxAutoTurns(raw: unknown, fallback: number): number {
-  const num = Number(raw);
-  if (!Number.isFinite(num)) return fallback;
-  return Math.min(MAX_AUTO_TURNS, Math.max(MIN_AUTO_TURNS, Math.trunc(num)));
-}
-
 /**
- * 合并并规范化助手设置：
- * - 兼容旧配置（缺失字段自动回落默认值）；
+ * 合并并规范化工作台设置：
+ * - 兼容既有 settings.json（缺失字段回落默认值，静默忽略已废弃旧字段如 displayName）；
  * - model 为 null 时显式清空为跟随默认；为 undefined 时保留 base.model。
  */
 export function normalizeAssistantSettings(
@@ -213,10 +210,6 @@ export function normalizeAssistantSettings(
       ? (raw as Record<string, unknown>)
       : {};
   const enabled = typeof obj.enabled === "boolean" ? obj.enabled : base.enabled;
-  const displayName =
-    obj.displayName !== undefined
-      ? normalizeAssistantDisplayName(obj.displayName, base.displayName)
-      : normalizeAssistantDisplayName(base.displayName);
   const model =
     obj.model === null
       ? null
@@ -227,25 +220,17 @@ export function normalizeAssistantSettings(
           : null;
   const permissionMode = normalizePermissionMode(obj.permissionMode, base.permissionMode);
   const workerNotifyMode = normalizeWorkerNotifyMode(obj.workerNotifyMode, base.workerNotifyMode);
-  const maxAutoTurns = normalizeMaxAutoTurns(obj.maxAutoTurns, base.maxAutoTurns);
   const hideAssistantInNormalTabs =
     typeof obj.hideAssistantInNormalTabs === "boolean"
       ? obj.hideAssistantInNormalTabs
       : base.hideAssistantInNormalTabs;
-  const builtinMemoryEnabled =
-    typeof obj.builtinMemoryEnabled === "boolean"
-      ? obj.builtinMemoryEnabled
-      : base.builtinMemoryEnabled;
 
   return {
     enabled,
-    displayName,
     model,
     permissionMode,
     workerNotifyMode,
-    maxAutoTurns,
     hideAssistantInNormalTabs,
-    builtinMemoryEnabled,
   };
 }
 
@@ -266,16 +251,8 @@ export function assistantWorkspaceDir(appDataDir: string): string {
   return join(appDataDir, "assistant-workspace");
 }
 
-export function assistantTasksRootDir(appDataDir: string): string {
-  return join(appDataDir, "assistant-tasks");
-}
-
-export function assistantTasksGeneralDir(appDataDir: string): string {
-  return join(appDataDir, "assistant-tasks", "general");
-}
-
 export function assistantExcludedRoots(appDataDir: string): string[] {
-  return [assistantWorkspaceDir(appDataDir), assistantTasksGeneralDir(appDataDir)];
+  return [assistantWorkspaceDir(appDataDir)];
 }
 
 /** 置于 assistant-workspace 工作区目录之外，避免被搜索工具暴露给模型 */
@@ -283,8 +260,23 @@ export function assistantControlFilePath(appDataDir: string): string {
   return join(appDataDir, ASSISTANT_CONTROL_FILENAME);
 }
 
+export function normalizeExternalKey(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw.trim().toLowerCase();
+}
+
+export function isTerminalJobStatus(status: TaskJobStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
+
 export function isTerminalWorkerStatus(status: ManagedWorkerStatus): boolean {
   return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+export function normalizeDirKey(p: string): string {
+  return process.platform === "win32"
+    ? p.replace(/[\\/]+$/, "").toLowerCase()
+    : p.replace(/\/+$/, "");
 }
 
 function isLexicalInsideDir(
@@ -345,7 +337,7 @@ export function isPathInsideDir(
   const realInside = isLexicalInsideDir(realTarget, realBase, caseInsensitive);
 
   // "any" 用于黑名单保护（如 .pi/**：词法命中或软链接指向 .pi 均拦截）；
-  // "both" 用于白名单放行（如 memory/**：词法与真实物理路径均必须在目录内，防软链接逃逸）。
+  // "both" 用于白名单放行（如工作区内文件写入：词法与真实物理路径均必须在目录内，防软链接逃逸）。
   return mode === "any" ? lexicalInside || realInside : lexicalInside && realInside;
 }
 
@@ -356,9 +348,13 @@ export function isProtectedPiPath(targetPath: string, workspaceDir: string, cwd?
   });
 }
 
-export function isAssistantMemoryPath(targetPath: string, workspaceDir: string, cwd?: string): boolean {
-  return isPathInsideDir(targetPath, join(workspaceDir, "memory"), {
-    cwd,
+export function isInsideAssistantWorkspace(
+  targetPath: string,
+  workspaceDir: string,
+  cwd?: string,
+): boolean {
+  return isPathInsideDir(targetPath, workspaceDir, {
+    cwd: cwd ?? workspaceDir,
     followSymlinks: "both",
   });
 }
@@ -410,7 +406,7 @@ export function canonicalizeArgs(value: unknown): string {
   if (typeof value === "object") {
     const obj = value as Record<string, unknown>;
     const keys = Object.keys(obj)
-      .filter((key) => obj[key] !== undefined)
+      .filter((key) => key !== "_callerSessionId" && obj[key] !== undefined)
       .sort();
     return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalizeArgs(obj[key])}`).join(",")}}`;
   }
@@ -420,38 +416,6 @@ export function canonicalizeArgs(value: unknown): string {
 export function hashCanonicalArgs(toolName: string, input: unknown): string {
   return createHash("sha256")
     .update(`${toolName}\0${canonicalizeArgs(input)}`, "utf8")
-    .digest("hex");
-}
-
-/**
- * 归一化提示词文本以生成抗上游展开的稳定指纹：
- * - 上游 runPrompt 会把 [标题](#session:<UUID>) 展开为 <session-reference id="<UUID>" ...>...</session-reference> 写盘；
- * - 上游也会把 /skill:<name> 展开为 <skill name="<name>" ...>...</skill> 写盘；
- * 将展开前后的两种形态统一折叠为相同的占位标记并归一化空白符，避免 detectHumanTakeover 误判。
- */
-export function normalizePromptForFingerprint(text: string): string {
-  let out = text.replace(/\r\n/g, "\n");
-  // 1. 折叠展开后的 <session-reference ...>...</session-reference>
-  out = out.replace(
-    /<session-reference\b([^>]*)>[\s\S]*?<\/session-reference>/g,
-    (_full, attrs: string) => {
-      const idMatch = /\bid="([^"]+)"/.exec(attrs);
-      return idMatch && idMatch[1] ? ` #session:${idMatch[1].trim()} ` : " #session-ref ";
-    },
-  );
-  // 2. 折叠展开前的 Markdown 会话引用 [标题](#session:<id>)
-  out = out.replace(/\[[^\]]*\]\(#session:([^)\s]+)\)/g, (_full, id: string) => ` #session:${id.trim()} `);
-  // 3. 折叠展开后的 <skill name="...">...</skill>
-  out = out.replace(/<skill\b([^>]*)>[\s\S]*?<\/skill>/g, (_full, attrs: string) => {
-    const nameMatch = /\bname="([^"\n]+)"/.exec(attrs);
-    return nameMatch && nameMatch[1] ? ` /skill:${nameMatch[1].trim()} ` : " /skill ";
-  });
-  return out.replace(/\s+/g, " ").trim();
-}
-
-export function hashPromptText(text: string): string {
-  return createHash("sha256")
-    .update(normalizePromptForFingerprint(text), "utf8")
     .digest("hex");
 }
 
@@ -496,7 +460,6 @@ export function classifyShellCommandRisk(rawCommand: string): ShellCommandRisk {
   const cmd = rawCommand.trim();
   if (!cmd) return { risk: "normal" };
 
-  // 1. 尝试通过 Shell 重定向或写/删命令篡改 .pi 目录
   if (
     /(?:^|[\s"'\\/])\.pi(?:[\\/\s"']|$)/i.test(cmd) &&
     (/[>]|(?:\b(?:rm|del|erase|rmdir|rd|mv|cp|move|copy|tee|Set-Content|Add-Content|Out-File|Remove-Item|Copy-Item|Move-Item|New-Item)\b)/i.test(
@@ -507,7 +470,6 @@ export function classifyShellCommandRisk(rawCommand: string): ShellCommandRisk {
     return { risk: "destructive", reason: "通过命令行修改或删除 .pi 配置目录" };
   }
 
-  // 2. 按子命令分段检测 Git 高危操作与递归/强制文件删除（避免跨段参数误判，兼容 git -C <repo> 与 PowerShell 别名）
   const segments = cmd.split(/[;|&]+|\r?\n/);
   for (const seg of segments) {
     const s = seg.trim();
@@ -574,7 +536,6 @@ export function classifyShellCommandRisk(rawCommand: string): ShellCommandRisk {
     }
   }
 
-  // 4. 系统、磁盘、注册表、发包与数据库破坏性操作
   if (/\b(?:format\s+[a-zA-Z]:|diskpart\b|mkfs(?:\.[a-z0-9]+)?\b|dd\s+if=)/i.test(cmd)) {
     return { risk: "destructive", reason: "磁盘格式化或底层设备写入" };
   }
@@ -591,7 +552,6 @@ export function classifyShellCommandRisk(rawCommand: string): ShellCommandRisk {
     return { risk: "destructive", reason: "删除或清空数据库表" };
   }
 
-  // 5. 只读探测免批白名单：严禁任何链式操作符、管道、重定向、反引号、变量展开、PowerShell 子表达式 ()/@()/{} 或动态执行
   if (SHELL_READONLY_FORBIDDEN_RE.test(cmd) || SHELL_DANGEROUS_INVOKE_RE.test(cmd)) {
     return { risk: "normal" };
   }
@@ -639,6 +599,9 @@ export function classifyShellCommandRisk(rawCommand: string): ShellCommandRisk {
   return { risk: "normal" };
 }
 
+export const EXTERNAL_WRITE_DENY_REASON =
+  "编排工作台会话禁止直接修改外部目录文件，请调用 task_dispatch 派发目标目录的执行对话处理。";
+
 export type ToolGuardDecision =
   | { action: "allow" }
   | { action: "deny"; reason: string }
@@ -660,14 +623,11 @@ export function evaluateToolCallGuard(params: {
       : ""
     : "";
 
-  // 全模式硬护栏：禁止模型直接 read/grep/write/edit 或通过 shell 访问 <dataDir>/assistant-control.json
-  if (
-    BUILTIN_SHELL_TOOLS.has(toolName) &&
-    CONTROL_FILE_SHELL_RE.test(shellCommand)
-  ) {
+  // 全模式硬护栏 1：禁止模型直接 read/grep/write/edit 或通过 shell 访问 <dataDir>/assistant-control.json
+  if (BUILTIN_SHELL_TOOLS.has(toolName) && CONTROL_FILE_SHELL_RE.test(shellCommand)) {
     return {
       action: "deny",
-      reason: "禁止通过命令行访问或修改助手控制文件 assistant-control.json",
+      reason: "禁止通过命令行访问或修改工作台控制文件 assistant-control.json",
     };
   }
   if (
@@ -683,18 +643,24 @@ export function evaluateToolCallGuard(params: {
     ) {
       return {
         action: "deny",
-        reason: "禁止直接读取或修改助手控制文件 assistant-control.json",
+        reason: "禁止直接读取或修改工作台控制文件 assistant-control.json",
       };
     }
   }
 
-  // 全模式硬护栏：禁止模型直接 write/edit <assistant-workspace>/.pi/**
+  // 全模式硬护栏 2 & 3：禁止 write/edit 修改 .pi/** 或 <assistant-workspace> 以外的外部目录文件
   if (BUILTIN_WRITE_TOOLS.has(toolName)) {
     const targetPath = extractToolTargetPath(input);
-    if (targetPath && isProtectedPiPath(targetPath, workspaceDir, cwd)) {
+    if (targetPath && isProtectedPiPath(targetPath, workspaceDir, cwd ?? workspaceDir)) {
       return {
         action: "deny",
-        reason: "禁止直接修改助手专属目录的 .pi/ 配置与扩展文件（仅主进程维护）",
+        reason: "禁止直接修改工作台专属目录的 .pi/ 配置与扩展文件（仅主进程维护）",
+      };
+    }
+    if (!targetPath || !isInsideAssistantWorkspace(targetPath, workspaceDir, cwd ?? workspaceDir)) {
+      return {
+        action: "deny",
+        reason: EXTERNAL_WRITE_DENY_REASON,
       };
     }
   }
@@ -716,7 +682,7 @@ export function evaluateToolCallGuard(params: {
     return { action: "allow" };
   }
 
-  // ask 模式：放行单条纯只读探测命令；拦截受控自定义写工具、其余 shell 工具与 memory/ 之外的 write/edit
+  // ask 模式：放行单条纯只读探测命令与只读/台账工具；拦截受控自定义写工具、非只读 shell 命令与工作区内 write/edit
   if (CONTROLLED_CUSTOM_TOOLS.has(toolName)) {
     return {
       action: "require_approval",
@@ -735,19 +701,16 @@ export function evaluateToolCallGuard(params: {
   }
   if (BUILTIN_WRITE_TOOLS.has(toolName)) {
     const targetPath = extractToolTargetPath(input);
-    if (targetPath && isAssistantMemoryPath(targetPath, workspaceDir, cwd)) {
-      return { action: "allow" };
-    }
     return {
       action: "require_approval",
-      summary: `写入工作区外文件 ${toolName}: ${targetPath ?? "(unknown)"}`,
+      summary: `写入工作区文件 ${toolName}: ${targetPath ?? "(unknown)"}`,
     };
   }
   return { action: "allow" };
 }
 
 /**
- * ask 模式跨用户轮次「参数指纹 + 轮次序号」核销表。
+ * ask / smart 模式跨用户轮次「参数指纹 + 轮次序号」核销表。
  * 同一用户轮次内绝不允许自批；必须等到下一条真实用户消息（非回调消息）且参数完全一致且未过期才一次性核销。
  */
 export class ToolApprovalRegistry {
@@ -775,6 +738,17 @@ export class ToolApprovalRegistry {
 
   getUserTurnSeq(sessionId: string): number {
     return this.userTurnSeqs.get(sessionId) ?? 0;
+  }
+
+  hasPendingForSession(sessionId: string, now = Date.now()): boolean {
+    for (const [k, item] of this.pending.entries()) {
+      if (item.expiresAt <= now) {
+        this.pending.delete(k);
+        continue;
+      }
+      if (item.sessionId === sessionId) return true;
+    }
+    return false;
   }
 
   checkOrIssue(params: {
@@ -863,7 +837,6 @@ export function truncateUtf8ByLineBoundary(
     return { text: out, truncated: true, byteLength: Buffer.byteLength(out, "utf8") };
   }
 
-  // 单行超限：按 Unicode 码点裁剪，避免截断中文多字节序列
   let acc = "";
   let accBytes = 0;
   for (const ch of Array.from(text)) {
@@ -876,261 +849,140 @@ export function truncateUtf8ByLineBoundary(
   return { text: out, truncated: true, byteLength: Buffer.byteLength(out, "utf8") };
 }
 
-export function buildL1MemoryInjection(
-  memoryMd: string,
-  scratchpadMd: string,
-  maxBytes = L1_MEMORY_MAX_BYTES,
-): string {
-  const mem = memoryMd.replace(/\r\n/g, "\n").trim();
-  const scratchLines = scratchpadMd
-    .replace(/\r\n/g, "\n")
-    .split("\n")
-    .filter((line) => !/^\s*[-*]\s*\[[xX]\]/.test(line));
-  const scratch = scratchLines.join("\n").trim();
-
-  const sections: string[] = [];
-  if (mem) {
-    sections.push(`[Assistant Memory]\n${mem}`);
-  }
-  if (scratch) {
-    sections.push(`[Assistant Scratchpad]\n${scratch}`);
-  }
-  if (sections.length === 0) return "";
-
-  const combined = sections.join("\n\n");
-  const suffix = "\n...(L1 记忆已按 2KB 预算截断，按需调用 memory_read 查看完整内容)";
-  return truncateUtf8ByLineBoundary(combined, maxBytes, suffix).text;
-}
-
-function formatYyyymmdd(date: Date): string {
-  const y = String(date.getFullYear());
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
-  return `${y}${m}${d}`;
-}
-
-function sanitizeGroupSlug(raw: string): string {
-  const cleaned = raw
-    .replace(/[<>:"/\\|?*\x00-\x1f]+/g, "-")
-    .replace(/\.\.+/g, "-")
-    .replace(/\s+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  const limited = Array.from(cleaned).slice(0, 48).join("");
-  return limited || "task";
-}
-
-export function resolveWorkerDirectory(params: {
-  dataDir: string;
-  groupKind: WorkerGroupKind;
-  repoPath?: string;
-  groupSlug?: string;
-  groupLabel?: string;
-  title?: string;
-  now?: Date;
-}): { cwd: string; groupKind: WorkerGroupKind; groupRoot: string; groupLabel?: string } {
-  const { dataDir, groupKind } = params;
-  if (groupKind === "repo") {
-    const repo = params.repoPath?.trim() ?? "";
-    if (!repo) {
-      throw new Error("groupKind=repo 必须提供 repoPath");
-    }
-    const resolved = resolve(repo);
-    return { cwd: resolved, groupKind: "repo", groupRoot: resolved };
-  }
-  if (groupKind === "general") {
-    const dir = assistantTasksGeneralDir(dataDir);
-    return {
-      cwd: dir,
-      groupKind: "general",
-      groupRoot: dir,
-      groupLabel: "助手任务 · 通用",
-    };
-  }
-  const datePrefix = formatYyyymmdd(params.now ?? new Date());
-  const slugBase = sanitizeGroupSlug(params.groupSlug?.trim() || params.title?.trim() || "task");
-  const folderName = /^\d{8}-/.test(slugBase) ? slugBase : `${datePrefix}-${slugBase}`;
-  const dir = join(assistantTasksRootDir(dataDir), folderName);
-  const groupLabel =
-    params.groupLabel?.trim() || (params.title?.trim() ? `任务：${params.title.trim()}` : folderName);
-  return {
-    cwd: dir,
-    groupKind: "task-group",
-    groupRoot: dir,
-    groupLabel,
-  };
-}
-
-export interface MemoryDocumentInput {
-  /** 相对于 memory/ 的正斜杠路径，如 MEMORY.md、daily/2026-12-27.md */
-  file: string;
-  content: string;
-}
-
-export interface MemorySearchHit {
-  file: string;
-  line: number;
-  snippet: string;
-  score: number;
-  matchedTerms: number;
-}
-
-const DAILY_PATH_DATE_RE = /(?:^|\/)daily\/(\d{4})-(\d{2})-(\d{2})\.md$/i;
-
-export function tokenizeMemoryQuery(rawQuery: string): string[] {
-  const lowered = rawQuery.trim().toLowerCase();
-  if (!lowered) return [];
-  const terms: string[] = [];
-  const seen = new Set<string>();
-  const pushTerm = (t: string): void => {
-    const clean = t.trim();
-    if (!clean || seen.has(clean)) return;
-    seen.add(clean);
-    terms.push(clean);
-  };
-
-  // 提取双引号精确短语，再对剩余部分按空白与常见分隔标点切词
-  const withoutQuotes = lowered.replace(/"([^"]+)"/g, (_full, phrase: string) => {
-    pushTerm(phrase);
-    return " ";
-  });
-  for (const part of withoutQuotes.split(/[\s,，;；、|]+/)) {
-    pushTerm(part);
-  }
-  return terms;
+function isSameLocalCalendarDay(tsA: number, tsB: number): boolean {
+  if (!Number.isFinite(tsA) || !Number.isFinite(tsB)) return false;
+  const a = new Date(tsA);
+  const b = new Date(tsB);
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
 }
 
 /**
- * 纯内存多词相关性记忆检索（零 SQLite / 零向量库）：
- * - 支持空格/标点多词切分与双引号短语；
- * - 综合考量：同段窗口（±2 行）词项覆盖率、当前行直接命中词数、完整原查询精确命中、
- *   L1 核心文件（MEMORY.md / SCRATCHPAD.md）权重加成以及 daily/YYYY-MM-DD.md 近期时间衰减加成。
+ * 构建尾部瞬态注入的活跃与当日近期任务台账快照（严格 <= 512 UTF-8 字节）。
+ * 无任何活跃或当日近期任务时返回空串，context 钩子不注入任何消息。
  */
-export function searchMemoryDocuments(
-  docs: MemoryDocumentInput[],
-  rawQuery: string,
-  options: { limit?: number; nowMs?: number } = {},
-): MemorySearchHit[] {
-  const fullPhrase = rawQuery
-    .replace(/"+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .toLowerCase();
-  const terms = tokenizeMemoryQuery(rawQuery);
-  if (!fullPhrase || terms.length === 0) return [];
+export function buildActiveTasksSnapshot(params: {
+  jobs: readonly AssistantTaskJob[];
+  tasks: readonly ManagedWorkerTask[];
+  sessionId?: string;
+  nowMs?: number;
+  maxBytes?: number;
+}): string {
+  const nowMs = params.nowMs ?? Date.now();
+  const maxBytes = params.maxBytes ?? ACTIVE_TASKS_SNAPSHOT_MAX_BYTES;
+  const caller = params.sessionId?.trim() || "";
 
-  const limit = Math.max(1, Math.min(50, Math.trunc(options.limit ?? 25)));
-  const nowMs = options.nowMs ?? Date.now();
-  const candidates: MemorySearchHit[] = [];
+  const sortByCallerAndTime = <T extends { originSessionId?: string; updatedAt: number }>(
+    list: T[],
+  ): T[] =>
+    [...list].sort((a, b) => {
+      const aOwn = caller && a.originSessionId === caller ? 1 : 0;
+      const bOwn = caller && b.originSessionId === caller ? 1 : 0;
+      if (aOwn !== bOwn) return bOwn - aOwn;
+      return b.updatedAt - a.updatedAt;
+    });
 
-  for (const doc of docs) {
-    const rel = doc.file.replace(/\\/g, "/");
-    const relLower = rel.toLowerCase();
-    let fileBoost = 0;
-    if (relLower === "memory.md") {
-      fileBoost = 12;
-    } else if (relLower === "scratchpad.md") {
-      fileBoost = 10;
-    } else if (relLower.startsWith("notes/")) {
-      fileBoost = 6;
-    } else {
-      const m = DAILY_PATH_DATE_RE.exec(rel);
-      if (m) {
-        const fileTs = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
-        if (Number.isFinite(fileTs)) {
-          const ageDays = Math.max(0, (nowMs - fileTs) / 86_400_000);
-          fileBoost = Math.max(0, 10 - Math.min(10, ageDays * 0.35));
-        }
-      }
-    }
+  const activeJobs = sortByCallerAndTime(params.jobs.filter((j) => !isTerminalJobStatus(j.status)));
+  const activeTasks = sortByCallerAndTime(
+    params.tasks.filter((t) => !isTerminalWorkerStatus(t.status)),
+  );
+  const todayDoneJobs = sortByCallerAndTime(
+    params.jobs.filter(
+      (j) => isTerminalJobStatus(j.status) && isSameLocalCalendarDay(j.updatedAt, nowMs),
+    ),
+  );
+  const activeJobIds = new Set(activeJobs.map((j) => j.id));
+  const todayDoneJobIds = new Set(todayDoneJobs.map((j) => j.id));
+  const todayDoneStandaloneTasks = sortByCallerAndTime(
+    params.tasks.filter(
+      (t) =>
+        isTerminalWorkerStatus(t.status) &&
+        (!t.jobId || (!activeJobIds.has(t.jobId) && !todayDoneJobIds.has(t.jobId))) &&
+        isSameLocalCalendarDay(t.updatedAt, nowMs),
+    ),
+  );
 
-    const lines = doc.content.split(/\r?\n/);
-    for (let i = 0; i < lines.length; i += 1) {
-      const rawLine = lines[i];
-      if (!rawLine.trim()) continue;
-      const lineLower = rawLine.toLowerCase();
-
-      let directMatches = 0;
-      for (const term of terms) {
-        if (lineLower.includes(term)) directMatches += 1;
-      }
-      if (directMatches === 0) continue;
-
-      let windowMatches = directMatches;
-      if (terms.length > 1) {
-        const winStart = Math.max(0, i - 2);
-        const winEnd = Math.min(lines.length, i + 3);
-        const windowLower = lines.slice(winStart, winEnd).join("\n").toLowerCase();
-        windowMatches = 0;
-        for (const term of terms) {
-          if (windowLower.includes(term)) windowMatches += 1;
-        }
-      }
-
-      const exactBonus = lineLower.includes(fullPhrase) ? 25 : 0;
-      const allTermsCoveredBonus = windowMatches === terms.length && terms.length > 1 ? 20 : 0;
-      const score =
-        windowMatches * 30 +
-        directMatches * 20 +
-        exactBonus +
-        allTermsCoveredBonus +
-        fileBoost;
-
-      candidates.push({
-        file: rel,
-        line: i + 1,
-        snippet: rawLine.trim().slice(0, 220),
-        score: Math.round(score * 100) / 100,
-        matchedTerms: windowMatches,
-      });
-    }
+  if (
+    activeJobs.length === 0 &&
+    activeTasks.length === 0 &&
+    todayDoneJobs.length === 0 &&
+    todayDoneStandaloneTasks.length === 0
+  ) {
+    return "";
   }
 
-  candidates.sort((a, b) => {
-    if (b.matchedTerms !== a.matchedTerms) return b.matchedTerms - a.matchedTerms;
-    if (b.score !== a.score) return b.score - a.score;
-    if (a.file !== b.file) return a.file.localeCompare(b.file);
-    return a.line - b.line;
-  });
-
-  // 同文件 ±2 行窗口去重：保留每段得分最高的锚点行，避免单个密集段落占满返回配额
-  const deduped: MemorySearchHit[] = [];
-  for (const hit of candidates) {
-    const overlapsExisting = deduped.some(
-      (kept) => kept.file === hit.file && Math.abs(kept.line - hit.line) <= 2,
-    );
-    if (overlapsExisting) continue;
-    deduped.push(hit);
-    if (deduped.length >= limit) break;
+  const lines: string[] = ["[Active Tasks]"];
+  for (const job of activeJobs) {
+    const doneSteps = job.steps.filter((s) => s.status === "done").length;
+    const stepTag = job.steps.length > 0 ? ` ${doneSteps}/${job.steps.length}` : "";
+    const keyTag = job.externalKey ? ` [${job.externalKey}]` : "";
+    lines.push(`- Job ${job.id}${keyTag} (${job.status}${stepTag}): ${job.title}`);
+  }
+  for (const task of activeTasks) {
+    const keyTag = task.externalKey ? ` [${task.externalKey}]` : "";
+    const jobTag = task.jobId ? ` job=${task.jobId}` : "";
+    const wtTag = task.worktreeBranch ? ` wt=${task.worktreeBranch}` : "";
+    lines.push(`- Task ${task.id}${keyTag} (${task.status}${jobTag}${wtTag}): ${task.title}`);
+  }
+  for (const job of todayDoneJobs.slice(0, 3)) {
+    const keyTag = job.externalKey ? ` [${job.externalKey}]` : "";
+    lines.push(`- [今日已结] Job ${job.id}${keyTag} (${job.status}): ${job.title}`);
+  }
+  for (const task of todayDoneStandaloneTasks.slice(0, 3)) {
+    const keyTag = task.externalKey ? ` [${task.externalKey}]` : "";
+    lines.push(`- [今日已结] Task ${task.id}${keyTag} (${task.status}): ${task.title}`);
   }
 
-  return deduped;
+  const combined = lines.join("\n");
+  return truncateUtf8ByLineBoundary(combined, maxBytes, "\n...(更多请调 task_list)").text;
+}
+
+/**
+ * 首次初始化 <assistant-workspace>/AGENTS.md 的通用模板（仅在文件不存在时创建，绝不覆盖用户修改）。
+ */
+export function buildDefaultWorkspaceAgentsMd(): string {
+  return [
+    "# 编排工作台配置 (AGENTS.md)",
+    "",
+    "本文件由桌面端首次初始化生成，后续不会自动覆盖。请在此维护你的本地项目目录映射与通用执行规范。",
+    "",
+    "## 本地工作目录映射",
+    "",
+    "| 别名 / 模块 | 本地绝对路径 | 说明 |",
+    "| --- | --- | --- |",
+    "| example-project | /path/to/your/project | 示例条目（请替换为真实本地项目路径） |",
+    "",
+    "## 通用执行与验收规范",
+    "",
+    "- 编排工作台会话负责需求拆解、只读巡检汇总、外部幂等键（`externalKey`）防重与跨目录任务串联，不直接修改外部项目文件。",
+    "- 代码改动、构建与测试统一通过 `task_dispatch` 派发至目标项目目录的执行对话现场闭环完成。",
+    "- 执行对话收尾阶段应在项目现场运行必要的静态检查、测试及独立审查，并在结果摘要中报告验证结论。",
+    "- 默认禁止自动推送远端分支、发布软件包或执行其他不可逆外部副作用操作，统一交由收件箱人工验收决定。",
+    "",
+  ].join("\n");
 }
 
 /**
  * 动态生成 <assistant-workspace>/.pi/APPEND_SYSTEM.md。
- * 严格控制在 < 1024 UTF-8 字节（即便 displayName 为 24 个中文字符）。
+ * 严格控制在 < 1024 UTF-8 字节。
  */
 export function buildAppendSystemPrompt(settings: AssistantSettings): string {
-  const name = normalizeAssistantDisplayName(settings.displayName);
   const permissionLine =
     settings.permissionMode === "auto"
-      ? "权限模式(auto)：可直接执行工具与派发，高破坏操作仍核对。"
+      ? "权限模式(auto)：可直接调用工具与派发，仍禁直接写外部目录或改 .pi/。"
       : settings.permissionMode === "ask"
-        ? "权限模式(ask)：只读探测直查；派发/定时/外写及改写命令先等用户确认。"
-        : "权限模式(smart)：轻查直接做；高危命令需确认，改仓库/多任务先询问。";
-  const memoryLine = settings.builtinMemoryEnabled
-    ? "记忆工具：memory_read/memory_search/memory_write/scratchpad。L1 只留偏好与待办，日志入 daily/。"
-    : "记忆：内置记忆已关闭，勿擅自改写记忆文件。";
+        ? "权限模式(ask)：只读直查；派发/续推/收编/定时与写操作须等用户下一轮确认。"
+        : "权限模式(smart)：常规分析与派发直跑；高危破坏性命令须等用户确认。";
 
   return [
-    `# ${name}（全局助手）`,
-    `身份：个人协调助手「${name}」。轻事直接处理；正式开发或并行任务优先拆解委派。`,
-    "会话编排：worker_create 新开会话（一次性调研传 ephemeral=true；派发后结束本轮等异步回调，勿轮询），worker_open_tab 打开/分屏，worker_send 续推，worker_complete 结项归档，worker_adopt 接管 # 会话，worker_archive_group 归档；schedule_* 管 cron/once 定时与 alert-only 静默巡检。",
+    `# ${WORKBENCH_DISPLAY_NAME}`,
+    "定位：结合工作区 AGENTS.md 与 Skills 处理只读分析/巡检汇总，或派发项目执行对话（严禁直接写外部目录或改 .pi/）。",
+    "编排：代码修改与耗时执行调 task_dispatch。独立任务默认 awaitCallback=false，派完即结束本轮由宿主盯梢入收件箱（勿轮询）；多步/跨目录串行依赖先 task_plan，再设 awaitCallback=true 接力推进，完成后调 task_finish。辅以 task_list/task_read/task_send/task_adopt/task_open_tab；schedule_* 管 cron/once 与 [NO_ALERT] 静默巡检。",
+    "边界：外部来源任务必传 externalKey 防重；默认禁止自动推送远端仓库或不可逆破坏操作。",
     permissionLine,
-    "分组：仓库任务归仓库，小任务放 general，大任务建独立组；禁止编造未执行结果。",
-    memoryLine,
-    "安全：禁止直接修改 .pi/。",
     "",
   ].join("\n");
 }
@@ -1152,23 +1004,26 @@ export interface QuitConfirmPrompt {
 }
 
 export function buildQuitConfirmPrompt(params: {
+  activeJobs?: number;
   activeWorkers: number;
   activeSchedules: number;
   serverManaged: boolean;
 }): QuitConfirmPrompt | null {
+  const jobs = Math.max(0, Math.trunc(params.activeJobs ?? 0));
   const workers = Math.max(0, Math.trunc(params.activeWorkers));
   const schedules = Math.max(0, Math.trunc(params.activeSchedules));
-  const total = workers + schedules;
+  const total = jobs + workers + schedules;
   if (total <= 0) return null;
 
   const message = params.serverManaged
     ? `仍有 ${total} 个任务正在运行，退出将中断本应用托管的 pi-web 服务与任务，确定退出吗？`
-    : `仍有 ${total} 个受托管任务正在跟进，退出将停止助手后台盯梢与定时任务（外部 pi-web 会话本身继续运行），确定退出吗？`;
+    : `仍有 ${total} 个受托管任务正在跟进，退出将停止桌面后台盯梢与定时调度（外部 pi-web 会话本身继续运行），确定退出吗？`;
 
   const breakdown: string[] = [];
-  if (workers > 0) breakdown.push(`${workers} 个托管 Worker 任务`);
+  if (jobs > 0) breakdown.push(`${jobs} 个运行中编排任务单`);
+  if (workers > 0) breakdown.push(`${workers} 个托管执行会话`);
   if (schedules > 0) breakdown.push(`${schedules} 个正在执行的定时任务`);
-  const detail = `含 ${breakdown.join("、")}。对话历史、记忆与规则会保留，下次启动自动对账。`;
+  const detail = `含 ${breakdown.join("、")}。任务台账、收件箱与对话历史会保留，下次启动自动对账。`;
 
   return {
     title: "确认退出 Pi Web Desktop",

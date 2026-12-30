@@ -403,7 +403,7 @@ export class PiWebClient {
         circuitOpen: true,
         error:
           this.authCircuitReason ??
-          "鉴权已熔断，已停止助手后台请求以防触发限流",
+          "鉴权已熔断，已停止工作台后台请求以防触发限流",
       };
     }
 

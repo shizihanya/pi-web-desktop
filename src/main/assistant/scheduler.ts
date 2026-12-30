@@ -1,29 +1,30 @@
 /**
- * 主进程常驻定时任务调度器 AssistantScheduler（PLAN-05 Phase 3）。
+ * 主进程常驻定时任务调度器 AssistantScheduler（PLAN-06）。
  *
  * 特点：
- *  - 使用纯 JS 依赖 croner（bundle 进主进程，零原生模块），不受 pi-web 10 分钟空闲回收影响；
- *  - 单任务互斥锁（Overlap Guard）防重叠触发；
- *  - 独立 AbortController + 超时强杀（自动调用 abortSession）；
- *  - Missed-Fire 保护：skip 推进至下次时间；run-once 最多合并补跑 1 次且严格串行防风暴；
- *  - 临时会话执行完毕后自动归档，精炼结果投递至助手 Main Session + 写 daily/ 日志 + 弹系统通知；
- *  - 内置 memory-sleep-review 睡眠蒸馏模板，只输出 MEMORY.md 更新提案等待用户确认，不直接覆盖。
+ *  - 使用纯 JS 依赖 croner（零原生模块），支持周期 5 字段 cron 与一次性 once 触发；
+ *  - 单任务互斥锁（Overlap Guard）防重叠触发 + AbortController 超时强杀 + Missed-Fire 串行补跑；
+ *  - ask 权限模式下自动追加 [无头运行约束(ask)] 只读保护，防止无头会话卡入 awaitingInput；
+ *  - 首轮结束智能分流：
+ *      1) 创建了 running Job 或派发了 awaitCallback=true 活跃子任务 → 留存为 [编排·定时] 串行编排会话，开启自动压缩；
+ *      2) 纯巡检汇总或仅派发独立自闭环任务 → 立即归档临时会话（[NO_ALERT] 静默 / 独立派单免冗余卡片 / 巡检报告入收件箱）。
  *
  * 注意：本模块不 import electron，可被回归脚本使用 mock PiWebClient 直接验证。
  */
 
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync } from "node:fs";
-import { dirname, join } from "node:path";
 import { Cron } from "croner";
 import {
   isBusyAgentState,
   type PiWebClient,
   type RunningSnapshotResponse,
 } from "./pi-web-client.ts";
-import type { AssistantScheduleStore } from "./stores.ts";
+import type {
+  AssistantInboxStore,
+  AssistantScheduleStore,
+  AssistantTaskStore,
+} from "./stores.ts";
 import {
-  ASSISTANT_CALLBACK_MARKER,
   DEFAULT_SCHEDULE_TIMEOUT_MS,
   SCHEDULE_NO_ALERT_MARKER,
   type AssistantModelOverride,
@@ -36,26 +37,20 @@ import {
 } from "./types.ts";
 import type { SharedRunningSnapshotLike } from "./worker-monitor.ts";
 
-export const MEMORY_SLEEP_REVIEW_TEMPLATE_ID = "memory-sleep-review" as const;
-
-export const DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT = [
-  "执行一次记忆睡眠蒸馏（只生成提案，禁止直接修改或覆盖 MEMORY.md）：",
-  "1. 使用 memory_read 读取 memory/MEMORY.md（如存在）以及下列近期 memory/daily/ 日志；",
-  "2. 去重、消解矛盾、剔除已过期临时过程垃圾，提炼值得长期沉淀的偏好、约定、事实与项目别名；",
-  "3. 输出一份结构化「MEMORY.md 更新提案」，明确标注【新增】/【修改】/【建议移除】及依据来源；",
-  "4. 不要调用 memory_write 覆盖 MEMORY.md，等待用户在助手主对话确认后再合并写入。",
-].join("\n");
-
 const DEFAULT_POLL_INTERVAL_MS = 1_500;
 const DEFAULT_SHARED_MAX_AGE_MS = 2_000;
 const MAX_SUMMARY_CHARS = 2_000;
 const MAX_ONCE_DELAY_SECONDS = 365 * 24 * 60 * 60;
 const MAX_TIMEOUT_CHUNK_MS = 2_000_000_000;
-const DAILY_FILE_RE = /^\d{4}-\d{2}-\d{2}\.md$/;
 
 export const SILENT_HEARTBEAT_PROMPT_SUFFIX = [
   "",
   `[静默巡检约定] 若本次检查一切正常、没有需要用户知晓或处理的异常，请直接回复 ${SCHEDULE_NO_ALERT_MARKER}；仅当发现异常、风险或需汇报事项时，输出简明结论（此时切勿包含 ${SCHEDULE_NO_ALERT_MARKER}）。`,
+].join("\n");
+
+export const ASK_HEADLESS_PROMPT_SUFFIX = [
+  "",
+  "[无头运行约束(ask)] 当前处于每次确认（ask）权限模式，无头定时会话无人值守：仅允许执行只读检查与方案分析并直接输出报告结论（由宿主写入收件箱），不要调用 task_dispatch 等需人工交互审批的写工具。",
 ].join("\n");
 
 const SILENT_MARKER_NEGATION_RE =
@@ -90,6 +85,7 @@ export interface ScheduleRunOutcome {
   scheduleId: string;
   status: "ok" | "failed" | "timeout" | "skipped" | "silent";
   sessionId: string | null;
+  retainedOrchestrator?: boolean;
   summary?: string;
   skipped?: boolean;
   error?: string;
@@ -98,13 +94,14 @@ export interface ScheduleRunOutcome {
 export interface AssistantSchedulerOptions {
   client: PiWebClient;
   scheduleStore: AssistantScheduleStore;
+  taskStore?: AssistantTaskStore;
+  inboxStore?: AssistantInboxStore;
   workspaceDir: string;
   getSettings: () => AssistantSettings;
-  getMainSessionId: () => string | null;
   getSharedRunningSnapshot?: () => SharedRunningSnapshotLike | null;
-  deliverHiddenCallback?: (sessionId: string, message: string) => Promise<boolean> | boolean;
+  onRetainOrchestrator?: () => void;
   onNotify?: (event: ScheduleNotificationEvent) => void;
-  onRefreshMainTab?: (mainSessionId: string) => void;
+  onStateChanged?: () => void;
   onLog?: (message: string) => void;
   pollIntervalMs?: number;
   sharedSnapshotMaxAgeMs?: number;
@@ -128,12 +125,6 @@ function formatDateIso(date: Date): string {
   return `${y}-${m}-${d}`;
 }
 
-function formatTimeHm(date: Date): string {
-  const h = String(date.getHours()).padStart(2, "0");
-  const m = String(date.getMinutes()).padStart(2, "0");
-  return `${h}:${m}`;
-}
-
 function truncateSummary(text: string): string {
   const cleaned = text.trim();
   if (cleaned.length <= MAX_SUMMARY_CHARS) return cleaned;
@@ -153,60 +144,6 @@ function waitWithSignal(ms: number, signal: AbortSignal): Promise<boolean> {
     }, ms);
     signal.addEventListener("abort", onAbort, { once: true });
   });
-}
-
-/** 剥离已包含的睡眠蒸馏默认提示词前缀，仅提取用户补充要求（防止二次编辑保存后重复拼接两遍） */
-export function stripDefaultMemorySleepPrompt(rawPrompt?: string): string {
-  const trimmed = rawPrompt?.trim() ?? "";
-  if (!trimmed) return "";
-  const def = DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT.trim();
-  if (trimmed === def) return "";
-  if (trimmed.startsWith(def)) {
-    return trimmed
-      .slice(def.length)
-      .replace(/^\s*补充要求[:：]?\s*/u, "")
-      .trim();
-  }
-  return trimmed;
-}
-
-/** 扫描近期 daily/YYYY-MM-DD.md 并构建睡眠蒸馏提案提示词 */
-export function buildMemorySleepReviewPrompt(
-  workspaceDir: string,
-  customPrompt?: string,
-  options: { maxDailyFiles?: number } = {},
-): string {
-  const maxFiles = Math.max(1, Math.trunc(options.maxDailyFiles ?? 7));
-  const dailyDir = join(workspaceDir, "memory", "daily");
-  let recentFiles: string[] = [];
-  if (existsSync(dailyDir)) {
-    try {
-      recentFiles = readdirSync(dailyDir, { withFileTypes: true })
-        .filter((entry) => entry.isFile() && DAILY_FILE_RE.test(entry.name))
-        .map((entry) => entry.name)
-        .sort((a, b) => b.localeCompare(a))
-        .slice(0, maxFiles);
-    } catch {
-      recentFiles = [];
-    }
-  }
-
-  const parts: string[] = [DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT];
-  if (recentFiles.length > 0) {
-    parts.push(
-      `近期 daily 日志（请逐个调用 memory_read 读取）：\n${recentFiles
-        .map((name) => `- daily/${name}`)
-        .join("\n")}`,
-    );
-  } else {
-    parts.push("近期 daily 日志：（当前 memory/daily/ 暂无日志，请结合已有 MEMORY.md 给出简要状态结论即可）");
-  }
-
-  const extra = stripDefaultMemorySleepPrompt(customPrompt);
-  if (extra) {
-    parts.push(`补充要求：\n${extra}`);
-  }
-  return parts.join("\n\n");
 }
 
 export function validateCronExpression(
@@ -302,7 +239,6 @@ export interface PrepareScheduleUpsertInput {
   enabled?: boolean;
   timeoutMs?: number;
   missedPolicy?: "skip" | "run-once";
-  template?: "custom" | "memory-sleep-review";
   model?: AssistantModelOverride | null;
 }
 
@@ -318,10 +254,6 @@ export function prepareScheduleUpsert(params: {
     typeof input.id === "string" && input.id.trim()
       ? input.id.trim()
       : existing?.id || `sched-${randomUUID().slice(0, 8)}`;
-  const template: "custom" | "memory-sleep-review" | undefined =
-    input.template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID || input.template === "custom"
-      ? input.template
-      : existing?.template;
   const kind: AssistantScheduleKind =
     input.kind === "once" || input.kind === "cron"
       ? input.kind
@@ -333,15 +265,10 @@ export function prepareScheduleUpsert(params: {
   const name =
     typeof input.name === "string" && input.name.trim()
       ? input.name.trim()
-      : existing?.name ||
-        (template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID ? "睡眠记忆蒸馏" : id);
+      : existing?.name || id;
 
   const hasPromptInput = typeof input.prompt === "string";
-  const rawPrompt = hasPromptInput ? input.prompt!.trim() : existing?.prompt?.trim() ?? "";
-  const prompt =
-    template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID
-      ? stripDefaultMemorySleepPrompt(rawPrompt) || DEFAULT_MEMORY_SLEEP_REVIEW_PROMPT
-      : rawPrompt;
+  const prompt = hasPromptInput ? input.prompt!.trim() : existing?.prompt?.trim() ?? "";
   if (!prompt) {
     return { ok: false, error: "请填写任务提示词" };
   }
@@ -398,7 +325,6 @@ export function prepareScheduleUpsert(params: {
         enabled,
         timeoutMs,
         missedPolicy,
-        ...(template ? { template } : {}),
         ...(model !== undefined ? { model } : {}),
         ...(existing?.lastRunAt !== undefined ? { lastRunAt: existing.lastRunAt } : {}),
         ...(existing?.lastStatus !== undefined ? { lastStatus: existing.lastStatus } : {}),
@@ -428,7 +354,6 @@ export function prepareScheduleUpsert(params: {
       enabled,
       timeoutMs,
       missedPolicy,
-      ...(template ? { template } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(existing?.lastRunAt !== undefined ? { lastRunAt: existing.lastRunAt } : {}),
       ...(existing?.lastStatus !== undefined ? { lastStatus: existing.lastStatus } : {}),
@@ -525,10 +450,6 @@ export class AssistantScheduler {
     }
   }
 
-  /**
-   * 优雅退出收尾：触发 dispose() 并在短超时内等待在途定时任务的 abortSession 与自动归档请求发出，
-   * 防止复用外部 pi-web 实例（managed=false）退出时残留未中止/未归档的孤儿临时会话。
-   */
   async shutdown(timeoutMs = 1_500): Promise<void> {
     this.dispose();
     const pending = [...this.pendingAbortPromises, ...this.inFlightPromises];
@@ -547,7 +468,6 @@ export class AssistantScheduler {
     this.syncSchedules({ checkMissed: false });
   }
 
-  /** 服务重启后复查遗漏触发，不清空尚未补跑完成的 missedQueue */
   recheckMissed(): void {
     if (!this.started || this.disposed) return;
     this.syncSchedules({ checkMissed: true });
@@ -590,7 +510,7 @@ export class AssistantScheduler {
               }
               changed = true;
               this.options.onLog?.(
-                `[assistant] 一次性定时任务 ${schedule.name} (${schedule.id}) 错过了触发时间，已加入串行补跑队列`,
+                `[assistant] 一次性定时任务 ${schedule.name} (${schedule.id}) 错过触发时间，已加入串行补跑队列`,
               );
             } else {
               schedule.enabled = false;
@@ -598,7 +518,7 @@ export class AssistantScheduler {
               schedule.lastStatus = "skipped";
               changed = true;
               this.options.onLog?.(
-                `[assistant] 一次性定时任务 ${schedule.name} (${schedule.id}) 错过了触发时间，按 skip 策略停用`,
+                `[assistant] 一次性定时任务 ${schedule.name} (${schedule.id}) 错过触发时间，按 skip 策略停用`,
               );
             }
           } else {
@@ -662,12 +582,12 @@ export class AssistantScheduler {
             this.missedQueue.push(schedule.id);
           }
           this.options.onLog?.(
-            `[assistant] 定时任务 ${schedule.name} (${schedule.id}) 错过了触发时间，已加入串行补跑队列（最多 1 次）`,
+            `[assistant] 定时任务 ${schedule.name} (${schedule.id}) 错过触发时间，已加入串行补跑队列（最多 1 次）`,
           );
         } else {
           schedule.lastStatus = "skipped";
           this.options.onLog?.(
-            `[assistant] 定时任务 ${schedule.name} (${schedule.id}) 错过了触发时间，按 skip 策略推进至下次触发`,
+            `[assistant] 定时任务 ${schedule.name} (${schedule.id}) 错过触发时间，按 skip 策略推进至下次触发`,
           );
         }
       } else if (schedule.nextRunAt !== freshNext) {
@@ -745,8 +665,12 @@ export class AssistantScheduler {
     return this.executeSchedule(schedule, "manual");
   }
 
-  /** 非阻塞立即触发（供 ControlServer schedule_run_now 调用，避免超过扩展 12s 请求超时） */
-  triggerNow(scheduleId: string): { ok: boolean; skipped?: boolean; message?: string; error?: string } {
+  triggerNow(scheduleId: string): {
+    ok: boolean;
+    skipped?: boolean;
+    message?: string;
+    error?: string;
+  } {
     const schedule = this.options.scheduleStore.get(scheduleId);
     if (!schedule) {
       return { ok: false, error: `未找到定时任务：${scheduleId}` };
@@ -764,11 +688,10 @@ export class AssistantScheduler {
         error: "pi-web 鉴权已熔断，暂无法执行定时任务",
       };
     }
-    // executeSchedule 在第一个 await 之前会同步写入 runningRuns 占位
     void this.executeSchedule(schedule, "manual");
     return {
       ok: true,
-      message: `已在后台触发定时任务「${schedule.name}」(${schedule.id})，完成后将自动归档并把结果推送至助手主对话。`,
+      message: `已在后台触发定时任务「${schedule.name}」(${schedule.id})，完成后将自动归档并写入桌面任务收件箱。`,
     };
   }
 
@@ -797,7 +720,6 @@ export class AssistantScheduler {
       };
     }
 
-    // 单任务互斥锁（Overlap Guard）
     if (this.runningRuns.has(schedule.id)) {
       this.options.onLog?.(
         `[assistant] 跳过重叠触发的定时任务 ${schedule.name} (${schedule.id}, trigger=${trigger})`,
@@ -838,6 +760,7 @@ export class AssistantScheduler {
       timeoutTimer: null,
     };
     this.runningRuns.set(schedule.id, run);
+    this.options.onStateChanged?.();
 
     const requestAbort = (): void => {
       if (run.sessionId && !run.abortSent) {
@@ -857,20 +780,18 @@ export class AssistantScheduler {
     let status: "ok" | "failed" | "timeout" = "failed";
     let summary = "";
     let errorMessage: string | undefined;
+    let retainedOrchestrator = false;
 
     try {
       const settings = this.options.getSettings();
-      const basePrompt =
-        schedule.template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID
-          ? buildMemorySleepReviewPrompt(this.options.workspaceDir, schedule.prompt)
-          : schedule.prompt;
-      const effectivePrompt =
-        schedule.notifyOn === "alert-only" &&
-        schedule.template !== MEMORY_SLEEP_REVIEW_TEMPLATE_ID
-          ? `${basePrompt}${SILENT_HEARTBEAT_PROMPT_SUFFIX}`
-          : basePrompt;
-      const modelOverride =
-        schedule.model !== undefined ? schedule.model : settings.model;
+      let effectivePrompt = schedule.prompt;
+      if (schedule.notifyOn === "alert-only") {
+        effectivePrompt = `${effectivePrompt}${SILENT_HEARTBEAT_PROMPT_SUFFIX}`;
+      }
+      if (settings.permissionMode === "ask") {
+        effectivePrompt = `${effectivePrompt}${ASK_HEADLESS_PROMPT_SUFFIX}`;
+      }
+      const modelOverride = schedule.model !== undefined ? schedule.model : settings.model;
 
       const createRes = await this.options.client.createAndPromptSession(
         {
@@ -879,9 +800,7 @@ export class AssistantScheduler {
           ...(modelOverride
             ? { provider: modelOverride.provider, modelId: modelOverride.modelId }
             : {}),
-          ...(modelOverride?.thinkingLevel
-            ? { thinkingLevel: modelOverride.thinkingLevel }
-            : {}),
+          ...(modelOverride?.thinkingLevel ? { thinkingLevel: modelOverride.thinkingLevel } : {}),
         },
         { signal: abortController.signal },
       );
@@ -901,7 +820,7 @@ export class AssistantScheduler {
         errorMessage = "应用退出，定时任务已中止";
       } else if (!createRes.ok || !sessionId) {
         status = "failed";
-        errorMessage = createRes.error ?? "创建定时任务临时会话失败";
+        errorMessage = createRes.error ?? "创建定时任务会话失败";
         if (createRes.circuitOpen) {
           this.stop();
         }
@@ -911,6 +830,42 @@ export class AssistantScheduler {
         status = waitRes.status;
         summary = waitRes.summary ?? "";
         errorMessage = waitRes.error;
+      }
+
+      // 首轮正常结束时检查是否需要升级留存为串行编排会话
+      if (!run.abortedByDispose && status === "ok" && sessionId && this.options.taskStore) {
+        const hasCallbackChildren = this.options.taskStore.hasAwaitingCallbackChildren(sessionId);
+        const existingActiveJob = this.options.taskStore.findActiveJobByOrigin(sessionId);
+        if (hasCallbackChildren || existingActiveJob) {
+          retainedOrchestrator = true;
+          if (!existingActiveJob) {
+            const now = this.now();
+            this.options.taskStore.upsertJob({
+              id: `job-${randomUUID().slice(0, 8)}`,
+              title: schedule.name,
+              brief: schedule.prompt.slice(0, 300),
+              source: "schedule",
+              originSessionId: sessionId,
+              scheduleId: schedule.id,
+              status: "running",
+              steps: [],
+              createdAt: startedAt,
+              updatedAt: now,
+            });
+          } else if (!existingActiveJob.scheduleId) {
+            this.options.taskStore.updateJob(existingActiveJob.id, {
+              source: "schedule",
+              scheduleId: schedule.id,
+            });
+          }
+          await this.options.client
+            .sendAgentCommand(sessionId, { type: "set_auto_compaction", enabled: true })
+            .catch(() => null);
+          await this.options.client
+            .renameSession(sessionId, `[编排·定时] ${schedule.name}`)
+            .catch(() => null);
+          this.options.onRetainOrchestrator?.();
+        }
       }
     } catch (error) {
       if (run.timedOut) {
@@ -925,7 +880,7 @@ export class AssistantScheduler {
         clearTimeout(run.timeoutTimer);
         run.timeoutTimer = null;
       }
-      if (sessionId) {
+      if (sessionId && !retainedOrchestrator) {
         const archiveRes = await this.options.client
           .setSessionsUiState([sessionId], { archived: true })
           .catch(() => null);
@@ -939,6 +894,7 @@ export class AssistantScheduler {
     }
 
     const isSilentHeartbeat =
+      !retainedOrchestrator &&
       status === "ok" &&
       schedule.notifyOn === "alert-only" &&
       isSilentNoAlertOutput(summary);
@@ -952,18 +908,47 @@ export class AssistantScheduler {
     });
 
     if (!run.abortedByDispose) {
-      if (finalStatus === "silent") {
+      if (retainedOrchestrator) {
+        this.options.onLog?.(
+          `[assistant] 定时任务「${schedule.name}」已升级留存为串行编排会话 (${sessionId})，交由 WorkerMonitor 接力推进`,
+        );
+      } else if (finalStatus === "silent") {
         this.options.onLog?.(
           `[assistant] 静默巡检「${schedule.name}」无异常（${SCHEDULE_NO_ALERT_MARKER}），已静默归档临时会话`,
         );
       } else {
-        const displaySummary = truncateSummary(summary || errorMessage || "（无输出摘要）");
-        if (this.options.getSettings().builtinMemoryEnabled) {
-          this.appendDailyLog(schedule, status, displaySummary, sessionId, startedAt);
+        const dispatchedIndependent =
+          status === "ok" &&
+          Boolean(sessionId) &&
+          (this.options.taskStore
+            ?.listTasks()
+            .some((t) => t.originSessionId === sessionId) ?? false);
+        const alreadyFinishedIntoInbox =
+          status === "ok" &&
+          Boolean(sessionId) &&
+          (this.options.taskStore
+            ?.listJobs()
+            .some((j) => j.originSessionId === sessionId) ?? false);
+
+        if (!dispatchedIndependent && !alreadyFinishedIntoInbox) {
+          const displaySummary = truncateSummary(summary || errorMessage || "（无输出摘要）");
+          this.options.inboxStore?.upsertByDedupeKey({
+            dedupeKey: `schedule:${schedule.id}:${formatDateIso(new Date(startedAt))}`,
+            kind: "schedule_report",
+            severity: status === "ok" ? "info" : "error",
+            title:
+              status === "ok"
+                ? `定时报告：${schedule.name}`
+                : `定时任务${status === "timeout" ? "超时" : "异常"}：${schedule.name}`,
+            summary: displaySummary,
+            scheduleId: schedule.id,
+            ...(sessionId ? { sessionId } : {}),
+            now: this.now(),
+          });
+          this.emitNotification(schedule, status, displaySummary, sessionId);
         }
-        await this.deliverSummaryToMainSession(schedule, status, displaySummary, sessionId);
-        this.emitNotification(schedule, status, displaySummary, sessionId);
       }
+      this.options.onStateChanged?.();
     }
 
     return {
@@ -971,6 +956,7 @@ export class AssistantScheduler {
       scheduleId: schedule.id,
       status: finalStatus,
       sessionId,
+      ...(retainedOrchestrator ? { retainedOrchestrator: true } : {}),
       ...(summary ? { summary } : {}),
       ...(errorMessage ? { error: errorMessage } : {}),
     };
@@ -1108,11 +1094,9 @@ export class AssistantScheduler {
     lastStatus: "ok" | "failed" | "timeout" | "skipped" | "silent",
     context?: { trigger?: "cron" | "once" | "missed" | "manual"; abortedByDispose?: boolean },
   ): void {
-    // 重新读取，防止任务运行期间被用户删除后误写回
     const current = this.options.scheduleStore.get(scheduleId);
     if (!current) return;
     if (current.kind === "once") {
-      // 应用退出中断运行中的一次性任务时：若配置为 run-once 则保留启用态供下次启动补跑
       if (context?.abortedByDispose) {
         if (current.missedPolicy === "run-once" && current.enabled) {
           return;
@@ -1126,7 +1110,6 @@ export class AssistantScheduler {
         return;
       }
 
-      // 对尚未到点的启用态一次性任务点击「立即运行」做测试时，不提前销毁原定的未来触发计划
       if (
         context?.trigger === "manual" &&
         current.enabled &&
@@ -1167,84 +1150,13 @@ export class AssistantScheduler {
     });
   }
 
-  private appendDailyLog(
-    schedule: AssistantSchedule,
-    status: "ok" | "failed" | "timeout",
-    summary: string,
-    sessionId: string | null,
-    timestampMs: number,
-  ): void {
-    try {
-      const date = new Date(timestampMs);
-      const filePath = join(this.options.workspaceDir, "memory", "daily", `${formatDateIso(date)}.md`);
-      mkdirSync(dirname(filePath), { recursive: true });
-      const statusLabel = status === "ok" ? "成功" : status === "timeout" ? "超时" : "失败";
-      const linkLine = sessionId ? `\n\n记录链接：${this.options.client.sessionUrl(sessionId)}` : "";
-      const entry = `\n## ${formatTimeHm(date)} · 定时任务「${schedule.name}」（${statusLabel}）\n\n${summary}${linkLine}\n`;
-      appendFileSync(filePath, entry, "utf8");
-    } catch (error) {
-      this.options.onLog?.(
-        `[assistant] 写入定时任务 daily 日志失败：${error instanceof Error ? error.message : String(error)}`,
-      );
-    }
-  }
-
-  private async deliverSummaryToMainSession(
-    schedule: AssistantSchedule,
-    status: "ok" | "failed" | "timeout",
-    summary: string,
-    sessionId: string | null,
-  ): Promise<void> {
-    const mainSessionId = this.options.getMainSessionId();
-    if (!mainSessionId) return;
-
-    const statusLabel = status === "ok" ? "已完成" : status === "timeout" ? "执行超时" : "执行失败";
-    const lines = [
-      `${ASSISTANT_CALLBACK_MARKER} 定时任务「${schedule.name}」${statusLabel}（id=${schedule.id}）：`,
-      summary,
-    ];
-    if (sessionId) {
-      lines.push(
-        `完整记录（已自动归档，展示给用户时请保留完整 http 链接）：${this.options.client.sessionUrl(sessionId)}`,
-      );
-    }
-    if (schedule.template === MEMORY_SLEEP_REVIEW_TEMPLATE_ID && status === "ok") {
-      lines.push(
-        "提示：以上为 MEMORY.md 更新提案。请向用户清晰展示并等待用户确认后再调用 memory_write 合并写入，切勿未经确认直接覆盖 MEMORY.md。",
-      );
-    }
-
-    const message = lines.join("\n");
-    const deliveredHidden = this.options.deliverHiddenCallback
-      ? await this.options.deliverHiddenCallback(mainSessionId, message)
-      : false;
-    if (deliveredHidden) {
-      this.options.onRefreshMainTab?.(mainSessionId);
-      return;
-    }
-    const res = await this.options.client.promptSession(mainSessionId, message, "followUp");
-    if (!res.ok) {
-      this.options.onLog?.(
-        `[assistant] 定时任务结果投递主会话失败：${res.error ?? res.status}`,
-      );
-      if (res.circuitOpen) this.stop();
-      return;
-    }
-    this.options.onRefreshMainTab?.(mainSessionId);
-  }
-
   private emitNotification(
     schedule: AssistantSchedule,
     status: "ok" | "failed" | "timeout",
     summary: string,
     sessionId: string | null,
   ): void {
-    const mainSessionId = this.options.getMainSessionId();
-    const targetPath = mainSessionId
-      ? `/?session=${encodeURIComponent(mainSessionId)}`
-      : sessionId
-        ? `/?session=${encodeURIComponent(sessionId)}`
-        : "/";
+    const targetPath = sessionId ? `/?session=${encodeURIComponent(sessionId)}` : "/";
     const statusLabel = status === "ok" ? "已完成" : status === "timeout" ? "超时" : "失败";
     this.options.onNotify?.({
       title: `定时任务${statusLabel}：${schedule.name}`,

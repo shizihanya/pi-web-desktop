@@ -109,29 +109,20 @@ export interface AssistantModelOverride {
 
 export interface AssistantSettings {
   enabled: boolean;
-  /** 自定义称呼，默认中文「助手」，锁定为固定页签标题 */
-  displayName: string;
   /** null 表示跟随 pi-web 当前默认模型 */
   model: AssistantModelOverride | null;
   permissionMode: AssistantPermissionMode;
   workerNotifyMode: WorkerNotifyMode;
-  /** 单任务连续自动续推安全阀上限，默认 5 */
-  maxAutoTurns: number;
-  /** 是否在普通开发页签的 all 模式下隐藏助手目录与通用任务目录 */
+  /** 普通页签处于 all 模式时是否自动隐藏 assistant-workspace */
   hideAssistantInNormalTabs: boolean;
-  /** 是否启用内置分层记忆模块（关闭后方便用 --local 插件替换） */
-  builtinMemoryEnabled: boolean;
 }
 
 export interface AssistantSettingsPatch {
   enabled?: boolean;
-  displayName?: string;
   model?: AssistantModelOverride | null;
   permissionMode?: AssistantPermissionMode;
   workerNotifyMode?: WorkerNotifyMode;
-  maxAutoTurns?: number;
   hideAssistantInNormalTabs?: boolean;
-  builtinMemoryEnabled?: boolean;
 }
 
 export interface AssistantModelOption {
@@ -155,7 +146,6 @@ export interface AssistantRuntimeStatus {
   ready: boolean;
   degraded: boolean;
   workspaceTrusted: boolean;
-  mainSessionId: string | null;
   workspaceDir: string;
   reason: string | null;
 }
@@ -174,7 +164,6 @@ export interface AssistantSchedule {
   enabled: boolean;
   timeoutMs: number;
   missedPolicy: "skip" | "run-once";
-  template?: "custom" | "memory-sleep-review";
   model?: AssistantModelOverride | null;
   lastRunAt?: number;
   nextRunAt?: number;
@@ -197,7 +186,6 @@ export interface AssistantScheduleUpsertInput {
   enabled?: boolean;
   timeoutMs?: number;
   missedPolicy?: "skip" | "run-once";
-  template?: "custom" | "memory-sleep-review";
   model?: AssistantModelOverride | null;
 }
 
@@ -220,6 +208,194 @@ export interface AssistantScheduleActionResult {
   error?: string;
   schedules: AssistantScheduleListItem[];
 }
+
+/* ------------------ 桌面增强：任务编排台账与收件箱 ------------------ */
+
+export type TaskJobSource = "manual" | "schedule";
+
+export type TaskJobStatus =
+  | "running"
+  | "needs_attention"
+  | "ready_for_review"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type TaskStepStatus = "pending" | "running" | "done" | "blocked";
+
+export interface AssistantTaskStep {
+  id: string;
+  title: string;
+  status: TaskStepStatus;
+  workerTaskId?: string;
+  note?: string;
+}
+
+export interface AssistantTaskJob {
+  id: string;
+  title: string;
+  brief: string;
+  externalKey?: string;
+  source: TaskJobSource;
+  /** 发起并负责串联该任务单的编排会话 ID */
+  originSessionId: string;
+  scheduleId?: string;
+  status: TaskJobStatus;
+  steps: AssistantTaskStep[];
+  finalSummary?: string;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number;
+}
+
+export type ManagedWorkerStatus =
+  | "running"
+  | "waiting_input"
+  | "ready_for_review"
+  | "interrupted"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface ManagedWorkerTask {
+  id: string;
+  title: string;
+  goal: string;
+  sessionId: string;
+  /** 实际运行目录（主目录或自动创建的 worktreePath） */
+  cwd: string;
+  /** 经 /api/cwd/validate 解析并归一化的主项目根目录 */
+  projectRoot: string;
+  /** 目标目录是否为 Git 仓库（决定并发时能否自动创建 Git Worktree） */
+  isGitRepo: boolean;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  jobId?: string;
+  stepId?: string;
+  externalKey?: string;
+  originSessionId?: string;
+  /**
+   * false（默认）：Fire-and-Track，执行完成后宿主直转 ready_for_review（ephemeral 则 completed 并归档）写入收件箱；
+   * true：串行/跨目录接力，本轮完成或阻塞时通过 SSE 无气泡回调唤醒 originSessionId。
+   */
+  awaitCallback: boolean;
+  /** 一次性轻任务：首轮正常结束后直接标 completed 并自动归档会话 */
+  ephemeral?: boolean;
+  /** task_send 累计续推次数（硬保护上限 MAX_TASK_SENDS = 10，防无限循环） */
+  sendCount: number;
+  status: ManagedWorkerStatus;
+  lastSummary?: string;
+  adoptedFromManual: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type AssistantInboxKind =
+  | "task_completed"
+  | "task_attention"
+  | "schedule_report";
+
+export type AssistantInboxSeverity = "info" | "warning" | "error";
+
+export interface AssistantInboxItem {
+  id: string;
+  dedupeKey: string;
+  kind: AssistantInboxKind;
+  severity: AssistantInboxSeverity;
+  title: string;
+  summary: string;
+  externalKey?: string;
+  jobId?: string;
+  taskId?: string;
+  scheduleId?: string;
+  /** 主关联会话 ID（编排会话 / 归档定时会话 / 独立执行会话） */
+  sessionId?: string;
+  /** 关联执行会话 ID（存在时卡片展示「分屏看执行」快捷按钮） */
+  workerSessionId?: string;
+  projectRoot?: string;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  unread: boolean;
+  archived: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AssistantTaskAcceptInput {
+  itemId?: string;
+  jobId?: string;
+  taskId?: string;
+  cleanupWorktrees?: boolean;
+}
+
+export interface AssistantTaskAbortInput {
+  jobId?: string;
+  taskId?: string;
+}
+
+export interface AssistantTaskOpenSessionInput {
+  sessionId: string;
+  splitRight?: boolean;
+}
+
+export interface AssistantTaskPanelSnapshot {
+  enabled: boolean;
+  open: boolean;
+  panelWidth: number;
+  minPanelWidth: number;
+  maxPanelWidth: number;
+  inbox: AssistantInboxItem[];
+  archivedInbox: AssistantInboxItem[];
+  activeJobs: AssistantTaskJob[];
+  activeTasks: ManagedWorkerTask[];
+  finishedJobs: AssistantTaskJob[];
+  finishedTasks: ManagedWorkerTask[];
+  runningSchedules: number;
+  hasRunning: boolean;
+  unreadCount: number;
+  unreadSeverity: AssistantInboxSeverity | null;
+}
+
+export interface AssistantTaskActionResult {
+  ok: boolean;
+  message?: string;
+  error?: string;
+  cleanedWorktrees?: string[];
+  dirtyWorktrees?: Array<{ path: string; error: string }>;
+  snapshot?: AssistantTaskPanelSnapshot;
+}
+
+export interface AssistantTaskPanelApi {
+  get(): Promise<AssistantTaskPanelSnapshot>;
+  open(): Promise<void>;
+  close(): Promise<void>;
+  toggle(): Promise<void>;
+  setWidth(px: number): Promise<void>;
+  markRead(itemId: string): Promise<AssistantTaskActionResult>;
+  markAllRead(): Promise<AssistantTaskActionResult>;
+  dismiss(itemId: string): Promise<AssistantTaskActionResult>;
+  restore(itemId: string): Promise<AssistantTaskActionResult>;
+  accept(input: AssistantTaskAcceptInput): Promise<AssistantTaskActionResult>;
+  abort(input: AssistantTaskAbortInput): Promise<AssistantTaskActionResult>;
+  openSession(input: AssistantTaskOpenSessionInput): Promise<AssistantTaskActionResult>;
+  onChange(cb: (snapshot: AssistantTaskPanelSnapshot) => void): () => void;
+}
+
+export const ASSISTANT_INBOX_IPC = {
+  get: "assistant-tasks:get",
+  open: "assistant-tasks:open",
+  close: "assistant-tasks:close",
+  toggle: "assistant-tasks:toggle",
+  setWidth: "assistant-tasks:set-width",
+  markRead: "assistant-tasks:mark-read",
+  markAllRead: "assistant-tasks:mark-all-read",
+  dismiss: "assistant-tasks:dismiss",
+  restore: "assistant-tasks:restore",
+  accept: "assistant-tasks:accept",
+  abort: "assistant-tasks:abort",
+  openSession: "assistant-tasks:open-session",
+  changedEvent: "assistant-tasks:changed",
+} as const;
 
 /** 从未过滤的 /api/sessions 与 /api/sessions/ui-state 汇总出的项目文件夹信息 */
 export interface SidebarFolderInfo {
@@ -619,11 +795,11 @@ export interface SettingsApi {
   updatePi(): Promise<PiUpdateResult>;
   /** pi 更新流程的实时进度 / CLI 输出 */
   onPiUpdate(cb: (progress: PiUpdateProgress) => void): () => void;
-  /** 拉取 pi-web 已接入的模型列表供助手设置复用 */
+  /** 拉取 pi-web 已接入的模型列表供工作台设置复用 */
   listAssistantModels(): Promise<AssistantModelsCatalog>;
-  /** 重试助手专属工作区的项目信任授权 */
+  /** 重试工作台专属目录的项目信任授权 */
   retryAssistantTrust(): Promise<SettingsView>;
-  /** 助手定时任务管理（独立原子落盘到 assistant-schedules.json） */
+  /** 工作台定时任务管理（独立原子落盘到 assistant-schedules.json） */
   listAssistantSchedules(): Promise<AssistantScheduleListItem[]>;
   upsertAssistantSchedule(input: AssistantScheduleUpsertInput): Promise<AssistantScheduleActionResult>;
   deleteAssistantSchedule(id: string): Promise<AssistantScheduleActionResult>;

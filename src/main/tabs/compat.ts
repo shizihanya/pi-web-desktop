@@ -302,7 +302,7 @@ export function aggregateSidebarScopeVerdicts(
   return { level: "unverified", reason: verdicts[0].reason };
 }
 
-/** 全局助手 Assistant（PLAN-05）独立兼容性评估 */
+/** 工作台（PLAN-06）独立兼容性评估 */
 export function evaluateAssistant(
   input: AssistantCompatLike | null,
   options: { enabled: boolean } = { enabled: true },
@@ -310,19 +310,19 @@ export function evaluateAssistant(
   if (input?.disabledByEnv) {
     return {
       level: "disabled",
-      reason: "全局助手已由环境变量 PI_WEB_DESKTOP_DISABLE_ASSISTANT=1 禁用",
+      reason: "工作台已由环境变量 PI_WEB_DESKTOP_DISABLE_ASSISTANT=1 禁用",
     };
   }
   if (!options.enabled) {
     return {
       level: "disabled",
-      reason: "全局助手未启用，普通页签与原生功能不受影响",
+      reason: "工作台未启用，普通页签与原生功能不受影响",
     };
   }
   if (!input) {
     return {
       level: "unverified",
-      reason: "等待全局助手初始化",
+      reason: "等待工作台初始化",
     };
   }
   if (input.authError) {
@@ -334,24 +334,24 @@ export function evaluateAssistant(
   if (input.degraded) {
     return {
       level: "degraded",
-      reason: input.reason || "全局助手处于降级状态，不影响原生聊天",
+      reason: input.reason || "工作台处于降级状态，不影响原生聊天",
     };
   }
   if (input.ready && input.workspaceTrusted === false) {
     return {
       level: "degraded",
-      reason: input.reason || "助手工作区尚未信任，请在设置页重试授权",
+      reason: input.reason || "工作台目录尚未信任，请在设置页重试授权",
     };
   }
   if (input.ready) {
     return {
       level: "compatible",
-      reason: input.reason || "助手专属工作区已受信任，主会话就绪并开启自动压缩",
+      reason: input.reason || "工作台专属目录已受信任，任务编排与收件箱服务已就绪",
     };
   }
   return {
     level: "unverified",
-    reason: input.reason || "等待全局助手初始化",
+    reason: input.reason || "等待工作台初始化",
   };
 }
 

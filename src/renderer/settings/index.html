@@ -45,7 +45,7 @@
             <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
               <path d="M8 2.2 9.5 6.5 13.8 8 9.5 9.5 8 13.8 6.5 9.5 2.2 8 6.5 6.5Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" />
             </svg>
-            <span>助手</span>
+            <span>工作台</span>
           </button>
 
           <button
@@ -144,8 +144,8 @@
             hidden
           >
             <header class="section-head">
-              <h2>助手</h2>
-              <p>可选的全局个人协调页签：专属工作区逻辑隔离，复用主服务模型与登录态，关闭后不影响普通会话。</p>
+              <h2>工作台</h2>
+              <p>可选的通用任务编排工作台：在专属 <code>assistant-workspace</code> 中结合 <code>AGENTS.md</code> 与 <code>Skills</code> 拆解和编排任务，执行会话直接运行在真实项目目录，关闭后不影响普通会话。</p>
             </header>
 
             <div class="settings-list">
@@ -157,28 +157,18 @@
               <label class="setting-row check" id="assistant-enabled-row">
                 <input type="checkbox" id="assistant-enabled" />
                 <span class="setting-label">
-                  <span class="setting-title">启用全局助手</span>
-                  <span class="setting-desc">开启后在页签栏最左侧挂载专属固定页签，并自动初始化与信任数据目录下的 assistant-workspace 专属目录。</span>
+                  <span class="setting-title">启用工作台</span>
+                  <span class="setting-desc">开启后在页签栏最左侧挂载「工作台」固定页签、启用任务收件箱（Ctrl+Shift+J），并初始化数据目录下的 assistant-workspace 专属目录。</span>
                 </span>
               </label>
 
               <div class="setting-group">
-                <div class="group-title">身份与模型</div>
-
-                <label class="setting-row">
-                  <span class="setting-label">
-                    <span class="setting-title">自定义称呼</span>
-                    <span class="setting-desc">锁定显示在固定页签标题，并同步到助手提示词身份。</span>
-                  </span>
-                  <span class="setting-control">
-                    <input type="text" id="assistant-display-name" maxlength="24" placeholder="助手" />
-                  </span>
-                </label>
+                <div class="group-title">模型</div>
 
                 <label class="setting-row">
                   <span class="setting-label">
                     <span class="setting-title">模型策略</span>
-                    <span class="setting-desc">直接复用 pi-web 已接入模型与 OAuth 登录态；修改后在主对话空闲时热生效。</span>
+                    <span class="setting-desc">直接复用 pi-web 已接入模型与 OAuth 登录态；修改后对新建编排会话生效。</span>
                   </span>
                   <span class="setting-control">
                     <select id="assistant-model-mode">
@@ -207,7 +197,7 @@
                 <label class="setting-row">
                   <span class="setting-label">
                     <span class="setting-title">权限模式</span>
-                    <span class="setting-desc">仅影响助手专属工作区，普通开发项目零加载。</span>
+                    <span class="setting-desc">仅影响编排工作区，普通开发项目零加载；全模式下均禁止直接修改外部目录文件或 <code>.pi/</code>。</span>
                   </span>
                   <span class="setting-control">
                     <select id="assistant-permission-mode">
@@ -220,41 +210,23 @@
 
                 <label class="setting-row">
                   <span class="setting-label">
-                    <span class="setting-title">Worker 通知策略</span>
-                    <span class="setting-desc">控制由助手托管的 Worker 会话何时发送桌面系统通知。</span>
+                    <span class="setting-title">执行会话通知策略</span>
+                    <span class="setting-desc">控制由编排工作台派发的后台执行会话何时发送桌面系统通知。</span>
                   </span>
                   <span class="setting-control">
                     <select id="assistant-worker-notify">
-                      <option value="alerts-only">仅异常 / 需确认 / 上限 / 接管（推荐）</option>
+                      <option value="alerts-only">仅异常 / 需确认 / 验收汇总（推荐）</option>
                       <option value="all-turns">每轮完成都通知</option>
-                      <option value="silent">完全静默（仅助手汇总）</option>
+                      <option value="silent">完全静默（仅收件箱记录）</option>
                     </select>
-                  </span>
-                </label>
-
-                <label class="setting-row">
-                  <span class="setting-label">
-                    <span class="setting-title">自动续推轮次上限</span>
-                    <span class="setting-desc">单个托管任务连续自动推进的最大轮数（1–20）。</span>
-                  </span>
-                  <span class="setting-control">
-                    <input type="number" id="assistant-max-auto-turns" min="1" max="20" />
                   </span>
                 </label>
 
                 <label class="setting-row check">
                   <input type="checkbox" id="assistant-hide-normal" />
                   <span class="setting-label">
-                    <span class="setting-title">在普通页签隐藏助手与通用任务目录</span>
-                    <span class="setting-desc">普通页签处于「显示所有组」时自动隐藏 assistant-workspace 与 assistant-tasks/general。</span>
-                  </span>
-                </label>
-
-                <label class="setting-row check">
-                  <input type="checkbox" id="assistant-builtin-memory" />
-                  <span class="setting-label">
-                    <span class="setting-title">启用内置分层记忆</span>
-                    <span class="setting-desc">关闭后方便在 assistant-workspace 下用 --local 社区插件替换。</span>
+                    <span class="setting-title">在普通页签隐藏工作台目录</span>
+                    <span class="setting-desc">普通页签处于「显示所有组」时自动隐藏 assistant-workspace。</span>
                   </span>
                 </label>
               </div>
@@ -267,20 +239,13 @@
                     <button type="button" class="copy" id="assistant-schedule-refresh">刷新</button>
                   </div>
                 </div>
-                <p class="note">支持周期 5 字段 Cron 与一次性延时触发，可选「仅异常时通知（无事静默）」；完成后自动归档临时会话（也可直接在助手对话中管理）。</p>
+                <p class="note">支持周期 5 字段 Cron 与一次性延时触发，可选「仅异常时通知（无事静默）」；纯巡检或独立派单完成后自动归档临时会话，结果写入桌面任务收件箱。</p>
 
                 <div class="schedule-form" id="assistant-schedule-form" hidden>
                   <div class="schedule-form-grid">
                     <label class="schedule-field">
                       <span>名称</span>
-                      <input type="text" id="sched-name" maxlength="48" placeholder="例如：早间汇总" />
-                    </label>
-                    <label class="schedule-field">
-                      <span>模板</span>
-                      <select id="sched-template">
-                        <option value="custom">自定义任务</option>
-                        <option value="memory-sleep-review">睡眠记忆蒸馏（提案）</option>
-                      </select>
+                      <input type="text" id="sched-name" maxlength="48" placeholder="例如：早间巡检" />
                     </label>
                     <label class="schedule-field">
                       <span>触发频率预设</span>
@@ -319,7 +284,7 @@
                   <div class="note schedule-preview-note" id="sched-preview-note"></div>
                   <label class="schedule-field">
                     <span id="sched-prompt-label">任务提示词</span>
-                    <textarea id="sched-prompt" rows="3" placeholder="定时触发时在后台临时会话中执行的指令…"></textarea>
+                    <textarea id="sched-prompt" rows="3" placeholder="定时触发时在后台编排会话中执行的指令…"></textarea>
                   </label>
                   <div class="schedule-form-actions">
                     <button type="button" class="copy" id="sched-cancel">取消</button>

@@ -53,16 +53,19 @@ check("图标统一 16px", /--tool-icon-size:\s*16px/.test(css) && /\.tool-butto
 check("按钮间统一 4px 间距", /--tool-gap:\s*4px/.test(css));
 check("按钮默认透明底、无独立边框", /\.tool-button\s*\{[^}]*background:\s*transparent/s.test(css) && /\.tool-button\s*\{[^}]*border:\s*0/s.test(css));
 check("Hover 轻量背景 / Active 克制强调色", /\.tool-button:hover\s*\{[^}]*background:\s*var\(--bg-hover\)/s.test(css) && /\.tool-button\.is-on\s*\{[^}]*color-mix\([^)]*var\(--accent\)/s.test(css));
-for (const id of ["split-button", "draft-toggle", "new-tab", "open-settings"]) {
+for (const id of ["split-button", "tasks-toggle", "draft-toggle", "new-tab", "open-settings"]) {
   check(`保留功能按钮 #${id}`, new RegExp(`id="${id}"`).test(html));
 }
-check("四个按钮归入 .tool-actions 组", /<div class="tool-actions">[\s\S]*?id="open-settings"[\s\S]*?<\/div>/.test(html));
-check("分屏/独立输入/新建/设置的事件绑定未变",
+check("按钮归入 .tool-actions 组", /<div class="tool-actions">[\s\S]*?id="tasks-toggle"[\s\S]*?id="open-settings"[\s\S]*?<\/div>/.test(html));
+check("任务面板头部与 pi-web 工具栏同高（36px）且使用 --bg-panel", /\.task-header\s*\{[^}]*height:\s*36px/s.test(css) && /\.task-header\s*\{[^}]*background:\s*var\(--bg-panel/s.test(css));
+check("分屏/任务/独立输入/新建/设置的事件绑定未变",
   /newTabButton\.addEventListener\("click"/.test(ts) &&
   /settingsButton\.addEventListener\("click"/.test(ts) &&
   /splitButton\.addEventListener\("click"/.test(ts) &&
   /showSplitMenu\(/.test(ts) &&
-  /piWebDrafts\.toggle\(\)/.test(fs.readFileSync("src/renderer/tabbar/draft-panel.ts", "utf8")));
+  /piWebDrafts\.toggle\(\)/.test(fs.readFileSync("src/renderer/tabbar/draft-panel.ts", "utf8")) &&
+  /piWebAssistantTasks\.toggle\(\)/.test(fs.readFileSync("src/renderer/tabbar/task-panel.ts", "utf8")));
+check("Preload 暴露 piWebAssistantTasks 沙盒 API", /contextBridge\.exposeInMainWorld\("piWebAssistantTasks", assistantTaskApi\)/.test(preload));
 
 /* ---- 服务状态 / 窗口控件 ---- */
 check("服务状态是独立胶囊", /\.status\s*\{[^}]*border-radius:\s*var\(--radius-pill\)/s.test(css));

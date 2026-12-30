@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 /**
- * PLAN-05 Phase 2 WorkerMonitor 回归检查：
- *  - createWorker + 三级目录 + 1.5s 微批回调合并（2 个并行 Worker → 1 条回调消息）；
- *  - sendToWorker 使用 { type: "prompt", streamingBehavior: "followUp" } 原子续推；
- *  - maxAutoTurns 安全阀停止自动续推并触发高优告警；
- *  - human_takeover 条目指纹识别（普通轮次与 worker_adopt 历史消息不误判，人工插话立刻让权）；
- *  - archiveWorkerGroup 批量归档 + worktree 清理（脏 worktree 409 保留）；
- *  - reconcileOnBoot 区分仍在运行 / 已完成 / interrupted（绝不盲目重跑）；
- *  - 401/429 立即熔断停轮询；
- *  - shouldSuppressSessionNotification 分级通知策略与主对话中间编排轮次抑制。
+ * PLAN-06 M2 WorkerMonitor 回归检查：
+ *  1. externalKey 大小写无关防重 + 并发 Promise.all 内存预占防重 + 验收后释放；
+ *  2. 按需同仓并发 Git Worktree 矩阵（单任务不建 / 同仓并发 Git 自动建 + 409 重试 / 仍失败显式拒绝 /
+ *     非 Git 显式传 worktreeBranch 报错 / 非 Git 并发拒派 repoBusy / ready_for_review 后接力不误建）；
+ *  3. 双模式收敛：awaitCallback=false 直推收件箱 + 1 次通知；ephemeral 完成自动归档；
+ *     awaitCallback=true 按 originSessionId 分桶微批回调且互不串台；404 降级直入收件箱；
+ *  4. task_send 续推硬上限 MAX_TASK_SENDS=10 与 abort 中止消解告警；
+ *  5. waiting_input 写入告警并置 Job needs_attention，恢复 running 自动消解；
+ *  6. 2 层活跃 Job 空闲宽限期兜底（pendingApproval -> needs_attention / 漏调 task_finish -> ready_for_review 归档）；
+ *  7. shouldSuppressSessionNotification 分级抑制；
+ *  8. reconcileOnBoot 区分 running / waiting_input / ready_for_review / ephemeral / interrupted 与 Job 收敛；
+ *  9. 401/429 鉴权熔断立即停轮询。
  *
  *   npm run check:worker-monitor
  */
@@ -16,14 +19,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PiWebClient } from "../src/main/assistant/pi-web-client.ts";
-import { AssistantStateStore, AssistantTaskStore } from "../src/main/assistant/stores.ts";
+import {
+  AssistantInboxStore,
+  AssistantStateStore,
+  AssistantTaskStore,
+} from "../src/main/assistant/stores.ts";
 import { WorkerMonitor } from "../src/main/assistant/worker-monitor.ts";
 import {
-  ASSISTANT_CALLBACK_MARKER,
   DEFAULT_ASSISTANT_SETTINGS,
-  assistantTasksGeneralDir,
-  assistantTasksRootDir,
-  hashPromptText,
+  MAX_TASK_SENDS,
 } from "../src/main/assistant/types.ts";
 
 let failed = 0;
@@ -34,21 +38,28 @@ function check(label, ok, detail = "") {
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
-const tempRoot = mkdtempSync(join(tmpdir(), "pi-web-desktop-wmon-"));
+const tempRoot = mkdtempSync(join(tmpdir(), "pi-web-desktop-wmon-p6-"));
 try {
-  let settings = { ...DEFAULT_ASSISTANT_SETTINGS, enabled: true, maxAutoTurns: 2, workerNotifyMode: "alerts-only" };
+  let settings = { ...DEFAULT_ASSISTANT_SETTINGS, enabled: true, workerNotifyMode: "alerts-only" };
   let runningIds = [];
   let awaitingIds = [];
   let subagentIds = [];
   let seq = 0;
   let forceAuthStatus = 0;
+  let gitRepos = new Set([join(tempRoot, "git-repo").toLowerCase()]);
+  let wtConflictRemaining = 0;
+  let wtAlwaysFail = false;
+  const deletedAgentSessions = new Set();
 
   const sentPrompts = [];
   const uiStateCalls = [];
+  const createdWorktrees = [];
   const deletedWorktrees = [];
-  const details = new Map();
   const lastTexts = new Map();
+  const details = new Map();
   const alerts = [];
+  const hiddenDelivered = [];
+  let pendingApprovalSessions = new Set();
 
   const client = new PiWebClient({
     getBaseUrl: () => "http://127.0.0.1:30141",
@@ -61,10 +72,26 @@ try {
       const body = init?.body ? JSON.parse(String(init.body)) : null;
 
       if (method === "POST" && u.pathname === "/api/cwd/validate") {
+        await wait(5);
         return Response.json({ success: true, cwd: body.cwd, projectRoot: body.cwd, projectKey: body.cwd });
       }
+      if (method === "GET" && u.pathname === "/api/worktrees") {
+        const cwd = u.searchParams.get("cwd") ?? "";
+        return Response.json({ isGitRepo: gitRepos.has(cwd.toLowerCase()), worktrees: [] });
+      }
       if (method === "POST" && u.pathname === "/api/worktrees") {
-        return Response.json({ worktreePath: join(body.cwd, ".wt", body.branch), branch: body.branch });
+        createdWorktrees.push(body);
+        if (wtAlwaysFail) {
+          return Response.json({ error: "git worktree failed" }, { status: 500 });
+        }
+        if (wtConflictRemaining > 0) {
+          wtConflictRemaining -= 1;
+          return Response.json({ error: "branch already exists" }, { status: 409 });
+        }
+        return Response.json({
+          worktreePath: join(body.cwd, ".wt", String(body.branch).replace(/\//g, "-")),
+          branch: body.branch,
+        });
       }
       if (method === "DELETE" && u.pathname === "/api/worktrees") {
         deletedWorktrees.push(body);
@@ -78,9 +105,9 @@ try {
         const sid = `w-${seq}`;
         details.set(sid, {
           sessionId: sid,
-          leafId: `leaf-${sid}-1`,
+          leafId: `leaf-${sid}`,
           info: { cwd: body.cwd, projectRoot: body.cwd },
-          context: { messages: [{ id: `leaf-${sid}-1`, role: "user", content: body.message }] },
+          context: { messages: [{ id: `leaf-${sid}`, role: "user", content: body.message }] },
         });
         return Response.json({ success: true, sessionId: sid });
       }
@@ -94,6 +121,9 @@ try {
       }
       if (method === "GET" && u.pathname.startsWith("/api/agent/")) {
         const sid = decodeURIComponent(u.pathname.slice("/api/agent/".length));
+        if (deletedAgentSessions.has(sid)) {
+          return Response.json({ error: "not found" }, { status: 404 });
+        }
         const busy = runningIds.includes(sid) || subagentIds.includes(sid);
         return Response.json({
           running: true,
@@ -102,10 +132,17 @@ try {
       }
       if (method === "POST" && u.pathname.startsWith("/api/agent/")) {
         const sid = decodeURIComponent(u.pathname.slice("/api/agent/".length));
+        if (deletedAgentSessions.has(sid)) {
+          return Response.json({ error: "not found" }, { status: 404 });
+        }
         if (body?.type === "get_last_assistant_text") {
-          return Response.json({ success: true, data: { text: lastTexts.get(sid) ?? "done text" } });
+          const text = lastTexts.has(sid) ? lastTexts.get(sid) : "执行已完成";
+          return Response.json({ success: true, data: { text } });
         }
         if (body?.type === "prompt") {
+          if (sid === "deleted-orch") {
+            return Response.json({ error: "not found" }, { status: 404 });
+          }
           sentPrompts.push({ sid, ...body });
           return Response.json({ success: true });
         }
@@ -130,947 +167,522 @@ try {
 
   const stateStore = new AssistantStateStore(tempRoot);
   const taskStore = new AssistantTaskStore(tempRoot);
+  const inboxStore = new AssistantInboxStore(tempRoot);
   const monitor = new WorkerMonitor({
     client,
     taskStore,
+    inboxStore,
     stateStore,
     dataDir: tempRoot,
     getSettings: () => settings,
-    getMainSessionId: () => "main-session",
+    hasPendingApproval: (sid) => pendingApprovalSessions.has(sid),
     onNotifyHighPriority: (ev) => alerts.push(ev),
-    pollIntervalMs: 10_000, // 手动调用 pollOnce() 确保确定性
-    microBatchMs: 30,
+    deliverHiddenCallback: async (sid, msg) => {
+      if (sid === "deleted-orch") return false;
+      hiddenDelivered.push({ sid, msg });
+      return true;
+    },
+    pollIntervalMs: 10_000,
+    microBatchMs: 25,
+    jobIdleGraceMs: 60,
   });
 
-  /* ------------------------- 1. 微批回调合并 ------------------------- */
-  const c1 = await monitor.createWorker({ title: "子任务A", goal: "g1", prompt: "执行A", groupKind: "general" });
-  const c2 = await monitor.createWorker({ title: "子任务B", goal: "g2", prompt: "执行B", groupKind: "task-group", groupSlug: "batch-demo" });
-  check("createWorker 成功创建两个并行 Worker", c1.ok && c2.ok && c1.task && c2.task);
+  const gitRepo = join(tempRoot, "git-repo");
+  const plainDir = join(tempRoot, "plain-dir");
 
-  runningIds = [c1.task.sessionId, c2.task.sessionId];
+  /* ---- 1. externalKey 并发防重 & 验收后释放 ---- */
+  const [dupA, dupB] = await Promise.all([
+    monitor.dispatchTask({
+      cwd: gitRepo,
+      title: "修复单",
+      prompt: "p",
+      externalKey: "ISSUE-77",
+      callerSessionId: "orch-ext",
+    }),
+    monitor.dispatchTask({
+      cwd: gitRepo,
+      title: "修复单副本",
+      prompt: "p",
+      externalKey: " issue-77 ",
+      callerSessionId: "orch-ext",
+    }),
+  ]);
+  check(
+    "dispatchTask externalKey 并发 Promise.all 内存预占防重（大小写无关）",
+    dupA.ok !== dupB.ok && (dupA.duplicate || dupB.duplicate),
+    JSON.stringify({ dupA: dupA.ok, dupB: dupB.ok, dupADup: dupA.duplicate, dupBDup: dupB.duplicate }),
+  );
+  const firstTask = dupA.ok ? dupA.task : dupB.task;
+  check("单任务首次派发到 Git 仓不建 Worktree", !firstTask.worktreePath && !firstTask.worktreeBranch && createdWorktrees.length === 0);
+
+  /* ---- 2. 同仓并发自动 Git Worktree 矩阵 ---- */
+  wtConflictRemaining = 1;
+  const concGit = await monitor.dispatchTask({
+    cwd: gitRepo,
+    title: "并发特性开发",
+    prompt: "p",
+    externalKey: "FEAT-99",
+    callerSessionId: "orch-wt",
+  });
+  check(
+    "同仓并发 Git 仓自动建 worktree/<slug>-<4hex>（遇 409 冲突自动重试成功）",
+    concGit.ok &&
+      Boolean(concGit.task?.worktreePath) &&
+      /^worktree\/feat-99-[0-9a-f]{4}$/.test(concGit.task?.worktreeBranch ?? "") &&
+      createdWorktrees.length === 2,
+    JSON.stringify({ concGit, createdWorktrees }),
+  );
+
+  wtAlwaysFail = true;
+  const failWt = await monitor.dispatchTask({
+    cwd: gitRepo,
+    title: "Worktree 失败拒派",
+    prompt: "p",
+  });
+  wtAlwaysFail = false;
+  check("同仓并发自动建 Worktree 失败时显式拒绝派发", !failWt.ok && failWt.error.includes("拒绝派发"));
+
+  const plainWithBranch = await monitor.dispatchTask({
+    cwd: plainDir,
+    title: "非Git指定分支",
+    prompt: "p",
+    worktreeBranch: "feat/bad",
+  });
+  check("非 Git 目录显式传 worktreeBranch 报错", !plainWithBranch.ok && plainWithBranch.error.includes("不是 Git 仓库"));
+
+  const plain1 = await monitor.dispatchTask({ cwd: plainDir, title: "普通目录1", prompt: "p" });
+  const plain2 = await monitor.dispatchTask({ cwd: plainDir, title: "普通目录2", prompt: "p" });
+  check(
+    "非 Git 目录并发派发显式拒绝返回 repoBusy=true",
+    plain1.ok && !plain2.ok && plain2.repoBusy === true,
+    JSON.stringify({ plain1: plain1.ok, plain2 }),
+  );
+
+  /* ---- 3. Fire-and-Track vs ephemeral vs 分桶回调 vs 404 降级 ---- */
+  alerts.length = 0;
+  hiddenDelivered.length = 0;
+  uiStateCalls.length = 0;
+  const ephTask = await monitor.dispatchTask({
+    cwd: join(tempRoot, "eph-dir"),
+    title: "轻量探查",
+    prompt: "p",
+    ephemeral: true,
+    awaitCallback: false,
+  });
+  runningIds = [firstTask.sessionId, concGit.task.sessionId, plain1.task.sessionId, ephTask.task.sessionId];
   await monitor.pollOnce();
-  lastTexts.set(c1.task.sessionId, "A 完成");
-  lastTexts.set(c2.task.sessionId, "B 完成");
+
+  lastTexts.set(firstTask.sessionId, "ISSUE-77 修复完成");
+  lastTexts.set(ephTask.sessionId, "探查完成");
+  // firstTask 与 ephTask 结束，其他保持运行
+  runningIds = [concGit.task.sessionId, plain1.task.sessionId];
+  await monitor.pollOnce();
+  await wait(60);
+
+  check(
+    "Fire-and-Track 直推收件箱并弹 1 次通知（零 SSE 回调）；ephemeral 自动归档 completed",
+    taskStore.getTask(firstTask.id)?.status === "ready_for_review" &&
+      inboxStore.listActive().some((i) => i.taskId === firstTask.id && i.kind === "task_completed") &&
+      alerts.some((a) => a.taskId === firstTask.id && a.reason === "ready_for_review") &&
+      hiddenDelivered.length === 0 &&
+      taskStore.getTask(ephTask.task.id)?.status === "completed" &&
+      uiStateCalls.some((c) => c.archived === true && c.ids.includes(ephTask.task.sessionId)),
+    JSON.stringify({
+      firstStatus: taskStore.getTask(firstTask.id)?.status,
+      inbox: inboxStore.listActive(),
+      alerts,
+      hiddenDelivered,
+    }),
+  );
+
+  // ready_for_review 后同一 Git 仓再次派发不误建多余 Worktree（先结束 concGit）
+  runningIds = [plain1.task.sessionId];
+  await monitor.pollOnce();
+  const wtCountBefore = createdWorktrees.length;
+  const serialNext = await monitor.dispatchTask({
+    cwd: gitRepo,
+    title: "同仓串行接力阶段2",
+    prompt: "p",
+    awaitCallback: true,
+    callerSessionId: "orch-serial-1",
+  });
+  check(
+    "前序任务处于 ready_for_review 时，同仓新任务不误建多余 Worktree",
+    serialNext.ok && !serialNext.task?.worktreePath && createdWorktrees.length === wtCountBefore,
+  );
+
+  // 验收释放 externalKey
+  await monitor.acceptJobOrTask({ taskId: firstTask.id });
+  const reusedExt = await monitor.dispatchTask({
+    cwd: join(tempRoot, "other-repo"),
+    title: "验收后重新使用键",
+    prompt: "p",
+    externalKey: "ISSUE-77",
+  });
+  check("验收 completed 后自动释放 externalKey 允许再次使用", reusedExt.ok && reusedExt.task?.externalKey === "ISSUE-77");
+
+  // 按 originSessionId 分桶隔离 + 404 降级直入收件箱
+  hiddenDelivered.length = 0;
+  const cbA = await monitor.dispatchTask({ cwd: join(tempRoot, "r-a"), title: "分桶A", prompt: "p", awaitCallback: true, callerSessionId: "orch-A" });
+  const cbB = await monitor.dispatchTask({ cwd: join(tempRoot, "r-b"), title: "分桶B", prompt: "p", awaitCallback: true, callerSessionId: "orch-B" });
+  const cbGone = await monitor.dispatchTask({ cwd: join(tempRoot, "r-gone"), title: "孤儿回调", prompt: "p", awaitCallback: true, callerSessionId: "deleted-orch" });
+  runningIds = [cbA.task.sessionId, cbB.task.sessionId, cbGone.task.sessionId];
+  await monitor.pollOnce();
+  runningIds = [];
+  lastTexts.set(cbGone.task.sessionId, "孤儿执行结果摘要");
+  await monitor.pollOnce();
+  await wait(80);
+  check(
+    "awaitCallback=true 按 originSessionId 独立分桶互不串台；404 编排会话降级直入收件箱不丢结果",
+    hiddenDelivered.some((d) => d.sid === "orch-A" && d.msg.includes("分桶A") && !d.msg.includes("分桶B")) &&
+      hiddenDelivered.some((d) => d.sid === "orch-B" && d.msg.includes("分桶B") && !d.msg.includes("分桶A")) &&
+      inboxStore.listActive().some((i) => i.taskId === cbGone.task.id && i.summary.includes("孤儿执行结果摘要")),
+    JSON.stringify({ hiddenDelivered, inbox: inboxStore.listActive().map((i) => ({ taskId: i.taskId, summary: i.summary })) }),
+  );
+
+  /* ---- 4. task_send 上限与 waiting_input 自动消解 ---- */
+  const sendTarget = serialNext.task;
+  for (let i = 0; i < MAX_TASK_SENDS; i += 1) {
+    const r = await monitor.sendToTask({ taskId: sendTarget.id, message: `msg ${i}` });
+    if (!r.ok) break;
+  }
+  const overLimit = await monitor.sendToTask({ taskId: sendTarget.id, message: "overflow" });
+  check(
+    "task_send 达到 MAX_TASK_SENDS(10) 硬上限后拒绝继续发送",
+    !overLimit.ok && overLimit.maxSendsReached === true && taskStore.getTask(sendTarget.id)?.sendCount === MAX_TASK_SENDS,
+  );
+
+  const plan = monitor.planJob({
+    title: "阻塞测试单",
+    steps: [{ id: "st1", title: "第一步", status: "pending" }],
+    callerSessionId: "orch-block",
+  });
+  const blockTask = await monitor.dispatchTask({
+    cwd: join(tempRoot, "r-blk"),
+    title: "可能阻塞的任务",
+    prompt: "p",
+    jobId: plan.job.id,
+    stepId: "st1",
+    callerSessionId: "orch-block",
+  });
+  awaitingIds = [blockTask.task.sessionId];
+  await monitor.pollOnce();
+  const jobBlocked = taskStore.getJob(plan.job.id)?.status === "needs_attention";
+  const alertCreated = inboxStore.listActive().some((i) => i.dedupeKey === `task:${blockTask.task.id}:alert`);
+
+  awaitingIds = [];
+  runningIds = [blockTask.task.sessionId];
+  await monitor.pollOnce();
+  const jobResumed = taskStore.getJob(plan.job.id)?.status === "running";
+  const alertResolved = !inboxStore.listActive().some((i) => i.dedupeKey === `task:${blockTask.task.id}:alert`);
+  check(
+    "waiting_input 写告警并置 Job needs_attention，恢复 running 自动消解告警并恢复 Job",
+    jobBlocked && alertCreated && jobResumed && alertResolved,
+    JSON.stringify({ jobBlocked, alertCreated, jobResumed, alertResolved }),
+  );
+
+  /* ---- 5. 通知分级抑制 ---- */
+  check(
+    "shouldSuppressSessionNotification：绑定活跃 Job 的编排会话全程抑制，alerts-only 抑制普通运行中执行会话",
+    monitor.shouldSuppressSessionNotification("orch-block") === true &&
+      monitor.shouldSuppressSessionNotification(blockTask.task.sessionId) === true,
+  );
+
+  /* ---- 6. 2 层活跃 Job 空闲宽限期兜底 ---- */
+  const idlePlan = monitor.planJob({
+    title: "漏调 finish 兜底单",
+    steps: [{ id: "p1", title: "汇总", status: "running" }],
+    callerSessionId: "orch-forgot-finish",
+  });
+  const approvalPlan = monitor.planJob({
+    title: "等待审批兜底单",
+    steps: [{ id: "p1", title: "审批", status: "running" }],
+    callerSessionId: "orch-wait-approval",
+  });
+  pendingApprovalSessions.add("orch-wait-approval");
+  lastTexts.set("orch-forgot-finish", "我是总结正文（忘记调 task_finish）");
   runningIds = [];
   await monitor.pollOnce();
   await wait(80);
-
-  const cbPrompts = sentPrompts.filter((p) => p.sid === "main-session");
+  await monitor.pollOnce();
   check(
-    "2 个并行 Worker 完成经微批合并为 1 条 followUp 回调消息",
-    cbPrompts.length === 1 &&
-      cbPrompts[0].streamingBehavior === "followUp" &&
-      cbPrompts[0].message.startsWith(ASSISTANT_CALLBACK_MARKER) &&
-      cbPrompts[0].message.includes("子任务A") &&
-      cbPrompts[0].message.includes("子任务B") &&
-      cbPrompts[0].message.includes(`http://127.0.0.1:30141/?session=${c1.task.sessionId}`),
-    JSON.stringify(cbPrompts),
-  );
-  check(
-    "alerts-only 模式下普通中间轮次不弹高优告警",
-    alerts.length === 0,
-    JSON.stringify(alerts),
+    "2 层活跃 Job 宽限期兜底：待审批转 needs_attention，彻底空闲自动收敛 ready_for_review 入箱并归档",
+    taskStore.getJob(approvalPlan.job.id)?.status === "needs_attention" &&
+      taskStore.getJob(idlePlan.job.id)?.status === "ready_for_review" &&
+      inboxStore.listActive().some((i) => i.jobId === idlePlan.job.id && i.summary.includes("我是总结正文")) &&
+      uiStateCalls.some((c) => c.archived === true && c.ids.includes("orch-forgot-finish")),
+    JSON.stringify({
+      approvalJob: taskStore.getJob(approvalPlan.job.id)?.status,
+      idleJob: taskStore.getJob(idlePlan.job.id)?.status,
+    }),
   );
 
-  /* ------------------------- 2. 原子续推 + 主对话中间编排轮次抑制 + maxAutoTurns ------------------------- */
-  const s1 = await monitor.sendToWorker({ taskId: c1.task.id, message: "继续步骤2" });
-  const workerPrompt = sentPrompts.find((p) => p.sid === c1.task.sessionId);
-  check(
-    "sendToWorker 使用 type=prompt + streamingBehavior=followUp 且递增 autoTurns",
-    s1.ok && s1.task?.autoTurns === 1 && workerPrompt?.type === "prompt" && workerPrompt?.streamingBehavior === "followUp",
-  );
-  check(
-    "回调唤醒后继续派发/续推且仍有活跃 Worker → 抑制主对话中间轮次通知",
-    monitor.shouldSuppressSessionNotification("main-session") === true &&
-      monitor.shouldSuppressSessionNotification("main-session") === false,
-  );
-
-  const s2 = await monitor.sendToWorker({ taskId: c1.task.id, message: "继续步骤3" });
-  const s3 = await monitor.sendToWorker({ taskId: c1.task.id, message: "超过上限" });
-  check(
-    "达到 maxAutoTurns(2) 后拦截续推并触发高优告警",
-    s2.ok && s2.task?.autoTurns === 2 && !s3.ok && s3.maxTurnsReached === true && alerts.some((a) => a.reason === "max_turns_reached"),
-    JSON.stringify({ s2: s2.ok, s3, alerts }),
-  );
-
-  /* ------------------------- 3. worker_adopt 与 human_takeover ------------------------- */
-  details.set("manual-1", {
-    sessionId: "manual-1",
-    leafId: "m-leaf-2",
-    info: { cwd: "D:\\repo\\demo", projectRoot: "D:\\repo\\demo", name: "手动重构登录" },
-    context: {
-      messages: [
-        { id: "m-leaf-1", role: "user", content: "历史用户消息1" },
-        { id: "m-leaf-2", role: "assistant", content: "历史回复" },
-      ],
-    },
+  /* ---- 7. 重启对账 reconcileOnBoot ---- */
+  inboxStore.save([]);
+  taskStore.save({
+    jobs: [
+      {
+        id: "boot-job",
+        title: "重启对账任务单",
+        brief: "",
+        source: "manual",
+        originSessionId: "orch-boot",
+        status: "running",
+        steps: [],
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+    tasks: [
+      {
+        id: "b-run", title: "仍在跑", goal: "g", sessionId: "bs-run", cwd: tempRoot, projectRoot: tempRoot,
+        isGitRepo: false, awaitCallback: false, sendCount: 0, status: "running", adoptedFromManual: false, createdAt: 1, updatedAt: 1,
+      },
+      {
+        id: "b-done", title: "已完成", goal: "g", sessionId: "bs-done", cwd: tempRoot, projectRoot: tempRoot,
+        isGitRepo: false, jobId: "boot-job", awaitCallback: false, sendCount: 0, status: "running", adoptedFromManual: false, createdAt: 1, updatedAt: 1,
+      },
+      {
+        id: "b-cut", title: "已中断", goal: "g", sessionId: "bs-cut", cwd: tempRoot, projectRoot: tempRoot,
+        isGitRepo: false, awaitCallback: false, sendCount: 0, status: "running", adoptedFromManual: false, createdAt: 1, updatedAt: 1,
+      },
+    ],
   });
-  const adopted = await monitor.adoptWorker({ sessionId: "manual-1", goal: "跑通单测" });
-  check("worker_adopt 成功收编手动会话", adopted.ok && adopted.task?.adoptedFromManual === true && adopted.task?.groupKind === "repo");
-
-  // 验证收编 general / task-group 目录下的会话时动态推断 groupKind
-  details.set("manual-gen", {
-    sessionId: "manual-gen",
-    leafId: "mg-1",
-    info: { cwd: assistantTasksGeneralDir(tempRoot), projectRoot: assistantTasksGeneralDir(tempRoot), name: "通用手动对话" },
-    context: { messages: [] },
+  runningIds = ["bs-run"];
+  details.set("bs-done", {
+    sessionId: "bs-done",
+    leafId: "bd2",
+    info: {},
+    context: { messages: [{ id: "bd1", role: "user", content: "hi" }, { id: "bd2", role: "assistant", content: "重启前已完成" }] },
   });
-  details.set("manual-grp", {
-    sessionId: "manual-grp",
-    leafId: "mgr-1",
-    info: { cwd: join(assistantTasksRootDir(tempRoot), "20261227-pay"), projectRoot: join(assistantTasksRootDir(tempRoot), "20261227-pay"), name: "分组手动对话" },
-    context: { messages: [] },
+  lastTexts.set("bs-done", "重启前已完成");
+  details.set("bs-cut", {
+    sessionId: "bs-cut",
+    leafId: "bc1",
+    info: {},
+    context: { messages: [{ id: "bc1", role: "user", content: "跑命令" }] },
   });
-  const adoptedGen = await monitor.adoptWorker({ sessionId: "manual-gen", goal: "g" });
-  const adoptedGrp = await monitor.adoptWorker({ sessionId: "manual-grp", goal: "g" });
-  check(
-    "worker_adopt 根据会话 cwd 动态推断 general / task-group / repo",
-    adoptedGen.task?.groupKind === "general" && adoptedGrp.task?.groupKind === "task-group",
-    JSON.stringify({ gen: adoptedGen.task?.groupKind, grp: adoptedGrp.task?.groupKind }),
-  );
-
-  // 模拟助手发送带 #session: 引用的续推消息，且上游展开为 <session-reference> 写盘 → 不误判 human_takeover
-  const refSend = await monitor.sendToWorker({
-    taskId: adoptedGen.task.id,
-    message: "请参考 [历史上下文](#session:manual-1) 汇总结论",
-  });
-  details.set("manual-gen", {
-    ...details.get("manual-gen"),
-    leafId: "mg-2",
-    context: {
-      messages: [
-        {
-          id: "mg-2",
-          role: "user",
-          content:
-            '请参考 \n\n<session-reference id="manual-1" title="历史上下文" messages="2">\nUser: 历史用户消息1\n\nAssistant: 历史回复\n</session-reference>\n\n 汇总结论',
-        },
-      ],
-    },
-  });
-  const refFalsePositive = await monitor.detectHumanTakeover(taskStore.get(adoptedGen.task.id));
-  check(
-    "助手发送含 #session: 引用的提示词经上游展开写盘后不误判 human_takeover",
-    refSend.ok && refFalsePositive === false,
-    JSON.stringify({ refSend: refSend.ok, refFalsePositive }),
-  );
-
-  // 模拟压缩后 leafId 变了但内容只有历史已记录消息 → 不误判 human_takeover
-  details.set("manual-1", {
-    ...details.get("manual-1"),
-    leafId: "m-leaf-compacted",
-    context: {
-      messages: [{ id: "m-leaf-compacted", role: "user", content: "历史用户消息1" }],
-    },
-  });
-  const falsePositive = await monitor.detectHumanTakeover(adopted.task);
-  check("压缩后历史用户消息不误判 human_takeover", falsePositive === false);
-
-  // 模拟用户新插话
-  details.set("manual-1", {
-    ...details.get("manual-1"),
-    leafId: "m-leaf-3",
-    context: {
-      messages: [
-        { id: "m-leaf-compacted", role: "user", content: "历史用户消息1" },
-        { id: "m-leaf-3", role: "user", content: "等下，我自己来改这一段" },
-      ],
-    },
-  });
-  const blockedSend = await monitor.sendToWorker({ taskId: adopted.task.id, message: "助手续推" });
-  check(
-    "检测到人工新输入后切换 human_takeover 并停止自动续推",
-    !blockedSend.ok && blockedSend.takeover === true && taskStore.get(adopted.task.id)?.status === "human_takeover",
-    JSON.stringify(blockedSend),
-  );
-
-  // 通知分级策略：human_takeover 在 alerts-only 下放行，在 silent 下静音
-  check(
-    "alerts-only 放行 human_takeover，silent 抑制全部 Worker 通知",
-    monitor.shouldSuppressSessionNotification("manual-1") === false &&
-      (() => {
-        settings = { ...settings, workerNotifyMode: "silent" };
-        const res = monitor.shouldSuppressSessionNotification("manual-1");
-        settings = { ...settings, workerNotifyMode: "alerts-only" };
-        return res === true;
-      })(),
-  );
-
-  /* ------------------------- 4. archiveWorkerGroup 与脏 worktree 保护 ------------------------- */
-  const wtClean = await monitor.createWorker({
-    title: "干净WT",
-    goal: "g",
-    prompt: "p",
-    groupKind: "repo",
-    repoPath: "D:\\repo\\wt",
-    worktreeBranch: "clean-branch",
-  });
-  const wtDirty = await monitor.createWorker({
-    title: "脏WT",
-    goal: "g",
-    prompt: "p",
-    groupKind: "repo",
-    repoPath: "D:\\repo\\wt",
-    worktreeBranch: "dirty-branch",
-  });
-  const archRes = await monitor.archiveWorkerGroup({
-    taskIds: [wtClean.task.id, wtDirty.task.id],
-    cleanupWorktrees: true,
-  });
-  check(
-    "archiveWorkerGroup 批量归档、清理干净 worktree 并保留 409 脏 worktree",
-    archRes.ok &&
-      archRes.archivedSessionIds.length === 2 &&
-      archRes.cleanedWorktrees.length === 1 &&
-      archRes.dirtyWorktrees.length === 1 &&
-      uiStateCalls.some((c) => c.action === "set" && c.archived === true && c.ids.length === 2),
-    JSON.stringify({ archRes, uiStateCalls, deletedWorktrees }),
-  );
-
-  /* ------------------------- 5. Boot Reconcile ------------------------- */
-  sentPrompts.length = 0;
-  taskStore.save([
-    {
-      id: "boot-run", title: "外部仍在跑", goal: "g", sessionId: "b-run", cwd: tempRoot,
-      groupKind: "general", groupRoot: tempRoot, status: "running", autoTurns: 0, maxAutoTurns: 5,
-      lastKnownLeafId: null, assistantPromptHashes: [], adoptedFromManual: false, createdAt: 1, updatedAt: 1,
-    },
-    {
-      id: "boot-done", title: "已跑完", goal: "g", sessionId: "b-done", cwd: tempRoot,
-      groupKind: "general", groupRoot: tempRoot, status: "running", autoTurns: 0, maxAutoTurns: 5,
-      lastKnownLeafId: null, assistantPromptHashes: [], adoptedFromManual: false, createdAt: 1, updatedAt: 1,
-    },
-    {
-      id: "boot-cut", title: "被中断", goal: "g", sessionId: "b-cut", cwd: tempRoot,
-      groupKind: "general", groupRoot: tempRoot, status: "running", autoTurns: 0, maxAutoTurns: 5,
-      lastKnownLeafId: null, assistantPromptHashes: [], adoptedFromManual: false, createdAt: 1, updatedAt: 1,
-    },
-  ]);
-  runningIds = ["b-run"];
-  details.set("b-done", {
-    sessionId: "b-done", leafId: "bd-2", info: {},
-    context: { messages: [{ id: "bd-1", role: "user", content: "hi" }, { id: "bd-2", role: "assistant", content: "已全部完成" }] },
-  });
-  lastTexts.set("b-done", "已全部完成");
-  details.set("b-cut", {
-    sessionId: "b-cut", leafId: "bc-1", info: {},
-    context: { messages: [{ id: "bc-1", role: "user", content: "跑命令" }] },
-  });
-  lastTexts.set("b-cut", "");
+  lastTexts.set("bs-cut", "");
 
   const boot = await monitor.reconcileOnBoot();
   check(
-    "reconcileOnBoot 正确区分 running / review_pending / interrupted 且不自动重跑",
-    boot.stillRunning.includes("boot-run") &&
-      boot.completed.includes("boot-done") &&
-      boot.interrupted.includes("boot-cut") &&
-      taskStore.get("boot-cut")?.status === "interrupted" &&
-      sentPrompts.filter((p) => p.sid === "b-cut").length === 0 &&
-      sentPrompts.some(
-        (p) =>
-          p.sid === "main-session" &&
-          p.message.includes("中断未完成") &&
-          p.message.includes("http://127.0.0.1:30141/?session=b-cut"),
-      ),
-    JSON.stringify({ boot, sentPrompts }),
+    "reconcileOnBoot 区分 running / ready_for_review / interrupted（不自动重跑）且不覆盖已收敛 Job",
+    boot.stillRunning.includes("b-run") &&
+      boot.completed.includes("b-done") &&
+      boot.interrupted.includes("b-cut") &&
+      taskStore.getTask("b-cut")?.status === "interrupted" &&
+      taskStore.getJob("boot-job")?.status === "ready_for_review" &&
+      inboxStore.listActive().some((i) => i.taskId === "b-cut" && i.kind === "task_attention"),
+    JSON.stringify({ boot, bootJob: taskStore.getJob("boot-job"), inbox: inboxStore.listActive() }),
   );
 
-  /* ------------------------- 6. 401/429 立即熔断停轮询 ------------------------- */
+  /* ---- 7b. Fix 1：多步串行 Job 重启对账不假完成、不重复建卡 ---- */
+  inboxStore.save([]);
+  taskStore.save({
+    jobs: [
+      {
+        id: "serial-boot-job",
+        title: "多步串行重启单",
+        brief: "",
+        source: "manual",
+        originSessionId: "orch-serial-boot",
+        status: "running",
+        steps: [
+          { id: "s1", title: "步骤1", status: "running", workerTaskId: "sb-t1" },
+          { id: "s2", title: "步骤2", status: "pending" },
+        ],
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+    tasks: [
+      {
+        id: "sb-t1",
+        title: "串行步骤1任务",
+        goal: "g",
+        sessionId: "sb-s1",
+        cwd: tempRoot,
+        projectRoot: tempRoot,
+        isGitRepo: false,
+        jobId: "serial-boot-job",
+        stepId: "s1",
+        originSessionId: "orch-serial-boot",
+        awaitCallback: true,
+        sendCount: 0,
+        status: "running",
+        adoptedFromManual: false,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+  });
+  runningIds = [];
+  details.set("sb-s1", {
+    sessionId: "sb-s1",
+    leafId: "s1-a",
+    info: {},
+    context: {
+      messages: [
+        { id: "s1-u", role: "user", content: "do step 1" },
+        { id: "s1-a", role: "assistant", content: "step 1 done" },
+      ],
+    },
+  });
+  lastTexts.set("sb-s1", "step 1 done");
+  await monitor.reconcileOnBoot();
+  const serialInbox = inboxStore.listActive();
+  check(
+    "Fix 1：多步串行 Job 重启对账转 needs_attention 且仅产生 job:<id>:attention（无假完成卡/重复卡）",
+    taskStore.getJob("serial-boot-job")?.status === "needs_attention" &&
+      serialInbox.some((i) => i.dedupeKey === "job:serial-boot-job:attention" && i.kind === "task_attention") &&
+      !serialInbox.some((i) => i.dedupeKey === "job:serial-boot-job:review") &&
+      !serialInbox.some((i) => i.dedupeKey === "task:sb-t1:review"),
+    JSON.stringify({ job: taskStore.getJob("serial-boot-job"), serialInbox }),
+  );
+
+  /* ---- 7c. Fix 4：会话 404 或零回复异常失败标 failed + error 告警 + failed 回调 ---- */
+  inboxStore.save([]);
+  hiddenDelivered.length = 0;
+  alerts.length = 0;
+  taskStore.save({
+    jobs: [
+      {
+        id: "fail-job",
+        title: "异常检测任务单",
+        brief: "",
+        source: "manual",
+        originSessionId: "orch-fail",
+        status: "running",
+        steps: [
+          { id: "fs1", title: "步骤1", status: "running", workerTaskId: "f-404" },
+          { id: "fs2", title: "步骤2", status: "running", workerTaskId: "f-empty" },
+        ],
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+    tasks: [
+      {
+        id: "f-404",
+        title: "被删除会话",
+        goal: "g",
+        sessionId: "sess-deleted-404",
+        cwd: tempRoot,
+        projectRoot: tempRoot,
+        isGitRepo: false,
+        jobId: "fail-job",
+        stepId: "fs1",
+        originSessionId: "orch-fail",
+        awaitCallback: true,
+        sendCount: 0,
+        status: "running",
+        adoptedFromManual: false,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      {
+        id: "f-empty",
+        title: "零回复会话",
+        goal: "g",
+        sessionId: "sess-empty-reply",
+        cwd: tempRoot,
+        projectRoot: tempRoot,
+        isGitRepo: false,
+        jobId: "fail-job",
+        stepId: "fs2",
+        originSessionId: "orch-fail",
+        awaitCallback: false,
+        sendCount: 0,
+        status: "running",
+        adoptedFromManual: false,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    ],
+  });
+  deletedAgentSessions.add("sess-deleted-404");
+  details.set("sess-empty-reply", {
+    sessionId: "sess-empty-reply",
+    leafId: "eu1",
+    info: {},
+    context: { messages: [{ id: "eu1", role: "user", content: "hi" }] },
+  });
+  lastTexts.set("sess-empty-reply", "");
+  runningIds = [];
+  await monitor.pollOnce();
+  await wait(60);
+  const failInbox = inboxStore.listActive();
+  const failJobAfter = taskStore.getJob("fail-job");
+  check(
+    "Fix 4：404 删除与零回复会话标 failed、父 Job 转 needs_attention、写入 error 告警并入队 failed 回调",
+    taskStore.getTask("f-404")?.status === "failed" &&
+      taskStore.getTask("f-empty")?.status === "failed" &&
+      failJobAfter?.status === "needs_attention" &&
+      failJobAfter.steps.find((s) => s.id === "fs1")?.status === "blocked" &&
+      failJobAfter.steps.find((s) => s.id === "fs2")?.status === "blocked" &&
+      failInbox.some((i) => i.dedupeKey === "task:f-404:alert" && i.kind === "task_attention" && i.severity === "error") &&
+      failInbox.some((i) => i.dedupeKey === "task:f-empty:alert" && i.kind === "task_attention" && i.severity === "error") &&
+      hiddenDelivered.some((d) => d.sid === "orch-fail" && d.msg.includes("执行失败")),
+    JSON.stringify({
+      f404: taskStore.getTask("f-404")?.status,
+      fEmpty: taskStore.getTask("f-empty")?.status,
+      failJobAfter,
+      failInbox,
+      hiddenDelivered,
+    }),
+  );
+
+  /* ---- 7d. Fix 5：adoptTask 并发 externalKey 幂等锁 & activeStandaloneRunningJobCount 去重 ---- */
+  details.set("adopt-1", {
+    sessionId: "adopt-1",
+    leafId: "a1",
+    info: { cwd: plainDir, projectRoot: plainDir },
+    context: { messages: [{ id: "a1", role: "user", content: "hi" }] },
+  });
+  details.set("adopt-2", {
+    sessionId: "adopt-2",
+    leafId: "a2",
+    info: { cwd: plainDir, projectRoot: plainDir },
+    context: { messages: [{ id: "a2", role: "user", content: "hi" }] },
+  });
+  const [adA, adB] = await Promise.all([
+    monitor.adoptTask({ sessionId: "adopt-1", externalKey: "ADOPT-KEY-1", title: "并发收编1" }),
+    monitor.adoptTask({ sessionId: "adopt-2", externalKey: "adopt-key-1", title: "并发收编2" }),
+  ]);
+  check(
+    "Fix 5：adoptTask 并发相同 externalKey 通过 inFlightExternalKeys 拦截重复收编",
+    adA.ok !== adB.ok && (adA.duplicate === true || adB.duplicate === true),
+    JSON.stringify({ adA, adB }),
+  );
+
+  taskStore.save({
+    jobs: [
+      { id: "cnt-parent", title: "带子任务父单", brief: "", source: "manual", originSessionId: "o1", status: "running", steps: [], createdAt: 1, updatedAt: 1 },
+      { id: "cnt-solo", title: "独立运行单", brief: "", source: "manual", originSessionId: "o2", status: "running", steps: [], createdAt: 1, updatedAt: 1 },
+    ],
+    tasks: [
+      {
+        id: "cnt-child", title: "子任务", goal: "g", sessionId: "cs1", cwd: tempRoot, projectRoot: tempRoot,
+        isGitRepo: false, jobId: "cnt-parent", awaitCallback: true, sendCount: 0, status: "running", adoptedFromManual: false, createdAt: 1, updatedAt: 1,
+      },
+    ],
+  });
+  check(
+    "Fix 5：activeStandaloneRunningJobCount 排除带活跃子 Worker 的父 Job",
+    monitor.activeRunningJobCount() === 2 &&
+      monitor.activeTaskCount() === 1 &&
+      monitor.activeStandaloneRunningJobCount() === 1,
+  );
+
+  /* ---- 8. 429 熔断立即停轮询 ---- */
   forceAuthStatus = 429;
   monitor.start();
   await monitor.pollOnce();
-  check(
-    "429 鉴权失败后立即熔断并停止后台轮询",
-    client.isAuthCircuitOpen() && !monitor.isPolling(),
-  );
-
-  /* ------------------------- 7. 无气泡回调 deliverHiddenCallback 与 markTaskReviewed 去重 ------------------------- */
-  {
-    const hiddenMsgs = [];
-    const fallbackPrompts = [];
-    let allowHidden = true;
-    const hClient = new PiWebClient({
-      getBaseUrl: () => "http://127.0.0.1:30141",
-      fetchImpl: async (url, init) => {
-        const u = new URL(url);
-        const method = (init?.method || "GET").toUpperCase();
-        const body = init?.body ? JSON.parse(String(init.body)) : null;
-        if (method === "GET" && u.pathname === "/api/agent/running") {
-          return Response.json({
-            runningSessionIds: [],
-            awaitingInputSessionIds: [],
-            completionNotificationSuppressedSessionIds: [],
-            subagentsActiveSessionIds: [],
-          });
-        }
-        if (method === "GET" && u.pathname.startsWith("/api/sessions/")) {
-          return Response.json({ sessionId: "hw-1", leafId: "l1", info: {}, context: { messages: [] } });
-        }
-        if (method === "GET" && u.pathname.startsWith("/api/agent/")) {
-        const sid = decodeURIComponent(u.pathname.slice("/api/agent/".length));
-        const busy = runningIds.includes(sid) || subagentIds.includes(sid);
-        return Response.json({
-          running: true,
-          state: { isStreaming: busy, isPromptRunning: false, isBashRunning: false, isCompacting: false },
-        });
-      }
-      if (method === "POST" && u.pathname.startsWith("/api/agent/")) {
-          if (body?.type === "get_last_assistant_text") {
-            return Response.json({ success: true, data: { text: "完成" } });
-          }
-          if (body?.type === "prompt") {
-            fallbackPrompts.push(body.message);
-            return Response.json({ success: true });
-          }
-        }
-        return Response.json({});
-      },
-    });
-    const hStore = new AssistantTaskStore(join(tempRoot, "hidden"));
-    const hMon = new WorkerMonitor({
-      client: hClient,
-      taskStore: hStore,
-      dataDir: tempRoot,
-      getSettings: () => settings,
-      getMainSessionId: () => "main-h",
-      deliverHiddenCallback: async (_sid, msg) => {
-        if (!allowHidden) return false;
-        hiddenMsgs.push(msg);
-        return true;
-      },
-      pollIntervalMs: 10_000,
-      microBatchMs: 500,
-    });
-    hStore.save([
-      {
-        id: "ht-1", title: "隐藏回调任务1", goal: "g", sessionId: "hw-1", cwd: tempRoot,
-        groupKind: "general", groupRoot: tempRoot, status: "running", autoTurns: 0, maxAutoTurns: 5,
-        lastKnownLeafId: "l1", assistantPromptHashes: [], adoptedFromManual: false, createdAt: 1, updatedAt: 1,
-      },
-    ]);
-    await hMon.pollOnce();
-    const flushedHidden = await hMon.flushPendingCallbacks();
-    check(
-      "deliverHiddenCallback 成功时走无气泡通道且不调用 promptSession",
-      flushedHidden && hiddenMsgs.length === 1 && fallbackPrompts.length === 0,
-    );
-
-    // markTaskReviewed 取消尚未 flush 的重复回调
-    hStore.update("ht-1", { status: "running" });
-    await hMon.pollOnce();
-    hMon.markTaskReviewed("ht-1");
-    const flushedAfterReview = await hMon.flushPendingCallbacks();
-    check("markTaskReviewed 后不再投递重复回调", !flushedAfterReview && hiddenMsgs.length === 1);
-
-    // deliverHiddenCallback 返回 false 时回退 promptSession
-    allowHidden = false;
-    hStore.update("ht-1", { status: "running" });
-    await hMon.pollOnce();
-    await hMon.flushPendingCallbacks();
-    check("deliverHiddenCallback 不可用时安全回退 promptSession", fallbackPrompts.length === 1);
-    hMon.dispose();
-  }
-
-  /* ------------------------- 8. 过期共享快照防误判、忙态二次确认与不抢弹上限告警 ------------------------- */
-  {
-    const nowTs = Date.now();
-    let freshCalls = 0;
-    let liveBusy = true;
-    const guardCallbacks = [];
-    const guardAlerts = [];
-    const gClient = new PiWebClient({
-      getBaseUrl: () => "http://127.0.0.1:30141",
-      fetchImpl: async (url, init) => {
-        const u = new URL(url);
-        const method = (init?.method || "GET").toUpperCase();
-        const body = init?.body ? JSON.parse(String(init.body)) : null;
-        if (method === "GET" && u.pathname === "/api/agent/running") {
-          freshCalls += 1;
-          return Response.json({
-            runningSessionIds: [],
-            awaitingInputSessionIds: [],
-            completionNotificationSuppressedSessionIds: [],
-            subagentsActiveSessionIds: [],
-          });
-        }
-        if (method === "GET" && u.pathname.startsWith("/api/agent/")) {
-          return Response.json({
-            running: true,
-            state: { isStreaming: liveBusy, isPromptRunning: false, isBashRunning: false, isCompacting: false },
-          });
-        }
-        if (method === "GET" && u.pathname.startsWith("/api/sessions/")) {
-          return Response.json({ sessionId: "gw-1", leafId: "gl-1", info: {}, context: { messages: [] } });
-        }
-        if (method === "POST" && u.pathname.startsWith("/api/agent/")) {
-          if (body?.type === "get_last_assistant_text") {
-            return Response.json({ success: true, data: { text: "最终答案" } });
-          }
-          return Response.json({ success: true });
-        }
-        return Response.json({});
-      },
-    });
-    const gStore = new AssistantTaskStore(join(tempRoot, "guard"));
-    const gMon = new WorkerMonitor({
-      client: gClient,
-      taskStore: gStore,
-      dataDir: tempRoot,
-      getSettings: () => ({ ...settings, maxAutoTurns: 1, workerNotifyMode: "alerts-only" }),
-      getMainSessionId: () => "main-g",
-      getSharedRunningSnapshot: () => ({
-        runningSessionIds: [],
-        awaitingInputSessionIds: [],
-        subagentsActiveSessionIds: [],
-        at: nowTs - 200, // 比任务创建时间早 200ms 的旧快照
-        ready: true,
-        ok: true,
-      }),
-      deliverHiddenCallback: async (_sid, msg) => {
-        guardCallbacks.push(msg);
-        return true;
-      },
-      onNotifyHighPriority: (ev) => guardAlerts.push(ev),
-      pollIntervalMs: 10_000,
-      microBatchMs: 500,
-    });
-    gStore.save([
-      {
-        id: "gt-1", title: "启动防误判任务", goal: "g", sessionId: "gw-1", cwd: tempRoot,
-        groupKind: "general", groupRoot: tempRoot, status: "running", autoTurns: 1, maxAutoTurns: 1,
-        lastKnownLeafId: "gl-1", assistantPromptHashes: [], adoptedFromManual: false,
-        createdAt: nowTs, updatedAt: nowTs,
-      },
-    ]);
-    await gMon.pollOnce();
-    check(
-      "过期 sharedRunningSnapshot 被跳过且 getAgent 仍忙时不误判空闲",
-      freshCalls === 1 &&
-        gStore.get("gt-1")?.status === "running" &&
-        gMon.pendingCallbackCount() === 0,
-      JSON.stringify({ freshCalls, status: gStore.get("gt-1")?.status }),
-    );
-
-    // 真实完成（autoTurns === maxAutoTurns）：回调主对话，但不抢先弹 max_turns_reached Toast
-    liveBusy = false;
-    await gMon.pollOnce();
-    await gMon.flushPendingCallbacks();
-    check(
-      "干净回合完成（autoTurns === maxAutoTurns）时不抢弹 max_turns_reached 通知",
-      gStore.get("gt-1")?.status === "review_pending" &&
-        guardCallbacks.length === 1 &&
-        guardAlerts.length === 0,
-      JSON.stringify({ status: gStore.get("gt-1")?.status, cb: guardCallbacks.length, alerts: guardAlerts }),
-    );
-    // 只有真正尝试继续超出上限时才弹高优告警
-    const blockedLimit = await gMon.sendToWorker({ taskId: "gt-1", message: "还要继续" });
-    check(
-      "超过 maxAutoTurns 尝试续推时才触发 max_turns_reached 高优告警",
-      !blockedLimit.ok &&
-        blockedLimit.maxTurnsReached === true &&
-        guardAlerts.some((a) => a.reason === "max_turns_reached"),
-    );
-    gMon.dispose();
-  }
-
-  /* ------------------------- 9. Phase 4A 一次性 ephemeral Worker 自动归档与 worker_complete ------------------------- */
-  {
-    client.resetAuthCircuit();
-    forceAuthStatus = 0;
-    uiStateCalls.length = 0;
-    sentPrompts.length = 0;
-
-    const eph = await monitor.createWorker({
-      title: "快速调研日志库",
-      goal: "对比选型",
-      prompt: "调研 pino 与 winston",
-      groupKind: "general",
-      ephemeral: true,
-    });
-    runningIds = [eph.task.sessionId];
-    await monitor.pollOnce();
-    lastTexts.set(eph.task.sessionId, "推荐 pino，开销更低");
-    runningIds = [];
-    await monitor.pollOnce();
-    await monitor.flushPendingCallbacks();
-
-    const ephSaved = taskStore.get(eph.task.id);
-    check(
-      "ephemeral Worker 首轮正常结束后自动归档会话、标记 completed 并回调主对话",
-      eph.ok &&
-        ephSaved?.ephemeral === true &&
-        ephSaved?.status === "completed" &&
-        ephSaved?.lastSummary === "推荐 pino，开销更低" &&
-        uiStateCalls.some((c) => c.action === "set" && c.archived === true && c.ids.includes(eph.task.sessionId)) &&
-        sentPrompts.some(
-          (p) => p.sid === "main-session" && p.message.includes("一次性任务（ephemeral）已完成并自动归档会话"),
-        ),
-      JSON.stringify({ ephSaved, uiStateCalls, sentPrompts }),
-    );
-
-    const normalTask = await monitor.createWorker({
-      title: "多轮排查任务",
-      goal: "定位泄漏",
-      prompt: "先看堆栈",
-      groupKind: "general",
-    });
-    // 任务仍处于 running 时调用 completeWorker：自动发送 abortSession 并归档，后续 pollOnce 不回写覆盖终态
-    const completedRes = await monitor.completeWorker({
-      taskId: normalTask.task.id,
-      archive: true,
-      summary: "已定位并验证无泄漏",
-    });
-    runningIds = [];
-    await monitor.pollOnce();
-    check(
-      "completeWorker 对运行中任务自动 abortSession、标记 completed 并归档，且后续 pollOnce 不覆盖终态",
-      completedRes.ok &&
-        completedRes.aborted === true &&
-        completedRes.archived === true &&
-        taskStore.get(normalTask.task.id)?.status === "completed" &&
-        taskStore.get(normalTask.task.id)?.lastSummary === "已定位并验证无泄漏" &&
-        uiStateCalls.some((c) => c.archived === true && c.ids.includes(normalTask.task.sessionId)),
-      JSON.stringify(completedRes),
-    );
-  }
-
-  /* ------------------------- 10. 审阅修复回归：回调重排/失败重试/异常回退与 pollOnce TOCTOU ------------------------- */
-  {
-    // 10a. flushing 期间入队的新事件在首轮 finally 后继续调度送出；deliverHiddenCallback 抛错回退 promptSession；503 自动 requeue 重试
-    const deliveredPrompts = [];
-    let hiddenCalls = 0;
-    let promptAttempts = 0;
-    let releaseFirstFlush;
-    const firstFlushStarted = new Promise((resolve) => {
-      releaseFirstFlush = resolve;
-    });
-    let allowFirstFinish;
-    const firstFlushGate = new Promise((resolve) => {
-      allowFirstFinish = resolve;
-    });
-
-    const retryClient = new PiWebClient({
-      getBaseUrl: () => "http://127.0.0.1:30141",
-      fetchImpl: async (url, init) => {
-        const u = new URL(url);
-        const body = init?.body ? JSON.parse(String(init.body)) : null;
-        if (u.pathname === "/api/agent/main-retry" && body?.type === "prompt") {
-          promptAttempts += 1;
-          if (promptAttempts === 1) {
-            return Response.json({ error: "temporary unavailable" }, { status: 503 });
-          }
-          deliveredPrompts.push(body.message);
-          return Response.json({ success: true });
-        }
-        return Response.json({});
-      },
-    });
-    const retryStore = new AssistantTaskStore(join(tempRoot, "retry-store"));
-    const retryMon = new WorkerMonitor({
-      client: retryClient,
-      taskStore: retryStore,
-      dataDir: tempRoot,
-      getSettings: () => ({ ...settings, workerNotifyMode: "alerts-only" }),
-      getMainSessionId: () => "main-retry",
-      deliverHiddenCallback: async (_sid, msg) => {
-        hiddenCalls += 1;
-        if (hiddenCalls === 1) {
-          releaseFirstFlush();
-          await firstFlushGate;
-          throw new Error("sse push boom");
-        }
-        deliveredPrompts.push(msg);
-        return true;
-      },
-      microBatchMs: 20,
-      pollIntervalMs: 10_000,
-    });
-    retryMon.enqueueCallback({
-      taskId: "cb-1",
-      title: "首条回调",
-      sessionId: "s-cb-1",
-      kind: "turn_completed",
-      autoTurns: 0,
-      maxAutoTurns: 5,
-    });
-    const flushPromise = retryMon.flushPendingCallbacks();
-    await firstFlushStarted;
-    // 首轮 flushing 进行中入队第二条回调，并等待其 batchTimer 提前触发撞上 flushing=true
-    retryMon.enqueueCallback({
-      taskId: "cb-2",
-      title: "并发入队回调",
-      sessionId: "s-cb-2",
-      kind: "turn_completed",
-      autoTurns: 0,
-      maxAutoTurns: 5,
-    });
-    await new Promise((r) => setTimeout(r, 40));
-    allowFirstFinish();
-    const firstResult = await flushPromise;
-    await new Promise((r) => setTimeout(r, 150));
-    check(
-      "deliverHiddenCallback 抛错回退 promptSession，503 自动 requeue 重试且 flushing 期间新入队回调不滞留",
-      firstResult === false &&
-        hiddenCalls === 2 &&
-        promptAttempts === 1 &&
-        deliveredPrompts.length === 1 &&
-        deliveredPrompts[0].includes("首条回调") &&
-        deliveredPrompts[0].includes("并发入队回调") &&
-        retryMon.pendingCallbackCount() === 0,
-      JSON.stringify({ firstResult, hiddenCalls, promptAttempts, deliveredPrompts, pending: retryMon.pendingCallbackCount() }),
-    );
-    retryMon.dispose();
-
-    // 10b. pollOnce 中途被 sendToWorker 推进新一轮（updatedAt / autoTurns 变更）时不覆盖为 review_pending
-    let textRequested;
-    const textGate = new Promise((resolve) => {
-      textRequested = resolve;
-    });
-    let releaseText;
-    const textResponseGate = new Promise((resolve) => {
-      releaseText = resolve;
-    });
-    const toctouStore = new AssistantTaskStore(join(tempRoot, "toctou-store"));
-    const baseTs = Date.now() - 500;
-    toctouStore.save([
-      {
-        id: "toctou-1",
-        title: "并发续推测试",
-        goal: "g",
-        sessionId: "s-toctou-1",
-        cwd: tempRoot,
-        groupKind: "general",
-        groupRoot: tempRoot,
-        status: "running",
-        autoTurns: 0,
-        maxAutoTurns: 5,
-        lastKnownLeafId: "leaf-1",
-        assistantPromptHashes: [],
-        adoptedFromManual: false,
-        createdAt: baseTs,
-        updatedAt: baseTs,
-      },
-    ]);
-    const toctouClient = new PiWebClient({
-      getBaseUrl: () => "http://127.0.0.1:30141",
-      fetchImpl: async (url, init) => {
-        const u = new URL(url);
-        const body = init?.body ? JSON.parse(String(init.body)) : null;
-        if (u.pathname === "/api/agent/running") {
-          return Response.json({
-            runningSessionIds: [],
-            awaitingInputSessionIds: [],
-            completionNotificationSuppressedSessionIds: [],
-            subagentsActiveSessionIds: [],
-          });
-        }
-        if (u.pathname === "/api/agent/s-toctou-1" && (init?.method || "GET") === "GET") {
-          return Response.json({ running: false });
-        }
-        if (u.pathname === "/api/sessions/s-toctou-1") {
-          return Response.json({
-            sessionId: "s-toctou-1",
-            leafId: "leaf-1",
-            context: { messages: [] },
-          });
-        }
-        if (u.pathname === "/api/agent/s-toctou-1" && body?.type === "get_last_assistant_text") {
-          textRequested();
-          await textResponseGate;
-          return Response.json({ success: true, data: { text: "旧轮次输出" } });
-        }
-        return Response.json({});
-      },
-    });
-    const toctouMon = new WorkerMonitor({
-      client: toctouClient,
-      taskStore: toctouStore,
-      dataDir: tempRoot,
-      getSettings: () => ({ ...settings, workerNotifyMode: "alerts-only" }),
-      getMainSessionId: () => "main-toctou",
-      pollIntervalMs: 10_000,
-      microBatchMs: 500,
-    });
-    const pollPromise = toctouMon.pollOnce();
-    await textGate;
-    // 模拟并发 sendToWorker 更新同一任务为新一轮 running
-    toctouStore.update("toctou-1", {
-      status: "running",
-      autoTurns: 1,
-      updatedAt: baseTs + 1_000,
-    });
-    releaseText();
-    await pollPromise;
-    const afterToctou = toctouStore.get("toctou-1");
-    check(
-      "pollOnce 中途发生并发 sendToWorker（autoTurns/updatedAt 变化）时不覆盖为 review_pending",
-      afterToctou?.status === "running" &&
-        afterToctou?.autoTurns === 1 &&
-        toctouMon.pendingCallbackCount() === 0,
-      JSON.stringify({ afterToctou, pending: toctouMon.pendingCallbackCount() }),
-    );
-    toctouMon.dispose();
-
-    // 10c. ephemeral 分支归档 await 期间发生并发 sendToWorker 时不覆盖为 completed 终态
-    let archiveStarted;
-    const archiveGate = new Promise((resolve) => {
-      archiveStarted = resolve;
-    });
-    let releaseArchive;
-    const archiveHold = new Promise((resolve) => {
-      releaseArchive = resolve;
-    });
-    const ephToctouStore = new AssistantTaskStore(join(tempRoot, "eph-toctou-store"));
-    const ephTs = Date.now() - 500;
-    ephToctouStore.save([
-      {
-        id: "eph-toctou-1",
-        title: "一次性并发测试",
-        goal: "g",
-        sessionId: "s-eph-toctou",
-        cwd: tempRoot,
-        groupKind: "general",
-        groupRoot: tempRoot,
-        status: "running",
-        autoTurns: 0,
-        maxAutoTurns: 5,
-        ephemeral: true,
-        lastKnownLeafId: "leaf-1",
-        assistantPromptHashes: [],
-        adoptedFromManual: false,
-        createdAt: ephTs,
-        updatedAt: ephTs,
-      },
-    ]);
-    const ephToctouClient = new PiWebClient({
-      getBaseUrl: () => "http://127.0.0.1:30141",
-      fetchImpl: async (url, init) => {
-        const u = new URL(url);
-        const body = init?.body ? JSON.parse(String(init.body)) : null;
-        if (u.pathname === "/api/agent/running") {
-          return Response.json({
-            runningSessionIds: [],
-            awaitingInputSessionIds: [],
-            completionNotificationSuppressedSessionIds: [],
-            subagentsActiveSessionIds: [],
-          });
-        }
-        if (u.pathname === "/api/agent/s-eph-toctou" && (init?.method || "GET") === "GET") {
-          return Response.json({ running: false });
-        }
-        if (u.pathname === "/api/sessions/s-eph-toctou") {
-          return Response.json({ sessionId: "s-eph-toctou", leafId: "leaf-1", context: { messages: [] } });
-        }
-        if (u.pathname === "/api/agent/s-eph-toctou" && body?.type === "get_last_assistant_text") {
-          return Response.json({ success: true, data: { text: "old eph output" } });
-        }
-        if (u.pathname === "/api/sessions/ui-state") {
-          archiveStarted();
-          await archiveHold;
-          return Response.json({ state: {} });
-        }
-        return Response.json({});
-      },
-    });
-    const ephToctouMon = new WorkerMonitor({
-      client: ephToctouClient,
-      taskStore: ephToctouStore,
-      dataDir: tempRoot,
-      getSettings: () => ({ ...settings, workerNotifyMode: "alerts-only" }),
-      getMainSessionId: () => "main-eph-toctou",
-      pollIntervalMs: 10_000,
-      microBatchMs: 500,
-    });
-    const ephPollPromise = ephToctouMon.pollOnce();
-    await archiveGate;
-    ephToctouStore.update("eph-toctou-1", { status: "running", autoTurns: 1 });
-    releaseArchive();
-    await ephPollPromise;
-    const afterEphToctou = ephToctouStore.get("eph-toctou-1");
-    check(
-      "ephemeral 分支在归档请求期间发生并发续推时不覆盖为 completed 终态",
-      afterEphToctou?.status === "running" &&
-        afterEphToctou?.autoTurns === 1 &&
-        ephToctouMon.pendingCallbackCount() === 0,
-      JSON.stringify({ afterEphToctou, pending: ephToctouMon.pendingCallbackCount() }),
-    );
-    ephToctouMon.dispose();
-
-    // 10d. detectHumanTakeover 在 leafId 变化且均为已知助手消息时 self-refresh 后，pollOnce 仍能正常收敛为 review_pending
-    const selfRefreshStore = new AssistantTaskStore(join(tempRoot, "self-refresh-store"));
-    const srTs = Date.now() - 500;
-    const knownPrompt = "请继续检查测试覆盖";
-    selfRefreshStore.save([
-      {
-        id: "sr-1",
-        title: "leafId 自刷新测试",
-        goal: "g",
-        sessionId: "s-sr-1",
-        cwd: tempRoot,
-        groupKind: "general",
-        groupRoot: tempRoot,
-        status: "running",
-        autoTurns: 0,
-        maxAutoTurns: 5,
-        lastKnownLeafId: "leaf-old",
-        assistantPromptHashes: [hashPromptText(knownPrompt)],
-        adoptedFromManual: false,
-        createdAt: srTs,
-        updatedAt: srTs,
-      },
-    ]);
-    const srClient = new PiWebClient({
-      getBaseUrl: () => "http://127.0.0.1:30141",
-      fetchImpl: async (url, init) => {
-        const u = new URL(url);
-        const body = init?.body ? JSON.parse(String(init.body)) : null;
-        if (u.pathname === "/api/agent/running") {
-          return Response.json({
-            runningSessionIds: [],
-            awaitingInputSessionIds: [],
-            completionNotificationSuppressedSessionIds: [],
-            subagentsActiveSessionIds: [],
-          });
-        }
-        if (u.pathname === "/api/agent/s-sr-1" && (init?.method || "GET") === "GET") {
-          return Response.json({ running: false });
-        }
-        if (u.pathname === "/api/sessions/s-sr-1") {
-          return Response.json({
-            sessionId: "s-sr-1",
-            leafId: "leaf-new",
-            context: {
-              messages: [
-                { id: "m-1", role: "user", content: knownPrompt },
-                { id: "m-2", role: "assistant", content: "已完成" },
-              ],
-            },
-          });
-        }
-        if (u.pathname === "/api/agent/s-sr-1" && body?.type === "get_last_assistant_text") {
-          return Response.json({ success: true, data: { text: "已完成" } });
-        }
-        return Response.json({});
-      },
-    });
-    const srMon = new WorkerMonitor({
-      client: srClient,
-      taskStore: selfRefreshStore,
-      dataDir: tempRoot,
-      getSettings: () => ({ ...settings, workerNotifyMode: "alerts-only" }),
-      getMainSessionId: () => "main-sr",
-      pollIntervalMs: 10_000,
-      microBatchMs: 500,
-    });
-    await srMon.pollOnce();
-    const afterSr = selfRefreshStore.get("sr-1");
-    check(
-      "detectHumanTakeover 自刷新 leafId 与 updatedAt 后 pollOnce 不误判 stale 并正常收敛 review_pending",
-      afterSr?.status === "review_pending" &&
-        afterSr?.lastKnownLeafId === "leaf-new" &&
-        srMon.pendingCallbackCount() === 1,
-      JSON.stringify({ afterSr, pending: srMon.pendingCallbackCount() }),
-    );
-    srMon.dispose();
-
-    // 10e. flushing 期间调用 markTaskReviewed 且遇 503 失败时，已读任务不回队；遇 404 不重试
-    let markRespStatus = 503;
-    let markAttempts = 0;
-    const markClient = new PiWebClient({
-      getBaseUrl: () => "http://127.0.0.1:30141",
-      fetchImpl: async (url, init) => {
-        const u = new URL(url);
-        const body = init?.body ? JSON.parse(String(init.body)) : null;
-        if (u.pathname === "/api/agent/main-mark" && body?.type === "prompt") {
-          markAttempts += 1;
-          return Response.json({ error: "err" }, { status: markRespStatus });
-        }
-        return Response.json({});
-      },
-    });
-    const markStore = new AssistantTaskStore(join(tempRoot, "mark-store"));
-    const markMon = new WorkerMonitor({
-      client: markClient,
-      taskStore: markStore,
-      dataDir: tempRoot,
-      getSettings: () => ({ ...settings, workerNotifyMode: "alerts-only" }),
-      getMainSessionId: () => "main-mark",
-      deliverHiddenCallback: async () => {
-        markMon.markTaskReviewed("mark-t1");
-        return false;
-      },
-      pollIntervalMs: 10_000,
-      microBatchMs: 50,
-    });
-    markMon.enqueueCallback({
-      taskId: "mark-t1",
-      title: "已读任务",
-      sessionId: "s-mark-1",
-      kind: "turn_completed",
-      autoTurns: 0,
-      maxAutoTurns: 5,
-    });
-    await markMon.flushPendingCallbacks();
-    const pendingAfterReviewed = markMon.pendingCallbackCount();
-
-    markRespStatus = 404;
-    markMon.enqueueCallback({
-      taskId: "mark-404",
-      title: "主会话已删",
-      sessionId: "s-mark-404",
-      kind: "turn_completed",
-      autoTurns: 0,
-      maxAutoTurns: 5,
-    });
-    await markMon.flushPendingCallbacks();
-    const pendingAfter404 = markMon.pendingCallbackCount();
-    check(
-      "flushing 期间 markTaskReviewed 的任务遇 503 不再回队，404 主会话不重试",
-      pendingAfterReviewed === 0 && pendingAfter404 === 0 && markAttempts === 2,
-      JSON.stringify({ pendingAfterReviewed, pendingAfter404, markAttempts }),
-    );
-    markMon.dispose();
-
-    // 10f. stop() 清空 timer 后积压在 pendingCallbacks 里的事件在下次 start() 时自动续排送出
-    const backlogSent = [];
-    const backlogMon = new WorkerMonitor({
-      client: markClient,
-      taskStore: markStore,
-      dataDir: tempRoot,
-      getSettings: () => ({ ...settings, workerNotifyMode: "alerts-only" }),
-      getMainSessionId: () => "main-backlog",
-      deliverHiddenCallback: async (_sid, msg) => {
-        backlogSent.push(msg);
-        return true;
-      },
-      pollIntervalMs: 10_000,
-      microBatchMs: 25,
-    });
-    backlogMon.enqueueCallback({
-      taskId: "bg-1",
-      title: "积压回调",
-      sessionId: "s-bg-1",
-      kind: "turn_completed",
-      autoTurns: 0,
-      maxAutoTurns: 5,
-    });
-    backlogMon.stop();
-    await new Promise((r) => setTimeout(r, 60));
-    const beforeStart = backlogSent.length;
-    backlogMon.start();
-    await new Promise((r) => setTimeout(r, 80));
-    check(
-      "start() 自动续排 stop() 前积压的 pendingCallbacks",
-      beforeStart === 0 && backlogSent.length === 1 && backlogSent[0].includes("积压回调"),
-      JSON.stringify({ beforeStart, backlogSent }),
-    );
-    backlogMon.dispose();
-  }
-
+  check("429 鉴权失败后立即熔断并停止轮询", client.isAuthCircuitOpen() && !monitor.isPolling());
   monitor.dispose();
 } finally {
   rmSync(tempRoot, { recursive: true, force: true });
 }
 
 if (failed) process.exit(1);
-console.log("WorkerMonitor 回归检查通过");
+console.log("PLAN-06 WorkerMonitor 回归检查通过");
