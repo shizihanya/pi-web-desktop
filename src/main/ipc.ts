@@ -3,6 +3,7 @@ import { ASSISTANT_INBOX_IPC, DRAFT_IPC, IPC, NOTIFICATION_IPC, TAB_IPC } from "
 import type {
   AssistantTaskAbortInput,
   AssistantTaskAcceptInput,
+  AssistantTaskDeleteInput,
   AssistantTaskOpenSessionInput,
 } from "../shared/types";
 import type { DraftWorkspace } from "./tabs/draft-workspace";
@@ -168,6 +169,20 @@ export function registerAssistantTaskIpc(provider: () => TaskPanelController | n
   ipcMain.handle(ASSISTANT_INBOX_IPC.clearDone, () =>
     withPanel((panel) => panel.clearDone()) ??
     ({ ok: false, error: "任务面板尚未就绪" } as const),
+  );
+  ipcMain.handle(ASSISTANT_INBOX_IPC.deleteDone, (_event, input: AssistantTaskDeleteInput) =>
+    withPanel((panel) => panel.deleteDone(input ?? {})) ??
+    ({ ok: false, error: "任务面板尚未就绪" } as const),
+  );
+  ipcMain.handle(ASSISTANT_INBOX_IPC.runScheduleNow, (_event, scheduleId: string) =>
+    withPanel((panel) => panel.runScheduleNow(String(scheduleId ?? ""))) ??
+    ({ ok: false, error: "任务面板尚未就绪" } as const),
+  );
+  ipcMain.handle(
+    ASSISTANT_INBOX_IPC.setScheduleEnabled,
+    (_event, scheduleId: string, enabled: boolean) =>
+      withPanel((panel) => panel.setScheduleEnabled(String(scheduleId ?? ""), Boolean(enabled))) ??
+      ({ ok: false, error: "任务面板尚未就绪" } as const),
   );
   ipcMain.handle(ASSISTANT_INBOX_IPC.openSession, (_event, input: AssistantTaskOpenSessionInput) =>
     withPanel((panel) => panel.openSession(input ?? { sessionId: "" })) ??

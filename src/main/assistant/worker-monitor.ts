@@ -1158,6 +1158,24 @@ export class WorkerMonitor {
         archivedOrchestrator = Boolean(uiRes?.ok);
       }
 
+      if (status === "ready_for_review" || status === "completed") {
+        const childSidsToArchive = childTasks
+          .filter(
+            (t) =>
+              t.status !== "running" &&
+              t.status !== "waiting_input" &&
+              t.sessionId &&
+              t.sessionId !== "default" &&
+              t.sessionId !== orchSid,
+          )
+          .map((t) => t.sessionId);
+        if (childSidsToArchive.length > 0) {
+          await this.options.client
+            .setSessionsUiState(childSidsToArchive, { archived: true })
+            .catch(() => null);
+        }
+      }
+
       this.options.onStateChanged?.();
       return { ok: true, job: updatedJob, archivedOrchestrator };
     }
@@ -1897,8 +1915,11 @@ export class WorkerMonitor {
         this.markTaskStepDone(updated);
         this.resolveTaskAndMaybeJobAlerts(updated);
 
-        // 分支 2：Fire-and-Track（awaitCallback === false 或无 originSessionId）→ 直推收件箱 + 1 次通知
+        // 分支 2：Fire-and-Track（awaitCallback === false 或无 originSessionId）→ 归档会话 + 直推收件箱 + 1 次通知
         if (!updated.awaitCallback || !updated.originSessionId) {
+          await this.options.client
+            .setSessionsUiState([updated.sessionId], { archived: true })
+            .catch(() => null);
           const displaySummary = summary || "执行已完成，请验收。";
           this.upsertTaskReviewInbox(updated, displaySummary);
           this.emitInboxNotification({
@@ -2539,12 +2560,22 @@ export class WorkerMonitor {
       return empty;
     }
 
+    const isDoneJobStatus = (status: TaskJobStatus): boolean =>
+      status === "ready_for_review" || isTerminalJobStatus(status);
+    const isDoneWorkerStatus = (status: ManagedWorkerStatus): boolean =>
+      status === "ready_for_review" || isTerminalWorkerStatus(status);
+    const isDoneInboxItem = (item: {
+      archived: boolean;
+      kind: string;
+    }): boolean =>
+      item.archived || item.kind === "task_completed" || item.kind === "schedule_report";
+
     const preTasks = this.options.taskStore.load();
     const preInbox = this.options.inboxStore.load();
     const hasHistory =
-      preTasks.jobs.some((j) => isTerminalJobStatus(j.status)) ||
-      preTasks.tasks.some((t) => isTerminalWorkerStatus(t.status)) ||
-      preInbox.some((i) => i.archived);
+      preTasks.jobs.some((j) => isDoneJobStatus(j.status)) ||
+      preTasks.tasks.some((t) => isDoneWorkerStatus(t.status)) ||
+      preInbox.some((i) => isDoneInboxItem(i));
     if (!hasHistory) return empty;
 
     const res = await this.options.client.listSessions({ summary: true });
@@ -2574,10 +2605,10 @@ export class WorkerMonitor {
     const freshInbox = this.options.inboxStore.load();
 
     const activeJobIds = new Set(
-      freshData.jobs.filter((j) => !isTerminalJobStatus(j.status)).map((j) => j.id),
+      freshData.jobs.filter((j) => !isDoneJobStatus(j.status)).map((j) => j.id),
     );
     const activeTaskIds = new Set(
-      freshData.tasks.filter((t) => !isTerminalWorkerStatus(t.status)).map((t) => t.id),
+      freshData.tasks.filter((t) => !isDoneWorkerStatus(t.status)).map((t) => t.id),
     );
 
     const tasksByJob = new Map<string, ManagedWorkerTask[]>();
@@ -2591,7 +2622,7 @@ export class WorkerMonitor {
     const removedJobIds = new Set<string>();
     const keptJobs: AssistantTaskJob[] = [];
     for (const job of freshData.jobs) {
-      if (!isTerminalJobStatus(job.status)) {
+      if (!isDoneJobStatus(job.status)) {
         keptJobs.push(job);
         continue;
       }
@@ -2610,7 +2641,7 @@ export class WorkerMonitor {
     const removedTaskIds = new Set<string>();
     const keptTasks: ManagedWorkerTask[] = [];
     for (const task of freshData.tasks) {
-      if (!isTerminalWorkerStatus(task.status)) {
+      if (!isDoneWorkerStatus(task.status)) {
         keptTasks.push(task);
         continue;
       }
@@ -2636,7 +2667,7 @@ export class WorkerMonitor {
     const keptInbox: typeof freshInbox = [];
     let removedInbox = 0;
     for (const item of freshInbox) {
-      if (!item.archived) {
+      if (!isDoneInboxItem(item)) {
         keptInbox.push(item);
         continue;
       }
@@ -2682,17 +2713,33 @@ export class WorkerMonitor {
     removedTasks: number;
     removedInbox: number;
   } {
+    const isDoneJobStatus = (status: TaskJobStatus): boolean =>
+      status === "ready_for_review" || isTerminalJobStatus(status);
+    const isDoneWorkerStatus = (status: ManagedWorkerStatus): boolean =>
+      status === "ready_for_review" || isTerminalWorkerStatus(status);
+    const isDoneInboxItem = (item: {
+      archived: boolean;
+      kind: string;
+    }): boolean =>
+      item.archived || item.kind === "task_completed" || item.kind === "schedule_report";
+
     const data = this.options.taskStore.load();
     const inbox = this.options.inboxStore.load();
 
     const activeJobIds = new Set(
-      data.jobs.filter((j) => !isTerminalJobStatus(j.status)).map((j) => j.id),
+      data.jobs.filter((j) => !isDoneJobStatus(j.status)).map((j) => j.id),
     );
-    const keptJobs = data.jobs.filter((j) => !isTerminalJobStatus(j.status));
+    const keptJobs = data.jobs.filter((j) => !isDoneJobStatus(j.status));
     const keptTasks = data.tasks.filter(
-      (t) => !isTerminalWorkerStatus(t.status) || Boolean(t.jobId && activeJobIds.has(t.jobId)),
+      (t) => !isDoneWorkerStatus(t.status) || Boolean(t.jobId && activeJobIds.has(t.jobId)),
     );
-    const keptInbox = inbox.filter((i) => !i.archived);
+    const keptTaskIds = new Set(keptTasks.map((t) => t.id));
+    const keptInbox = inbox.filter((i) => {
+      if (isDoneInboxItem(i)) return false;
+      if (i.jobId && !activeJobIds.has(i.jobId)) return false;
+      if (i.taskId && !keptTaskIds.has(i.taskId)) return false;
+      return true;
+    });
 
     const removedJobs = data.jobs.length - keptJobs.length;
     const removedTasks = data.tasks.length - keptTasks.length;
@@ -2708,5 +2755,152 @@ export class WorkerMonitor {
       this.options.onStateChanged?.();
     }
     return { removedJobs, removedTasks, removedInbox };
+  }
+
+  async deleteDoneRecord(params: {
+    jobId?: string;
+    taskId?: string;
+    itemId?: string;
+    deleteSessions?: boolean;
+  }): Promise<{
+    ok: boolean;
+    deletedSessionIds: string[];
+    failedSessionIds: string[];
+    message?: string;
+    error?: string;
+  }> {
+    const isDoneJobStatus = (status: TaskJobStatus): boolean =>
+      status === "ready_for_review" || isTerminalJobStatus(status);
+    const isDoneWorkerStatus = (status: ManagedWorkerStatus): boolean =>
+      status === "ready_for_review" || isTerminalWorkerStatus(status);
+    const isValidSid = (sid: string | undefined): sid is string =>
+      typeof sid === "string" && Boolean(sid.trim()) && sid.trim() !== "default";
+
+    const data = this.options.taskStore.load();
+    const inbox = this.options.inboxStore.load();
+
+    const targetJobId = params.jobId?.trim() || "";
+    const targetTaskId = params.taskId?.trim() || "";
+    const targetItemId = params.itemId?.trim() || "";
+
+    const targetJob = targetJobId ? data.jobs.find((j) => j.id === targetJobId) ?? null : null;
+    const targetTask = targetTaskId ? data.tasks.find((t) => t.id === targetTaskId) ?? null : null;
+    const targetItem = targetItemId ? inbox.find((i) => i.id === targetItemId) ?? null : null;
+
+    if (!targetJob && !targetTask && !targetItem) {
+      return {
+        ok: false,
+        deletedSessionIds: [],
+        failedSessionIds: [],
+        error: "未找到要删除的已完成记录",
+      };
+    }
+
+    if (targetJob && !isDoneJobStatus(targetJob.status)) {
+      return {
+        ok: false,
+        deletedSessionIds: [],
+        failedSessionIds: [],
+        error: "该任务仍在进行中，请先中止后再删除",
+      };
+    }
+    if (!targetJob && targetTask && !isDoneWorkerStatus(targetTask.status)) {
+      return {
+        ok: false,
+        deletedSessionIds: [],
+        failedSessionIds: [],
+        error: "该任务仍在进行中，请先中止后再删除",
+      };
+    }
+
+    const removedJobIds = new Set<string>();
+    const removedTaskIds = new Set<string>();
+    const candidateSids = new Set<string>();
+
+    if (targetJob) {
+      removedJobIds.add(targetJob.id);
+      if (isValidSid(targetJob.originSessionId)) candidateSids.add(targetJob.originSessionId.trim());
+      for (const child of data.tasks) {
+        if (child.jobId === targetJob.id) {
+          removedTaskIds.add(child.id);
+          if (isValidSid(child.sessionId)) candidateSids.add(child.sessionId.trim());
+        }
+      }
+    } else if (targetTask) {
+      removedTaskIds.add(targetTask.id);
+      if (isValidSid(targetTask.sessionId)) candidateSids.add(targetTask.sessionId.trim());
+    }
+
+    const keptJobs = data.jobs.filter((j) => !removedJobIds.has(j.id));
+    const keptTasks = data.tasks.filter((t) => !removedTaskIds.has(t.id));
+
+    const keptInbox: typeof inbox = [];
+    for (const item of inbox) {
+      const matched =
+        (targetItemId && item.id === targetItemId) ||
+        (item.jobId ? removedJobIds.has(item.jobId) : false) ||
+        (item.taskId ? removedTaskIds.has(item.taskId) : false);
+      if (matched) {
+        if (isValidSid(item.sessionId)) candidateSids.add(item.sessionId.trim());
+        if (isValidSid(item.workerSessionId)) candidateSids.add(item.workerSessionId.trim());
+        continue;
+      }
+      keptInbox.push(item);
+    }
+
+    if (removedJobIds.size > 0 || removedTaskIds.size > 0) {
+      this.options.taskStore.save({ jobs: keptJobs, tasks: keptTasks });
+    }
+    if (keptInbox.length !== inbox.length) {
+      this.options.inboxStore.save(keptInbox);
+    }
+
+    // 保护仍被其他未删除记录引用的会话 ID
+    const referencedSids = new Set<string>();
+    for (const j of keptJobs) {
+      if (isValidSid(j.originSessionId)) referencedSids.add(j.originSessionId.trim());
+    }
+    for (const t of keptTasks) {
+      if (isValidSid(t.sessionId)) referencedSids.add(t.sessionId.trim());
+    }
+    for (const i of keptInbox) {
+      if (isValidSid(i.sessionId)) referencedSids.add(i.sessionId.trim());
+      if (isValidSid(i.workerSessionId)) referencedSids.add(i.workerSessionId.trim());
+    }
+
+    const deletedSessionIds: string[] = [];
+    const failedSessionIds: string[] = [];
+    if (params.deleteSessions !== false && typeof this.options.client.deleteSession === "function") {
+      for (const sid of candidateSids) {
+        if (referencedSids.has(sid)) continue;
+        try {
+          const delRes = await this.options.client.deleteSession(sid);
+          if (delRes.ok || delRes.status === 404) {
+            deletedSessionIds.push(sid);
+          } else {
+            failedSessionIds.push(sid);
+            this.options.onLog?.(
+              `[assistant] 同步删除会话失败 ${sid}：${delRes.error ?? delRes.status}`,
+            );
+          }
+        } catch (error) {
+          failedSessionIds.push(sid);
+          this.options.onLog?.(
+            `[assistant] 同步删除会话异常 ${sid}：${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+    }
+
+    this.options.onStateChanged?.();
+    return {
+      ok: true,
+      deletedSessionIds,
+      failedSessionIds,
+      message:
+        failedSessionIds.length > 0
+          ? "已删除任务记录（部分原对话未能同步删除，可稍后在左侧手动删除）"
+          : "已删除任务及关联对话",
+    };
   }
 }

@@ -843,6 +843,10 @@ export class PiWebClient {
     });
   }
 
+  async deleteSession(sessionId: string): Promise<PiWebResult<{ ok?: boolean }>> {
+    return this.request<{ ok?: boolean }>("DELETE", `/api/sessions/${encodeURIComponent(sessionId)}`);
+  }
+
   async setSessionsUiState(
     ids: string[],
     patch: { archived?: boolean; pinned?: boolean },

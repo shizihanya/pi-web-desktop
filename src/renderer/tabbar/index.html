@@ -193,12 +193,12 @@
       </div>
     </section>
 
-    <!-- 桌面增强：任务 & 收件箱右侧抽屉（与独立输入工作区通过 RightDockCoordinator 互斥） -->
-    <section class="task-panel" id="task-panel" hidden aria-label="任务 & 收件箱">
+    <!-- 桌面增强：任务右侧抽屉（与独立输入工作区通过 RightDockCoordinator 互斥） -->
+    <section class="task-panel" id="task-panel" hidden aria-label="任务">
       <div class="task-resizer" id="task-resizer" title="拖动调整宽度"></div>
       <header class="task-header">
-        <span class="task-title">任务 &amp; 收件箱</span>
-        <button class="task-mark-all" id="task-mark-all-read" type="button" title="将当前待处理条目全部标为已读">全部已读</button>
+        <span class="task-title">任务</span>
+        <button class="task-mark-all" id="task-mark-all-read" type="button" hidden title="清空已完成记录（不删除原对话）">清空</button>
         <button
           class="task-close"
           id="task-close"
@@ -207,13 +207,14 @@
           aria-label="收起任务面板"
         >×</button>
       </header>
-      <nav class="task-tabs" role="tablist" aria-label="任务面板视图">
-        <button class="task-tab is-active" type="button" role="tab" aria-selected="true" data-tab="inbox">
-          <span>待处理</span>
-          <span class="task-tab-count" id="task-count-inbox">0</span>
+      <nav class="task-tabs" role="tablist" aria-label="任务视图">
+        <button class="task-tab" type="button" role="tab" aria-selected="false" data-tab="pending">
+          <span>待开始</span>
+          <span class="task-tab-count" id="task-count-pending">0</span>
         </button>
-        <button class="task-tab" type="button" role="tab" aria-selected="false" data-tab="running">
+        <button class="task-tab is-active" type="button" role="tab" aria-selected="true" data-tab="running">
           <span>进行中</span>
+          <span class="task-tab-dot" id="task-attention-dot" hidden></span>
           <span class="task-tab-count" id="task-count-running">0</span>
         </button>
         <button class="task-tab" type="button" role="tab" aria-selected="false" data-tab="done">
@@ -226,7 +227,7 @@
           class="task-search"
           id="task-search"
           type="search"
-          placeholder="筛选标题、幂等键或摘要…"
+          placeholder="筛选已完成任务…"
           aria-label="筛选已完成任务"
         />
       </div>

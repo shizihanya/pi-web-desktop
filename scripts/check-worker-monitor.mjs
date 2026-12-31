@@ -51,6 +51,8 @@ try {
   let wtAlwaysFail = false;
   let existingSessions = [];
   let sessionsApiMode = "ok";
+  const deletedSessionCalls = [];
+  const deleteSessionModes = new Map();
   const deletedAgentSessions = new Set();
 
   const sentPrompts = [];
@@ -158,6 +160,14 @@ try {
           return Response.json({ sessions: "not-an-array" });
         }
         return Response.json({ sessions: existingSessions.map((id) => ({ id })) });
+      }
+      if (method === "DELETE" && u.pathname.startsWith("/api/sessions/")) {
+        const sid = decodeURIComponent(u.pathname.slice("/api/sessions/".length));
+        deletedSessionCalls.push(sid);
+        const mode = deleteSessionModes.get(sid) ?? "ok";
+        if (mode === "404") return Response.json({ error: "not found" }, { status: 404 });
+        if (mode === "500") return Response.json({ error: "delete failed" }, { status: 500 });
+        return Response.json({ ok: true });
       }
       if (method === "GET" && u.pathname.startsWith("/api/sessions/")) {
         const sid = decodeURIComponent(u.pathname.slice("/api/sessions/".length));
@@ -291,8 +301,9 @@ try {
   await wait(60);
 
   check(
-    "Fire-and-Track 直推收件箱并弹 1 次通知（零 SSE 回调）；ephemeral 自动归档 completed",
+    "Fire-and-Track 直推收件箱、自动归档会话并弹 1 次通知（零 SSE 回调）；ephemeral 自动归档 completed",
     taskStore.getTask(firstTask.id)?.status === "ready_for_review" &&
+      uiStateCalls.some((c) => c.archived === true && c.ids.includes(firstTask.sessionId)) &&
       inboxStore.listActive().some((i) => i.taskId === firstTask.id && i.kind === "task_completed") &&
       alerts.some((a) => a.taskId === firstTask.id && a.reason === "ready_for_review") &&
       hiddenDelivered.length === 0 &&
@@ -302,6 +313,7 @@ try {
       firstStatus: taskStore.getTask(firstTask.id)?.status,
       inbox: inboxStore.listActive(),
       alerts,
+      uiStateCalls,
       hiddenDelivered,
     }),
   );
@@ -727,7 +739,8 @@ try {
     { id: "p-i-jgone", dedupeKey: "k-p-jgone", kind: "task_completed", severity: "info", title: "已删单卡", summary: "s", jobId: "p-job-gone", sessionId: "p-orch-gone", unread: false, archived: true, createdAt: 1, updatedAt: 1 },
     { id: "p-i-sched-gone", dedupeKey: "k-p-sched-gone", kind: "schedule_report", severity: "info", title: "已删定时报告", summary: "s", sessionId: "p-sched-gone", unread: false, archived: true, createdAt: 1, updatedAt: 1 },
     { id: "p-i-sched-keep", dedupeKey: "k-p-sched-keep", kind: "schedule_report", severity: "info", title: "保留定时报告", summary: "s", sessionId: "p-sched-keep", unread: false, archived: true, createdAt: 1, updatedAt: 1 },
-    { id: "p-i-unarchived", dedupeKey: "k-p-unarch", kind: "task_completed", severity: "info", title: "未归档待处理", summary: "s", sessionId: "p-unarch-gone", unread: true, archived: false, createdAt: 1, updatedAt: 1 },
+    { id: "p-i-unarchived-review", dedupeKey: "k-p-unarch-rev", kind: "schedule_report", severity: "info", title: "未归档已删定时报告", summary: "s", sessionId: "p-unarch-gone", unread: true, archived: false, createdAt: 1, updatedAt: 1 },
+    { id: "p-i-active-alert", dedupeKey: "k-p-alert", kind: "task_attention", severity: "warning", title: "进行中告警", summary: "wait", taskId: "p-t-active", sessionId: "p-s-active-gone", unread: true, archived: false, createdAt: 1, updatedAt: 1 },
   ]);
 
   existingSessions = ["p-s-keep", "p-s-jkeep", "p-sched-keep"];
@@ -745,16 +758,16 @@ try {
       pruneBad.removedInbox === 0 &&
       taskStore.listJobs().length === 3 &&
       taskStore.listTasks().length === 6 &&
-      inboxStore.load().length === 6,
+      inboxStore.load().length === 7,
   );
 
   sessionsApiMode = "ok";
   const pruneOk = await monitor.pruneDeletedHistorySessions();
   check(
-    "pruneDeletedHistorySessions 精确清理已删会话历史，保留活跃单/活跃任务/未归档及任一会话仍存在的终态单",
+    "pruneDeletedHistorySessions 精确清理已删会话历史（含未归档定时报告），保留活跃单/活跃任务/活跃告警及任一会话仍存在的终态单",
     pruneOk.removedJobs === 1 &&
       pruneOk.removedTasks === 2 &&
-      pruneOk.removedInbox === 3 &&
+      pruneOk.removedInbox === 4 &&
       !taskStore.getJob("p-job-gone") &&
       Boolean(taskStore.getJob("p-job-partial")) &&
       Boolean(taskStore.getJob("p-job-active")) &&
@@ -769,13 +782,14 @@ try {
       !inboxStore.get("p-i-jgone") &&
       !inboxStore.get("p-i-sched-gone") &&
       Boolean(inboxStore.get("p-i-sched-keep")) &&
-      Boolean(inboxStore.get("p-i-unarchived")),
+      !inboxStore.get("p-i-unarchived-review") &&
+      Boolean(inboxStore.get("p-i-active-alert")),
     JSON.stringify({ pruneOk, jobs: taskStore.listJobs().map((j) => j.id), tasks: taskStore.listTasks().map((t) => t.id), inbox: inboxStore.load().map((i) => i.id) }),
   );
 
   const cleared = monitor.clearFinishedHistory();
   check(
-    "clearFinishedHistory 清空终态历史与已归档卡片，保留活跃单及其已完成子任务、活跃任务与未归档待处理",
+    "clearFinishedHistory 清空已完成历史（含 ready_for_review 与定时报告），保留活跃单及其已完成子任务、活跃任务与活跃告警",
     cleared.removedJobs === 1 &&
       cleared.removedTasks === 2 &&
       cleared.removedInbox === 2 &&
@@ -783,8 +797,54 @@ try {
       Boolean(taskStore.getTask("p-t-active")) &&
       Boolean(taskStore.getTask("p-t-jactive-done")) &&
       taskStore.listTasks().length === 2 &&
-      inboxStore.load().map((i) => i.id).join(",") === "p-i-unarchived",
+      inboxStore.load().map((i) => i.id).join(",") === "p-i-active-alert",
     JSON.stringify({ cleared, jobs: taskStore.listJobs().map((j) => j.id), tasks: taskStore.listTasks().map((t) => t.id), inbox: inboxStore.load().map((i) => i.id) }),
+  );
+
+  /* ---- 7f. deleteDoneRecord 双向删除 ---- */
+  deletedSessionCalls.length = 0;
+  deleteSessionModes.clear();
+  taskStore.save({
+    jobs: [
+      { id: "d-job-done", title: "已完结编排单", brief: "", source: "manual", originSessionId: "d-orch-1", status: "completed", steps: [], createdAt: 1, updatedAt: 1 },
+      { id: "d-job-run", title: "进行中编排单", brief: "", source: "manual", originSessionId: "d-orch-run", status: "running", steps: [], createdAt: 1, updatedAt: 1 },
+    ],
+    tasks: [
+      { id: "d-t-single", title: "单任务", goal: "g", sessionId: "d-s-single", cwd: tempRoot, projectRoot: tempRoot, isGitRepo: false, awaitCallback: false, sendCount: 0, status: "ready_for_review", adoptedFromManual: false, createdAt: 1, updatedAt: 1 },
+      { id: "d-t-child1", title: "子1", goal: "g", sessionId: "d-s-c1", cwd: tempRoot, projectRoot: tempRoot, isGitRepo: false, jobId: "d-job-done", awaitCallback: true, sendCount: 0, status: "completed", adoptedFromManual: false, createdAt: 1, updatedAt: 1 },
+      { id: "d-t-child2", title: "子2", goal: "g", sessionId: "d-s-c2", cwd: tempRoot, projectRoot: tempRoot, isGitRepo: false, jobId: "d-job-done", awaitCallback: true, sendCount: 0, status: "completed", adoptedFromManual: false, createdAt: 1, updatedAt: 1 },
+    ],
+  });
+  inboxStore.save([
+    { id: "d-i-single", dedupeKey: "k-d-s", kind: "task_completed", severity: "info", title: "单", summary: "s", taskId: "d-t-single", sessionId: "d-s-single", unread: true, archived: false, createdAt: 1, updatedAt: 1 },
+    { id: "d-i-job", dedupeKey: "k-d-j", kind: "task_completed", severity: "info", title: "单", summary: "s", jobId: "d-job-done", sessionId: "d-orch-1", unread: false, archived: true, createdAt: 1, updatedAt: 1 },
+    { id: "d-i-rep500", dedupeKey: "k-d-500", kind: "schedule_report", severity: "info", title: "定时失败", summary: "s", sessionId: "d-s-500", unread: true, archived: false, createdAt: 1, updatedAt: 1 },
+  ]);
+  deleteSessionModes.set("d-s-c2", "404");
+  deleteSessionModes.set("d-s-500", "500");
+
+  const delRunning = await monitor.deleteDoneRecord({ jobId: "d-job-run" });
+  const delSingle = await monitor.deleteDoneRecord({ taskId: "d-t-single" });
+  const delJob = await monitor.deleteDoneRecord({ jobId: "d-job-done" });
+  const del500 = await monitor.deleteDoneRecord({ itemId: "d-i-rep500" });
+  check(
+    "deleteDoneRecord：拒绝删运行中、1:1 删除单任务、级联删除多步编排及多会话（404 幂等成功）、500 降级仍删本地记录",
+    !delRunning.ok &&
+      Boolean(taskStore.getJob("d-job-run")) &&
+      delSingle.ok &&
+      delSingle.deletedSessionIds.includes("d-s-single") &&
+      !taskStore.getTask("d-t-single") &&
+      !inboxStore.get("d-i-single") &&
+      delJob.ok &&
+      ["d-orch-1", "d-s-c1", "d-s-c2"].every((id) => delJob.deletedSessionIds.includes(id)) &&
+      !taskStore.getJob("d-job-done") &&
+      !taskStore.getTask("d-t-child1") &&
+      !taskStore.getTask("d-t-child2") &&
+      !inboxStore.get("d-i-job") &&
+      del500.ok &&
+      del500.failedSessionIds.includes("d-s-500") &&
+      !inboxStore.get("d-i-rep500"),
+    JSON.stringify({ delRunning, delSingle, delJob, del500 }),
   );
 
   /* ---- 8. 429 熔断立即停轮询 ---- */

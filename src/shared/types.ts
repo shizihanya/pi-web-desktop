@@ -336,6 +336,16 @@ export interface AssistantTaskAbortInput {
 export interface AssistantTaskOpenSessionInput {
   sessionId: string;
   splitRight?: boolean;
+  jobId?: string;
+  taskId?: string;
+  itemId?: string;
+}
+
+export interface AssistantTaskDeleteInput {
+  jobId?: string;
+  taskId?: string;
+  itemId?: string;
+  deleteSessions?: boolean;
 }
 
 export interface AssistantTaskPanelSnapshot {
@@ -350,6 +360,7 @@ export interface AssistantTaskPanelSnapshot {
   activeTasks: ManagedWorkerTask[];
   finishedJobs: AssistantTaskJob[];
   finishedTasks: ManagedWorkerTask[];
+  schedules: AssistantScheduleListItem[];
   runningSchedules: number;
   hasRunning: boolean;
   unreadCount: number;
@@ -378,6 +389,9 @@ export interface AssistantTaskPanelApi {
   accept(input: AssistantTaskAcceptInput): Promise<AssistantTaskActionResult>;
   abort(input: AssistantTaskAbortInput): Promise<AssistantTaskActionResult>;
   clearDone(): Promise<AssistantTaskActionResult>;
+  deleteDone(input: AssistantTaskDeleteInput): Promise<AssistantTaskActionResult>;
+  runScheduleNow(scheduleId: string): Promise<AssistantTaskActionResult>;
+  setScheduleEnabled(scheduleId: string, enabled: boolean): Promise<AssistantTaskActionResult>;
   openSession(input: AssistantTaskOpenSessionInput): Promise<AssistantTaskActionResult>;
   onChange(cb: (snapshot: AssistantTaskPanelSnapshot) => void): () => void;
 }
@@ -395,6 +409,9 @@ export const ASSISTANT_INBOX_IPC = {
   accept: "assistant-tasks:accept",
   abort: "assistant-tasks:abort",
   clearDone: "assistant-tasks:clear-done",
+  deleteDone: "assistant-tasks:delete-done",
+  runScheduleNow: "assistant-tasks:run-schedule-now",
+  setScheduleEnabled: "assistant-tasks:set-schedule-enabled",
   openSession: "assistant-tasks:open-session",
   changedEvent: "assistant-tasks:changed",
 } as const;

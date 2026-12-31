@@ -1,41 +1,47 @@
 /**
- * 「任务 & 收件箱」右侧抽屉渲染层（跑在 Electron 窗口自己的渲染进程，不进 pi-web DOM）。
+ * 「任务」右侧抽屉渲染层（3 Tab 生命周期模型：待开始 | 进行中 | 已完成）。
  *
- * - 与独立输入工作区（#draft-panel）通过主进程 RightDockCoordinator 严格互斥；
  * - 全部 DOM 内容使用 createElement / textContent 构造，绝不把不可信文本拼入 innerHTML；
- * - 验收并归档默认保留 Worktree，可选勾选「同时清理干净的 Worktree」；
- * - 已完成视图支持本地实时关键词筛选（标题 / externalKey / 摘要）。
+ * - 由共享纯模型 buildTaskPanelView() 驱动全部计数、排序、折叠与角标；
+ * - 已完成卡片整卡点击打开原对话并自动已读；普通完成不展示 Markdown 摘要，
+ *   仅需确认/失败才显示 1~2 行提示；多步编排以父卡收纳并支持折叠查看步骤。
  */
 
 import type {
-  AssistantInboxItem,
+  AssistantScheduleListItem,
   AssistantTaskActionResult,
-  AssistantTaskJob,
   AssistantTaskPanelSnapshot,
-  ManagedWorkerTask,
 } from "../../shared/types";
-import { selectDonePanelRecords } from "../../shared/task-panel-model";
+import {
+  buildTaskPanelView,
+  type DonePanelItem,
+  type RunningPanelItem,
+  type TaskPanelStepRow,
+  type TaskPanelViewModel,
+} from "../../shared/task-panel-model";
 
-type TaskTabId = "inbox" | "running" | "done";
+type TaskTabId = "pending" | "running" | "done";
 
 const toggleButton = document.getElementById("tasks-toggle") as HTMLButtonElement | null;
 const runningDot = document.getElementById("tasks-running-dot") as HTMLSpanElement | null;
 const badge = document.getElementById("tasks-badge") as HTMLSpanElement | null;
 const panel = document.getElementById("task-panel") as HTMLElement | null;
 const resizer = document.getElementById("task-resizer") as HTMLDivElement | null;
-const markAllButton = document.getElementById("task-mark-all-read") as HTMLButtonElement | null;
+const headerActionBtn = document.getElementById("task-mark-all-read") as HTMLButtonElement | null;
 const closeButton = document.getElementById("task-close") as HTMLButtonElement | null;
 const searchWrap = document.getElementById("task-search-wrap") as HTMLDivElement | null;
 const searchInput = document.getElementById("task-search") as HTMLInputElement | null;
 const feedbackBox = document.getElementById("task-feedback") as HTMLDivElement | null;
 const listBox = document.getElementById("task-list") as HTMLDivElement | null;
 const tabButtons = [...document.querySelectorAll<HTMLButtonElement>(".task-tab")];
-const countInboxEl = document.getElementById("task-count-inbox") as HTMLSpanElement | null;
+const countPendingEl = document.getElementById("task-count-pending") as HTMLSpanElement | null;
 const countRunningEl = document.getElementById("task-count-running") as HTMLSpanElement | null;
 const countDoneEl = document.getElementById("task-count-done") as HTMLSpanElement | null;
+const attentionDot = document.getElementById("task-attention-dot") as HTMLSpanElement | null;
 
 let currentSnapshot: AssistantTaskPanelSnapshot | null = null;
-let activeTab: TaskTabId = "inbox";
+let activeTab: TaskTabId = "running";
+let hasUserSelectedTab = false;
 let searchQuery = "";
 let dragging = false;
 let dragPointerId: number | null = null;
@@ -43,7 +49,7 @@ let resizeRaf = 0;
 let pendingWidth: number | null = null;
 let lastDataSignature = "";
 let feedbackTimer: ReturnType<typeof setTimeout> | null = null;
-const cleanupSelections = new Map<string, boolean>();
+const expandedDoneKeys = new Set<string>();
 const busyIds = new Set<string>();
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -69,43 +75,45 @@ function formatRelativeTime(ts: number): string {
   return new Date(ts).toLocaleDateString("zh-CN");
 }
 
-function jobStatusLabel(status: AssistantTaskJob["status"]): string {
+function formatNextTrigger(sched: AssistantScheduleListItem): string {
+  if (typeof sched.nextRunAt === "number" && Number.isFinite(sched.nextRunAt)) {
+    const d = new Date(sched.nextRunAt);
+    const diffMs = sched.nextRunAt - Date.now();
+    const mm = String(d.getMonth() + 1).padStart(2, "0");
+    const dd = String(d.getDate()).padStart(2, "0");
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mi = String(d.getMinutes()).padStart(2, "0");
+    const timeStr = `${mm}-${dd} ${hh}:${mi}`;
+    if (diffMs > 0 && diffMs < 60 * 60 * 1000) {
+      const mins = Math.max(1, Math.ceil(diffMs / 60_000));
+      return `${mins} 分钟后（${timeStr}）`;
+    }
+    return timeStr;
+  }
+  if (sched.kind === "once") return "等待触发";
+  return sched.cron || "周期执行";
+}
+
+function runningStatusLabel(status: RunningPanelItem["status"]): string {
   switch (status) {
-    case "running":
-      return "进行中";
     case "needs_attention":
+    case "waiting_input":
       return "待确认";
-    case "ready_for_review":
-      return "待验收";
-    case "completed":
-      return "已完成";
-    case "failed":
-      return "失败";
-    case "cancelled":
-      return "已中止";
+    case "interrupted":
+      return "已中断";
     default:
-      return status;
+      return "运行中";
   }
 }
 
-function taskStatusLabel(status: ManagedWorkerTask["status"]): string {
+function doneStatusLabel(status: DonePanelItem["status"]): string {
   switch (status) {
-    case "running":
-      return "运行中";
-    case "waiting_input":
-      return "待确认";
-    case "ready_for_review":
-      return "待验收";
-    case "interrupted":
-      return "已中断";
-    case "completed":
-      return "已完成";
     case "failed":
       return "失败";
     case "cancelled":
       return "已中止";
     default:
-      return status;
+      return "已完成";
   }
 }
 
@@ -115,6 +123,8 @@ function stepStatusIcon(status: string): string {
       return "✓";
     case "running":
       return "●";
+    case "blocked":
+      return "!";
     case "failed":
       return "×";
     case "cancelled":
@@ -137,7 +147,7 @@ function showFeedback(message: string, kind: "info" | "warning" | "error" = "inf
     feedbackTimer = setTimeout(() => {
       feedbackTimer = null;
       if (feedbackBox) feedbackBox.hidden = true;
-    }, 4_000);
+    }, 3_500);
   }
 }
 
@@ -146,29 +156,9 @@ function handleActionResult(res: AssistantTaskActionResult): void {
     showFeedback(res.error || "操作失败", "error");
     return;
   }
-  if (res.dirtyWorktrees && res.dirtyWorktrees.length > 0) {
-    const names = res.dirtyWorktrees.map((w) => w.path).join("、");
-    showFeedback(`${res.message || "已验收"}（以下目录存在未提交改动，已安全保留：${names}）`, "warning");
-    return;
-  }
   if (res.message) {
     showFeedback(res.message, "info");
   }
-}
-
-function hasRelatedWorktree(item: AssistantInboxItem, snap: AssistantTaskPanelSnapshot): boolean {
-  if (item.worktreePath || item.worktreeBranch) return true;
-  const allTasks = [...snap.activeTasks, ...snap.finishedTasks];
-  if (item.taskId) {
-    const task = allTasks.find((t) => t.id === item.taskId);
-    if (task?.worktreePath || task?.worktreeBranch) return true;
-  }
-  if (item.jobId) {
-    return allTasks.some(
-      (t) => t.jobId === item.jobId && Boolean(t.worktreePath || t.worktreeBranch),
-    );
-  }
-  return false;
 }
 
 function makeButton(
@@ -187,7 +177,10 @@ function makeButton(
   return btn;
 }
 
-async function runWithBusy(key: string, fn: () => Promise<AssistantTaskActionResult>): Promise<void> {
+async function runWithBusy(
+  key: string,
+  fn: () => Promise<AssistantTaskActionResult>,
+): Promise<void> {
   if (busyIds.has(key)) return;
   busyIds.add(key);
   if (currentSnapshot) render(currentSnapshot);
@@ -208,22 +201,97 @@ function matchesSearch(parts: Array<string | undefined>): boolean {
   return parts.some((part) => (part ?? "").toLowerCase().includes(q));
 }
 
-function renderInboxCard(item: AssistantInboxItem, snap: AssistantTaskPanelSnapshot): HTMLElement {
-  const card = el("article", `task-card${item.unread ? " is-unread" : ""}`);
-  card.dataset.severity = item.severity;
+function renderSubsteps(steps: TaskPanelStepRow[]): HTMLElement {
+  const list = el("ul", "task-substeps");
+  for (const step of steps) {
+    const li = el("li", step.workerSessionId ? "task-substep is-clickable" : "task-substep");
+    li.dataset.status = step.status;
+    li.appendChild(el("span", "task-step-icon", stepStatusIcon(step.status)));
+    li.appendChild(el("span", "task-step-title", step.title));
+    if (step.workerSessionId) {
+      li.title = "打开该步骤执行对话";
+      li.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        void window.piWebAssistantTasks.openSession({
+          sessionId: step.workerSessionId as string,
+          splitRight: false,
+        });
+      });
+    }
+    list.appendChild(li);
+  }
+  return list;
+}
+
+function renderPendingCard(sched: AssistantScheduleListItem): HTMLElement {
+  const card = el("article", "task-card is-pending");
 
   const head = el("div", "task-card-head");
   const titleWrap = el("div", "task-card-title-wrap");
-  if (item.externalKey) {
-    titleWrap.appendChild(el("span", "task-key-pill", item.externalKey));
-  }
-  titleWrap.appendChild(el("span", "task-card-title", item.title));
+  titleWrap.appendChild(el("span", "task-card-title", sched.name));
   head.appendChild(titleWrap);
-  head.appendChild(el("span", "task-card-time", formatRelativeTime(item.updatedAt)));
+  head.appendChild(el("span", "task-kind-chip", sched.kind === "once" ? "一次性" : "周期"));
   card.appendChild(head);
 
-  if (item.summary) {
-    card.appendChild(el("p", "task-card-summary", item.summary));
+  const foot = el("div", "task-card-foot");
+  const meta = el("div", "task-card-foot-meta");
+  meta.appendChild(el("span", "task-schedule-meta", formatNextTrigger(sched)));
+  foot.appendChild(meta);
+
+  const actions = el("div", "task-card-foot-actions");
+  const runKey = `sched-run:${sched.id}`;
+  actions.appendChild(
+    makeButton(
+      "立即运行",
+      "task-btn",
+      () => {
+        void runWithBusy(runKey, () => window.piWebAssistantTasks.runScheduleNow(sched.id));
+      },
+      busyIds.has(runKey),
+    ),
+  );
+  const pauseKey = `sched-off:${sched.id}`;
+  actions.appendChild(
+    makeButton(
+      "停用",
+      "task-btn is-ghost",
+      () => {
+        void runWithBusy(pauseKey, () =>
+          window.piWebAssistantTasks.setScheduleEnabled(sched.id, false),
+        );
+      },
+      busyIds.has(pauseKey),
+    ),
+  );
+  foot.appendChild(actions);
+  card.appendChild(foot);
+  return card;
+}
+
+function renderRunningCard(item: RunningPanelItem): HTMLElement {
+  const card = el("article", `task-card${item.needsAttention ? " is-attention" : ""}`);
+  if (item.needsAttention) card.dataset.severity = "warning";
+
+  const head = el("div", "task-card-head");
+  const titleWrap = el("div", "task-card-title-wrap");
+  titleWrap.appendChild(el("span", "task-card-title", item.title));
+  if (item.totalSteps && item.totalSteps > 0) {
+    titleWrap.appendChild(
+      el("span", "task-kind-chip", `${item.doneSteps ?? 0}/${item.totalSteps} 步`),
+    );
+  }
+  head.appendChild(titleWrap);
+  const pill = el("span", "task-status-pill", runningStatusLabel(item.status));
+  pill.dataset.status = item.status;
+  head.appendChild(pill);
+  card.appendChild(head);
+
+  if (item.needsAttention && item.attentionText) {
+    card.appendChild(el("p", "task-card-summary", item.attentionText));
+  }
+
+  if (item.steps && item.steps.length > 0) {
+    card.appendChild(renderSubsteps(item.steps));
   }
 
   if (item.worktreeBranch) {
@@ -232,410 +300,209 @@ function renderInboxCard(item: AssistantInboxItem, snap: AssistantTaskPanelSnaps
     card.appendChild(meta);
   }
 
-  const canAccept = Boolean(item.jobId || item.taskId);
-  const showCleanup = canAccept && hasRelatedWorktree(item, snap);
-  if (showCleanup) {
-    const label = el("label", "task-cleanup-option");
-    const checkbox = document.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.checked = cleanupSelections.get(item.id) === true;
-    checkbox.addEventListener("change", () => {
-      cleanupSelections.set(item.id, checkbox.checked);
-    });
-    label.appendChild(checkbox);
-    label.appendChild(el("span", "", "同时清理干净的 Worktree"));
-    card.appendChild(label);
-  }
-
-  const actions = el("div", "task-card-actions");
-  const primarySession = item.sessionId || item.workerSessionId;
-  if (primarySession) {
-    actions.appendChild(
-      makeButton("打开对话", "task-btn", () => {
-        void window.piWebAssistantTasks.openSession({ sessionId: primarySession, splitRight: false });
-      }),
-    );
-  }
-  if (item.workerSessionId) {
-    actions.appendChild(
-      makeButton("分屏看执行", "task-btn", () => {
-        void window.piWebAssistantTasks.openSession({
-          sessionId: item.workerSessionId as string,
-          splitRight: true,
-        });
-      }),
-    );
-  }
-  if (canAccept) {
-    const key = `accept:${item.id}`;
+  if (item.kind !== "schedule") {
+    const actions = el("div", "task-card-actions");
+    if (item.sessionId) {
+      actions.appendChild(
+        makeButton("打开对话", "task-btn", () => {
+          void window.piWebAssistantTasks.openSession({
+            sessionId: item.sessionId as string,
+            splitRight: false,
+            ...(item.jobId ? { jobId: item.jobId } : {}),
+            ...(item.taskId ? { taskId: item.taskId } : {}),
+          });
+        }),
+      );
+    }
+    if (item.workerSessionId && item.workerSessionId !== item.sessionId) {
+      actions.appendChild(
+        makeButton("分屏看执行", "task-btn", () => {
+          void window.piWebAssistantTasks.openSession({
+            sessionId: item.workerSessionId as string,
+            splitRight: true,
+            ...(item.jobId ? { jobId: item.jobId } : {}),
+            ...(item.taskId ? { taskId: item.taskId } : {}),
+          });
+        }),
+      );
+    }
+    const abortKey = `abort:${item.key}`;
     actions.appendChild(
       makeButton(
-        "验收并归档",
-        "task-btn is-primary",
+        "中止",
+        "task-btn is-danger",
         () => {
-          const cleanupWorktrees = cleanupSelections.get(item.id) === true;
-          void runWithBusy(key, async () => {
-            const res = await window.piWebAssistantTasks.accept({
-              itemId: item.id,
-              jobId: item.jobId,
-              taskId: item.taskId,
-              cleanupWorktrees,
-            });
-            if (res.ok) cleanupSelections.delete(item.id);
-            return res;
-          });
+          void runWithBusy(abortKey, () =>
+            window.piWebAssistantTasks.abort({
+              ...(item.jobId ? { jobId: item.jobId } : {}),
+              ...(!item.jobId && item.taskId ? { taskId: item.taskId } : {}),
+            }),
+          );
         },
-        busyIds.has(key),
+        busyIds.has(abortKey),
       ),
-    );
-  }
-  if (item.unread) {
-    actions.appendChild(
-      makeButton("标为已读", "task-btn is-ghost", () => {
-        void runWithBusy(`read:${item.id}`, () => window.piWebAssistantTasks.markRead(item.id));
-      }),
-    );
-  }
-  actions.appendChild(
-    makeButton("消掉", "task-btn is-ghost", () => {
-      void runWithBusy(`dismiss:${item.id}`, () => window.piWebAssistantTasks.dismiss(item.id));
-    }),
-  );
-
-  card.appendChild(actions);
-  return card;
-}
-
-function renderActiveJobCard(job: AssistantTaskJob, snap: AssistantTaskPanelSnapshot): HTMLElement {
-  const card = el("article", "task-card");
-  card.dataset.severity =
-    job.status === "needs_attention" ? "warning" : job.status === "ready_for_review" ? "info" : "info";
-
-  const head = el("div", "task-card-head");
-  const titleWrap = el("div", "task-card-title-wrap");
-  if (job.externalKey) {
-    titleWrap.appendChild(el("span", "task-key-pill", job.externalKey));
-  }
-  titleWrap.appendChild(el("span", "task-card-title", job.title));
-  head.appendChild(titleWrap);
-  const pill = el("span", "task-status-pill", jobStatusLabel(job.status));
-  pill.dataset.status = job.status;
-  head.appendChild(pill);
-  card.appendChild(head);
-
-  const totalSteps = job.steps.length;
-  const doneSteps = job.steps.filter((s) => s.status === "done").length;
-  if (totalSteps > 0) {
-    card.appendChild(el("div", "task-progress-label", `步骤进度 ${doneSteps}/${totalSteps}`));
-    const list = el("ul", "task-steps");
-    for (const step of job.steps) {
-      const li = el("li", "task-step");
-      li.dataset.status = step.status;
-      li.appendChild(el("span", "task-step-icon", stepStatusIcon(step.status)));
-      li.appendChild(el("span", "task-step-title", step.title));
-      list.appendChild(li);
-    }
-    card.appendChild(list);
-  } else if (job.finalSummary || job.brief) {
-    card.appendChild(el("p", "task-card-summary", job.finalSummary || job.brief));
-  }
-
-  const allTasks = [...snap.activeTasks, ...snap.finishedTasks];
-  const childTasks = allTasks.filter((t) => t.jobId === job.id);
-  if (childTasks.length > 0) {
-    const childBox = el("div", "task-children");
-    for (const task of childTasks) {
-      const row = el("div", "task-child-row");
-      const name = el("span", "task-child-title", task.title);
-      row.appendChild(name);
-      if (task.worktreeBranch) {
-        row.appendChild(el("span", "task-branch-chip", task.worktreeBranch));
-      }
-      const st = el("span", "task-child-status", taskStatusLabel(task.status));
-      st.dataset.status = task.status;
-      row.appendChild(st);
-      childBox.appendChild(row);
-    }
-    card.appendChild(childBox);
-  }
-
-  const actions = el("div", "task-card-actions");
-  if (job.originSessionId) {
-    actions.appendChild(
-      makeButton("打开对话", "task-btn", () => {
-        void window.piWebAssistantTasks.openSession({
-          sessionId: job.originSessionId,
-          splitRight: false,
-        });
-      }),
-    );
-  }
-  const latestWorker = childTasks.find((t) => t.status === "running" || t.status === "waiting_input") ?? childTasks[0];
-  if (latestWorker?.sessionId) {
-    actions.appendChild(
-      makeButton("分屏看执行", "task-btn", () => {
-        void window.piWebAssistantTasks.openSession({
-          sessionId: latestWorker.sessionId,
-          splitRight: true,
-        });
-      }),
-    );
-  }
-  const key = `abort:job:${job.id}`;
-  actions.appendChild(
-    makeButton(
-      "中止",
-      "task-btn is-danger",
-      () => {
-        void runWithBusy(key, () => window.piWebAssistantTasks.abort({ jobId: job.id }));
-      },
-      busyIds.has(key),
-    ),
-  );
-  card.appendChild(actions);
-  return card;
-}
-
-function renderActiveTaskCard(task: ManagedWorkerTask): HTMLElement {
-  const card = el("article", "task-card");
-  card.dataset.severity = task.status === "waiting_input" ? "warning" : "info";
-
-  const head = el("div", "task-card-head");
-  const titleWrap = el("div", "task-card-title-wrap");
-  if (task.externalKey) {
-    titleWrap.appendChild(el("span", "task-key-pill", task.externalKey));
-  }
-  titleWrap.appendChild(el("span", "task-card-title", task.title));
-  head.appendChild(titleWrap);
-  const pill = el("span", "task-status-pill", taskStatusLabel(task.status));
-  pill.dataset.status = task.status;
-  head.appendChild(pill);
-  card.appendChild(head);
-
-  if (task.goal || task.lastSummary) {
-    card.appendChild(el("p", "task-card-summary", task.lastSummary || task.goal));
-  }
-  if (task.worktreeBranch) {
-    const meta = el("div", "task-card-meta");
-    meta.appendChild(el("span", "task-branch-chip", `git: ${task.worktreeBranch}`));
-    card.appendChild(meta);
-  }
-
-  const actions = el("div", "task-card-actions");
-  actions.appendChild(
-    makeButton("打开对话", "task-btn", () => {
-      void window.piWebAssistantTasks.openSession({ sessionId: task.sessionId, splitRight: false });
-    }),
-  );
-  actions.appendChild(
-    makeButton("分屏看执行", "task-btn", () => {
-      void window.piWebAssistantTasks.openSession({ sessionId: task.sessionId, splitRight: true });
-    }),
-  );
-  const key = `abort:task:${task.id}`;
-  actions.appendChild(
-    makeButton(
-      "中止",
-      "task-btn is-danger",
-      () => {
-        void runWithBusy(key, () => window.piWebAssistantTasks.abort({ taskId: task.id }));
-      },
-      busyIds.has(key),
-    ),
-  );
-  card.appendChild(actions);
-  return card;
-}
-
-function renderArchivedInboxCard(item: AssistantInboxItem): HTMLElement {
-  const card = el("article", "task-card is-done");
-  card.dataset.severity = item.severity;
-
-  const head = el("div", "task-card-head");
-  const titleWrap = el("div", "task-card-title-wrap");
-  if (item.externalKey) {
-    titleWrap.appendChild(el("span", "task-key-pill", item.externalKey));
-  }
-  titleWrap.appendChild(el("span", "task-card-title", item.title));
-  head.appendChild(titleWrap);
-  head.appendChild(el("span", "task-card-time", formatRelativeTime(item.updatedAt)));
-  card.appendChild(head);
-
-  if (item.summary) {
-    card.appendChild(el("p", "task-card-summary", item.summary));
-  }
-
-  const actions = el("div", "task-card-actions");
-  const targetSession = item.sessionId || item.workerSessionId;
-  if (targetSession) {
-    actions.appendChild(
-      makeButton("查看原对话", "task-btn", () => {
-        void window.piWebAssistantTasks.openSession({ sessionId: targetSession, splitRight: false });
-      }),
-    );
-  }
-  actions.appendChild(
-    makeButton("移回待处理", "task-btn is-ghost", () => {
-      void runWithBusy(`restore:${item.id}`, () => window.piWebAssistantTasks.restore(item.id));
-    }),
-  );
-  card.appendChild(actions);
-  return card;
-}
-
-function renderDoneRecordCard(opts: {
-  title: string;
-  externalKey?: string;
-  statusLabel: string;
-  status: string;
-  summary?: string;
-  branch?: string;
-  updatedAt: number;
-  sessionId?: string;
-}): HTMLElement {
-  const card = el("article", "task-card is-done");
-  const head = el("div", "task-card-head");
-  const titleWrap = el("div", "task-card-title-wrap");
-  if (opts.externalKey) {
-    titleWrap.appendChild(el("span", "task-key-pill", opts.externalKey));
-  }
-  titleWrap.appendChild(el("span", "task-card-title", opts.title));
-  head.appendChild(titleWrap);
-  const pill = el("span", "task-status-pill", opts.statusLabel);
-  pill.dataset.status = opts.status;
-  head.appendChild(pill);
-  card.appendChild(head);
-
-  if (opts.summary) {
-    card.appendChild(el("p", "task-card-summary", opts.summary));
-  }
-  const meta = el("div", "task-card-meta");
-  if (opts.branch) {
-    meta.appendChild(el("span", "task-branch-chip", `git: ${opts.branch}`));
-  }
-  meta.appendChild(el("span", "task-card-time", formatRelativeTime(opts.updatedAt)));
-  card.appendChild(meta);
-
-  if (opts.sessionId) {
-    const actions = el("div", "task-card-actions");
-    actions.appendChild(
-      makeButton("查看原对话", "task-btn", () => {
-        void window.piWebAssistantTasks.openSession({
-          sessionId: opts.sessionId as string,
-          splitRight: false,
-        });
-      }),
     );
     card.appendChild(actions);
   }
+
   return card;
 }
 
-function renderList(snap: AssistantTaskPanelSnapshot): void {
+function renderDoneCard(item: DonePanelItem): HTMLElement {
+  const clickable = Boolean(item.sessionId);
+  const card = el(
+    "article",
+    `task-card is-done${item.unread ? " is-unread" : ""}${clickable ? " is-clickable" : ""}`,
+  );
+  card.dataset.severity = item.status === "failed" ? "error" : "info";
+  if (clickable) {
+    card.title = "点击打开原对话";
+    card.addEventListener("click", () => {
+      void window.piWebAssistantTasks.openSession({
+        sessionId: item.sessionId as string,
+        splitRight: false,
+        ...(item.jobId ? { jobId: item.jobId } : {}),
+        ...(item.taskId ? { taskId: item.taskId } : {}),
+        ...(item.itemId ? { itemId: item.itemId } : {}),
+      });
+    });
+  }
+
+  const head = el("div", "task-card-head");
+  const titleWrap = el("div", "task-card-title-wrap");
+  if (item.unread) {
+    titleWrap.appendChild(el("span", "task-unread-dot"));
+  }
+  titleWrap.appendChild(el("span", "task-card-title", item.title));
+  head.appendChild(titleWrap);
+
+  const pill = el("span", "task-status-pill", doneStatusLabel(item.status));
+  pill.dataset.status = item.status;
+  head.appendChild(pill);
+  card.appendChild(head);
+
+  // 仅失败/异常时显示 1~2 行原因，普通完成不显示 Markdown 摘要
+  if (item.status === "failed" && item.errorText) {
+    card.appendChild(el("p", "task-card-summary", item.errorText));
+  }
+
+  const expanded = expandedDoneKeys.has(item.key);
+  if (item.steps && item.steps.length > 0 && expanded) {
+    card.appendChild(renderSubsteps(item.steps));
+  }
+
+  const foot = el("div", "task-card-foot");
+  const meta = el("div", "task-card-foot-meta");
+  meta.appendChild(el("span", "task-card-time", formatRelativeTime(item.updatedAt)));
+  if (item.worktreeBranch) {
+    meta.appendChild(el("span", "task-branch-chip", `git: ${item.worktreeBranch}`));
+  }
+  if (item.steps && item.steps.length > 0) {
+    const toggle = makeButton(
+      `${item.steps.length} 步 ${expanded ? "▴" : "▾"}`,
+      "task-step-toggle",
+      () => {
+        if (expandedDoneKeys.has(item.key)) expandedDoneKeys.delete(item.key);
+        else expandedDoneKeys.add(item.key);
+        if (currentSnapshot) renderList(currentSnapshot, buildTaskPanelView(currentSnapshot));
+      },
+    );
+    meta.appendChild(toggle);
+  }
+  foot.appendChild(meta);
+
+  const actions = el("div", "task-card-foot-actions");
+  const delKey = `del:${item.key}`;
+  actions.appendChild(
+    makeButton(
+      "删除",
+      "task-btn is-ghost",
+      () => {
+        void runWithBusy(delKey, () =>
+          window.piWebAssistantTasks.deleteDone({
+            ...(item.jobId ? { jobId: item.jobId } : {}),
+            ...(!item.jobId && item.taskId ? { taskId: item.taskId } : {}),
+            ...(item.itemId ? { itemId: item.itemId } : {}),
+            deleteSessions: true,
+          }),
+        );
+      },
+      busyIds.has(delKey),
+    ),
+  );
+  foot.appendChild(actions);
+  card.appendChild(foot);
+  return card;
+}
+
+function updateCounts(view: TaskPanelViewModel): void {
+  if (countPendingEl) countPendingEl.textContent = String(view.pendingCount);
+  if (countRunningEl) countRunningEl.textContent = String(view.runningCount);
+  if (countDoneEl) countDoneEl.textContent = String(view.doneCount);
+  if (attentionDot) attentionDot.hidden = view.attentionCount === 0;
+}
+
+function syncTabButtons(): void {
+  for (const btn of tabButtons) {
+    const isCurrent = btn.dataset.tab === activeTab;
+    btn.classList.toggle("is-active", isCurrent);
+    btn.setAttribute("aria-selected", String(isCurrent));
+  }
+}
+
+function syncHeaderAction(view: TaskPanelViewModel): void {
+  if (!headerActionBtn) return;
+  if (activeTab === "done") {
+    headerActionBtn.hidden = false;
+    headerActionBtn.textContent = "清空";
+    headerActionBtn.title = "清空已完成记录（不删除原对话）";
+    headerActionBtn.disabled = view.doneCount === 0;
+  } else {
+    headerActionBtn.hidden = true;
+  }
+}
+
+function renderList(_snap: AssistantTaskPanelSnapshot, view: TaskPanelViewModel): void {
   if (!listBox) return;
   listBox.replaceChildren();
-
-  const standaloneActiveTasks = snap.activeTasks.filter((t) => !t.jobId);
-  const doneRecords = selectDonePanelRecords(snap);
-
-  if (countInboxEl) countInboxEl.textContent = String(snap.inbox.length);
-  if (countRunningEl) {
-    countRunningEl.textContent = String(snap.activeJobs.length + standaloneActiveTasks.length);
-  }
-  if (countDoneEl) {
-    countDoneEl.textContent = String(doneRecords.doneCount);
-  }
+  updateCounts(view);
 
   if (searchWrap) searchWrap.hidden = activeTab !== "done";
 
-  if (activeTab === "inbox") {
-    if (snap.inbox.length === 0) {
-      listBox.appendChild(el("div", "task-empty", "收件箱暂无待处理事项"));
+  if (activeTab === "pending") {
+    if (view.pendingSchedules.length === 0) {
+      listBox.appendChild(el("div", "task-empty", "暂无待开始的定时任务"));
       return;
     }
-    for (const item of snap.inbox) {
-      listBox.appendChild(renderInboxCard(item, snap));
+    for (const sched of view.pendingSchedules) {
+      listBox.appendChild(renderPendingCard(sched));
     }
     return;
   }
 
   if (activeTab === "running") {
-    if (snap.activeJobs.length === 0 && standaloneActiveTasks.length === 0) {
-      const hint =
-        snap.runningSchedules > 0
-          ? `当前有 ${snap.runningSchedules} 个定时巡检正在后台运行`
-          : "当前没有进行中的托管任务";
-      listBox.appendChild(el("div", "task-empty", hint));
+    if (view.runningItems.length === 0) {
+      listBox.appendChild(el("div", "task-empty", "当前没有进行中的任务"));
       return;
     }
-    for (const job of snap.activeJobs) {
-      listBox.appendChild(renderActiveJobCard(job, snap));
-    }
-    for (const task of standaloneActiveTasks) {
-      listBox.appendChild(renderActiveTaskCard(task));
+    for (const item of view.runningItems) {
+      listBox.appendChild(renderRunningCard(item));
     }
     return;
   }
 
   // done tab
-  const filteredInbox = doneRecords.archivedInbox.filter((i) =>
-    matchesSearch([i.title, i.externalKey, i.summary]),
+  const filtered = view.doneItems.filter((item) =>
+    matchesSearch([item.title, item.externalKey, item.errorText]),
   );
-  const filteredJobs = doneRecords.finishedJobs.filter((j) =>
-    matchesSearch([j.title, j.externalKey, j.finalSummary, j.brief]),
-  );
-  const filteredTasks = doneRecords.standaloneFinishedTasks.filter((t) =>
-    matchesSearch([t.title, t.externalKey, t.lastSummary, t.goal]),
-  );
-
-  if (filteredInbox.length === 0 && filteredJobs.length === 0 && filteredTasks.length === 0) {
+  if (filtered.length === 0) {
     listBox.appendChild(
-      el("div", "task-empty", searchQuery.trim() ? "没有匹配的已完成记录" : "暂无已完成记录"),
+      el("div", "task-empty", searchQuery.trim() ? "没有匹配的已完成任务" : "暂无已完成任务"),
     );
     return;
   }
-
-  const hasBothSections =
-    filteredInbox.length > 0 && (filteredJobs.length > 0 || filteredTasks.length > 0);
-  if (filteredInbox.length > 0) {
-    if (hasBothSections) {
-      listBox.appendChild(el("div", "task-section-label", "已归档收件箱"));
-    }
-    for (const item of filteredInbox) {
-      listBox.appendChild(renderArchivedInboxCard(item));
-    }
-  }
-  if (filteredJobs.length > 0 || filteredTasks.length > 0) {
-    if (hasBothSections) {
-      listBox.appendChild(el("div", "task-section-label", "历史任务"));
-    }
-    for (const job of filteredJobs) {
-      listBox.appendChild(
-        renderDoneRecordCard({
-          title: job.title,
-          externalKey: job.externalKey,
-          statusLabel: jobStatusLabel(job.status),
-          status: job.status,
-          summary: job.finalSummary || job.brief,
-          updatedAt: job.updatedAt,
-          sessionId: job.originSessionId,
-        }),
-      );
-    }
-    for (const task of filteredTasks) {
-      listBox.appendChild(
-        renderDoneRecordCard({
-          title: task.title,
-          externalKey: task.externalKey,
-          statusLabel: taskStatusLabel(task.status),
-          status: task.status,
-          summary: task.lastSummary || task.goal,
-          branch: task.worktreeBranch,
-          updatedAt: task.updatedAt,
-          sessionId: task.sessionId,
-        }),
-      );
-    }
+  for (const item of filtered) {
+    listBox.appendChild(renderDoneCard(item));
   }
 }
 
@@ -646,6 +513,9 @@ function computeDataSignature(snap: AssistantTaskPanelSnapshot): string {
     `${list.length}:${list
       .map((item) => `${item.id}@${item.updatedAt}:${item.status ?? ""}:${item.unread ? 1 : 0}:${item.archived ? 1 : 0}`)
       .join(",")}`;
+  const schedSig = (snap.schedules ?? [])
+    .map((s) => `${s.id}:${s.enabled ? 1 : 0}:${s.running ? 1 : 0}:${s.nextRunAt ?? 0}:${s.lastRunAt ?? 0}`)
+    .join(",");
   return [
     snap.enabled ? 1 : 0,
     snap.open ? 1 : 0,
@@ -653,6 +523,7 @@ function computeDataSignature(snap: AssistantTaskPanelSnapshot): string {
     snap.hasRunning ? 1 : 0,
     snap.unreadCount,
     snap.unreadSeverity ?? "",
+    schedSig,
     summarize(snap.inbox),
     summarize(snap.archivedInbox),
     summarize(snap.activeJobs),
@@ -662,23 +533,27 @@ function computeDataSignature(snap: AssistantTaskPanelSnapshot): string {
   ].join("|");
 }
 
-function syncHeaderAction(snap: AssistantTaskPanelSnapshot): void {
-  if (!markAllButton) return;
-  if (activeTab === "done") {
-    markAllButton.textContent = "清空已完成";
-    markAllButton.title = "清空已完成的历史任务与已归档记录（不删除原对话）";
-    markAllButton.disabled = selectDonePanelRecords(snap).doneCount === 0;
-  } else {
-    markAllButton.textContent = "全部已读";
-    markAllButton.title = "将当前待处理条目全部标为已读";
-    markAllButton.disabled = snap.unreadCount === 0;
-  }
+function pickInitialTab(view: TaskPanelViewModel): TaskTabId {
+  if (view.attentionCount > 0 || view.runningCount > 0) return "running";
+  if (view.doneUnreadCount > 0) return "done";
+  if (view.pendingCount > 0) return "pending";
+  return "done";
 }
 
 function render(snap: AssistantTaskPanelSnapshot): void {
   const wasOpen = currentSnapshot?.open === true;
   const sig = computeDataSignature(snap);
   currentSnapshot = snap;
+  const view = buildTaskPanelView(snap);
+
+  if (snap.open && !wasOpen) {
+    if (view.attentionCount > 0) {
+      activeTab = "running";
+    } else if (!hasUserSelectedTab) {
+      activeTab = pickInitialTab(view);
+    }
+    syncTabButtons();
+  }
 
   if (toggleButton) {
     toggleButton.hidden = !snap.enabled;
@@ -686,14 +561,14 @@ function render(snap: AssistantTaskPanelSnapshot): void {
     toggleButton.setAttribute("aria-pressed", String(snap.open));
   }
   if (runningDot) {
-    runningDot.hidden = !(snap.enabled && snap.hasRunning);
+    runningDot.hidden = !(snap.enabled && view.runningCount > 0);
   }
   if (badge) {
-    const showBadge = snap.enabled && snap.unreadCount > 0;
+    const showBadge = snap.enabled && view.badgeCount > 0;
     badge.hidden = !showBadge;
     if (showBadge) {
-      badge.textContent = snap.unreadCount > 99 ? "99+" : String(snap.unreadCount);
-      badge.dataset.severity = snap.unreadSeverity ?? "info";
+      badge.textContent = view.badgeCount > 99 ? "99+" : String(view.badgeCount);
+      badge.dataset.severity = view.badgeSeverity ?? "info";
     }
   }
 
@@ -701,35 +576,27 @@ function render(snap: AssistantTaskPanelSnapshot): void {
     panel.hidden = !(snap.enabled && snap.open);
     panel.style.width = `${snap.panelWidth}px`;
   }
-  syncHeaderAction(snap);
+  syncHeaderAction(view);
+  updateCounts(view);
 
   if (snap.enabled && snap.open) {
     if (sig !== lastDataSignature || !wasOpen) {
       lastDataSignature = sig;
-      renderList(snap);
+      renderList(snap, view);
     }
   } else {
     lastDataSignature = sig;
-    // 抽屉收起时仍更新计数器，确保下次展开即最新
-    if (countInboxEl) countInboxEl.textContent = String(snap.inbox.length);
-    const standaloneActive = snap.activeTasks.filter((t) => !t.jobId).length;
-    if (countRunningEl) countRunningEl.textContent = String(snap.activeJobs.length + standaloneActive);
-    if (countDoneEl) {
-      countDoneEl.textContent = String(selectDonePanelRecords(snap).doneCount);
-    }
   }
 }
 
 function setTab(tab: TaskTabId): void {
   activeTab = tab;
-  for (const btn of tabButtons) {
-    const isCurrent = btn.dataset.tab === tab;
-    btn.classList.toggle("is-active", isCurrent);
-    btn.setAttribute("aria-selected", String(isCurrent));
-  }
+  hasUserSelectedTab = true;
+  syncTabButtons();
   if (currentSnapshot) {
-    syncHeaderAction(currentSnapshot);
-    renderList(currentSnapshot);
+    const view = buildTaskPanelView(currentSnapshot);
+    syncHeaderAction(view);
+    renderList(currentSnapshot, view);
   }
   if (tab === "done" && currentSnapshot?.open) {
     void window.piWebAssistantTasks.get();
@@ -747,18 +614,16 @@ if (toggleButton && panel && window.piWebAssistantTasks) {
     void window.piWebAssistantTasks.close();
   });
 
-  markAllButton?.addEventListener("click", () => {
+  headerActionBtn?.addEventListener("click", () => {
     if (activeTab === "done") {
       void runWithBusy("clear-done", () => window.piWebAssistantTasks.clearDone());
-    } else {
-      void runWithBusy("mark-all-read", () => window.piWebAssistantTasks.markAllRead());
     }
   });
 
   for (const btn of tabButtons) {
     btn.addEventListener("click", () => {
       const target = btn.dataset.tab;
-      if (target === "inbox" || target === "running" || target === "done") {
+      if (target === "pending" || target === "running" || target === "done") {
         setTab(target);
       }
     });
@@ -766,7 +631,9 @@ if (toggleButton && panel && window.piWebAssistantTasks) {
 
   searchInput?.addEventListener("input", () => {
     searchQuery = searchInput.value;
-    if (currentSnapshot && activeTab === "done") renderList(currentSnapshot);
+    if (currentSnapshot && activeTab === "done") {
+      renderList(currentSnapshot, buildTaskPanelView(currentSnapshot));
+    }
   });
 
   window.addEventListener("keydown", (ev) => {
@@ -775,7 +642,9 @@ if (toggleButton && panel && window.piWebAssistantTasks) {
         ev.preventDefault();
         searchInput.value = "";
         searchQuery = "";
-        if (activeTab === "done") renderList(currentSnapshot);
+        if (activeTab === "done") {
+          renderList(currentSnapshot, buildTaskPanelView(currentSnapshot));
+        }
         return;
       }
       ev.preventDefault();

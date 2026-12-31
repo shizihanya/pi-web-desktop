@@ -38,7 +38,10 @@ import {
   WORKBENCH_DISPLAY_NAME,
   assistantWorkspaceDir,
 } from "../src/main/assistant/types.ts";
-import { selectDonePanelRecords } from "../src/shared/task-panel-model.ts";
+import {
+  buildTaskPanelView,
+  selectDonePanelRecords,
+} from "../src/shared/task-panel-model.ts";
 
 let passed = 0;
 function check(name, cond, detail = "") {
@@ -191,6 +194,7 @@ try {
     "sess-orch-ab",
   ];
 
+  const deletedSessions = [];
   const fakeClient = {
     isAuthCircuitOpen: () => false,
     async listSessions() {
@@ -199,6 +203,10 @@ try {
         status: 200,
         data: { sessions: existingSessionIds.map((id) => ({ id })) },
       };
+    },
+    async deleteSession(sessionId) {
+      deletedSessions.push(sessionId);
+      return { ok: true, status: 200, data: { ok: true } };
     },
     async listWorktrees() {
       return { ok: true, status: 200, data: { isGitRepo: true, worktrees: [] } };
@@ -243,12 +251,28 @@ try {
 
   const snapshots = [];
   const openedSessions = [];
+  let mockSchedules = [
+    { id: "sch-later", name: "晚间汇总", kind: "cron", cron: "0 20 * * *", prompt: "p", enabled: true, running: false, timeoutMs: 60000, missedPolicy: "skip", nextRunAt: Date.now() + 7200_000 },
+    { id: "sch-soon", name: "午间巡检", kind: "once", cron: "", prompt: "p", enabled: true, running: false, timeoutMs: 60000, missedPolicy: "run-once", nextRunAt: Date.now() + 60_000 },
+  ];
+  const ranSchedules = [];
   const controller = new TaskPanelController({
     service: {
       taskStore,
       inboxStore,
       workerMonitor: monitor,
-      scheduler: { activeRunCount: () => 0 },
+      scheduler: { activeRunCount: () => mockSchedules.filter((s) => s.running).length },
+      listSchedules: () => mockSchedules,
+      runScheduleNow: (id) => {
+        ranSchedules.push(id);
+        return { ok: true, message: `已触发 ${id}` };
+      },
+      upsertSchedule: (input) => {
+        mockSchedules = mockSchedules.map((s) =>
+          s.id === input.id ? { ...s, enabled: input.enabled ?? s.enabled } : s,
+        );
+        return { ok: true, message: "ok" };
+      },
       isEffectivelyEnabled: () => enabled,
       onTaskStateChanged: (cb) => {
         stateListeners.add(cb);
@@ -754,17 +778,111 @@ try {
       !inboxStore.findByDedupeKey("task:prune-t-gone:review"),
   );
 
-  // clearDone() 仅清空已完成，不动待处理与活跃任务
-  const activeInboxBefore = inboxStore.listActive().length;
+  // clearDone() 仅清空已完成，不动活跃任务与活跃 waiting_input 告警
   taskStore.upsertTask(makeTask("clear-active-1", "running"));
+  const activeWaitAlert = inboxStore.upsertByDedupeKey({
+    dedupeKey: "task:clear-active-1:alert",
+    kind: "task_attention",
+    severity: "warning",
+    title: "等待确认",
+    summary: "wait",
+    taskId: "clear-active-1",
+  });
   const clearRes = controller.clearDone();
   check(
-    "controller.clearDone() 清空已完成并保留待处理收件箱与活跃任务",
+    "controller.clearDone() 清空已完成并保留活跃任务与活跃等待确认告警",
     clearRes.ok &&
-      selectDonePanelRecords(clearRes.snapshot).doneCount === 0 &&
-      clearRes.snapshot.inbox.length === activeInboxBefore &&
-      Boolean(taskStore.getTask("clear-active-1")),
-    JSON.stringify({ clearRes, activeInboxBefore }),
+      buildTaskPanelView(clearRes.snapshot).doneCount === 0 &&
+      Boolean(taskStore.getTask("clear-active-1")) &&
+      Boolean(inboxStore.get(activeWaitAlert.id)),
+    JSON.stringify({ clearRes, activeWaitAlert }),
+  );
+
+  /* ---- 6. buildTaskPanelView 3 Tab 模型、自动已读、deleteDone 与定时控制 ---- */
+  const viewSnap = buildTaskPanelView({
+    schedules: [
+      { id: "s2", name: "晚间", cron: "0 20 * * *", prompt: "p", enabled: true, running: false, timeoutMs: 1000, missedPolicy: "skip", nextRunAt: 200 },
+      { id: "s1", name: "午间", kind: "once", cron: "", prompt: "p", enabled: true, running: false, timeoutMs: 1000, missedPolicy: "run-once", nextRunAt: 100 },
+      { id: "s-off", name: "已停用", cron: "0 9 * * *", prompt: "p", enabled: false, running: false, timeoutMs: 1000, missedPolicy: "skip" },
+      { id: "s-run", name: "运行中定时", cron: "0 9 * * *", prompt: "p", enabled: true, running: true, timeoutMs: 1000, missedPolicy: "skip", lastRunAt: 50 },
+    ],
+    runningSchedules: 1,
+    activeJobs: [
+      { id: "j-run", title: "进行中编排", brief: "", source: "manual", originSessionId: "o-run", status: "running", steps: [{ id: "st1", title: "第一步", status: "done" }, { id: "st2", title: "第二步", status: "running" }], createdAt: 1, updatedAt: 10 },
+      { id: "j-att", title: "卡住编排", brief: "", source: "manual", originSessionId: "o-att", status: "needs_attention", steps: [], createdAt: 1, updatedAt: 5 },
+      { id: "j-rev", title: "待验收多步", brief: "", source: "manual", originSessionId: "o-rev", status: "ready_for_review", steps: [{ id: "rs1", title: "子步1", status: "done", workerTaskId: "t-child-rev" }], createdAt: 1, updatedAt: 30 },
+    ],
+    activeTasks: [
+      { ...makeTask("t-wait", "waiting_input"), updatedAt: 2 },
+      { ...makeTask("t-rev-solo", "ready_for_review"), lastSummary: "# 大段 Markdown", updatedAt: 25 },
+      { ...makeTask("t-child-rev", "completed", "j-rev"), updatedAt: 29 },
+    ],
+    finishedJobs: [],
+    finishedTasks: [
+      { ...makeTask("t-fail", "failed"), lastSummary: "连接超时", updatedAt: 20 },
+    ],
+    inbox: [
+      { id: "i-wait", dedupeKey: "k-w", kind: "task_attention", severity: "warning", title: "需确认", summary: "请审批 rm -rf", taskId: "t-wait", unread: true, archived: false, createdAt: 1, updatedAt: 2 },
+      { id: "i-rep", dedupeKey: "k-r", kind: "schedule_report", severity: "info", title: "定时报告：早报", summary: "# 早报详情", sessionId: "s-rep", unread: true, archived: false, createdAt: 1, updatedAt: 40 },
+    ],
+    archivedInbox: [],
+  });
+  check(
+    "buildTaskPanelView 准确构建 3 Tab：待开始升序、进行中需确认置顶、已完成去重极简无普通摘要",
+    viewSnap.pendingSchedules.map((s) => s.id).join(",") === "s1,s2" &&
+      viewSnap.attentionCount === 2 &&
+      viewSnap.runningItems[0].needsAttention &&
+      viewSnap.runningItems[1].needsAttention &&
+      viewSnap.runningItems.some((i) => i.kind === "schedule" && i.scheduleId === "s-run") &&
+      !viewSnap.runningItems.some((i) => i.key === "job:j-rev" || i.key === "task:t-rev-solo") &&
+      viewSnap.doneItems.map((i) => i.key).join(",") === "inbox:i-rep,job:j-rev,task:t-rev-solo,task:t-fail" &&
+      viewSnap.doneItems[0].title === "早报" &&
+      viewSnap.doneItems[0].errorText === undefined &&
+      viewSnap.doneItems[1].steps?.length === 1 &&
+      viewSnap.doneItems[2].errorText === undefined &&
+      viewSnap.doneItems[3].errorText === "连接超时" &&
+      viewSnap.badgeCount === 3 &&
+      viewSnap.badgeSeverity === "warning",
+    JSON.stringify({
+      pending: viewSnap.pendingSchedules.map((s) => s.id),
+      running: viewSnap.runningItems.map((i) => ({ key: i.key, att: i.needsAttention })),
+      done: viewSnap.doneItems.map((i) => ({ key: i.key, title: i.title, err: i.errorText, steps: i.steps?.length })),
+      badge: { count: viewSnap.badgeCount, sev: viewSnap.badgeSeverity },
+    }),
+  );
+
+  // openSession 自动消解完成/报告未读，不消解 waiting_input 告警
+  const repAutoItem = inboxStore.upsertByDedupeKey({
+    dedupeKey: "sched:auto:1",
+    kind: "schedule_report",
+    severity: "info",
+    title: "定时报告：自动已读",
+    summary: "ok",
+    sessionId: "sess-auto-read",
+  });
+  controller.openSession({ sessionId: "sess-auto-read", itemId: repAutoItem.id });
+  controller.openSession({ sessionId: "sess-clear-active-1", taskId: "clear-active-1" });
+  check(
+    "openSession 打开报告自动已读，但不提前消解 waiting_input 告警未读",
+    inboxStore.get(repAutoItem.id)?.unread === false &&
+      inboxStore.get(activeWaitAlert.id)?.unread === true,
+  );
+
+  // deleteDone + runScheduleNow + setScheduleEnabled
+  deletedSessions.length = 0;
+  const delDoneRes = await controller.deleteDone({ itemId: repAutoItem.id, deleteSessions: true });
+  const runSchedRes = controller.runScheduleNow("sch-soon");
+  const pauseSchedRes = controller.setScheduleEnabled("sch-soon", false);
+  check(
+    "controller.deleteDone / runScheduleNow / setScheduleEnabled 正常生效",
+    delDoneRes.ok &&
+      deletedSessions.includes("sess-auto-read") &&
+      !inboxStore.get(repAutoItem.id) &&
+      runSchedRes.ok &&
+      ranSchedules.includes("sch-soon") &&
+      pauseSchedRes.ok &&
+      !pauseSchedRes.snapshot.schedules.find((s) => s.id === "sch-soon")?.enabled,
+    JSON.stringify({ delDoneRes, runSchedRes, pauseSchedRes }),
   );
 
   // AssistantService.sidebarScopeForSession：工作台目录下的执行任务统一命名为「工作台」

@@ -551,7 +551,7 @@ const FEATURES = [
       {
         dir: ".next/server/app/api/sessions/[id]",
         pattern: /^route\.js$/,
-        needles: ["leafId", "deferThinking", "deferMedia"],
+        needles: ["leafId", "deferThinking", "deferMedia", "DELETE"],
       },
       {
         dir: ".next/server/app/api/project-trust",

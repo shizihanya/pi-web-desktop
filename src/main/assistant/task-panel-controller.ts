@@ -9,11 +9,14 @@
  */
 
 import type {
+  AssistantScheduleListItem,
+  AssistantScheduleUpsertInput,
   AssistantInboxItem,
   AssistantInboxSeverity,
   AssistantTaskAbortInput,
   AssistantTaskAcceptInput,
   AssistantTaskActionResult,
+  AssistantTaskDeleteInput,
   AssistantTaskJob,
   AssistantTaskOpenSessionInput,
   AssistantTaskPanelSnapshot,
@@ -47,9 +50,23 @@ export interface TaskPanelService {
       removedTasks: number;
       removedInbox: number;
     };
+    deleteDoneRecord?(input: AssistantTaskDeleteInput): Promise<{
+      ok: boolean;
+      deletedSessionIds: string[];
+      failedSessionIds: string[];
+      message?: string;
+      error?: string;
+    }>;
   };
   readonly scheduler: {
     activeRunCount(): number;
+  };
+  listSchedules?(): AssistantScheduleListItem[];
+  runScheduleNow?(id: string): { ok: boolean; message?: string; error?: string };
+  upsertSchedule?(input: AssistantScheduleUpsertInput): {
+    ok: boolean;
+    message?: string;
+    error?: string;
   };
   isEffectivelyEnabled(): boolean;
   onTaskStateChanged(cb: () => void): () => void;
@@ -71,6 +88,7 @@ interface CachedTaskPanelData {
   activeTasks: ManagedWorkerTask[];
   finishedJobs: AssistantTaskJob[];
   finishedTasks: ManagedWorkerTask[];
+  schedules: AssistantScheduleListItem[];
   runningSchedules: number;
   hasRunning: boolean;
   unreadCount: number;
@@ -152,9 +170,14 @@ export class TaskPanelController {
       .filter((task) => isTerminalWorkerStatus(task.status))
       .sort((a, b) => b.updatedAt - a.updatedAt);
 
+    const schedules =
+      enabled && typeof this.options.service.listSchedules === "function"
+        ? this.options.service.listSchedules()
+        : [];
     const runningSchedules = enabled ? this.options.service.scheduler.activeRunCount() : 0;
     const hasRunning =
       runningSchedules > 0 ||
+      schedules.some((s) => s.running) ||
       activeJobs.some((job) => job.status === "running") ||
       activeTasks.some((task) => task.status === "running" || task.status === "waiting_input");
 
@@ -166,6 +189,7 @@ export class TaskPanelController {
       activeTasks,
       finishedJobs,
       finishedTasks,
+      schedules,
       runningSchedules,
       hasRunning,
       unreadCount: unreadItems.length,
@@ -206,11 +230,14 @@ export class TaskPanelController {
     const now = Date.now();
     if (!force && now - this.lastPruneAt < 2_000) return;
     const snap = this.snapshot();
-    if (
-      snap.finishedJobs.length === 0 &&
-      snap.finishedTasks.length === 0 &&
-      snap.archivedInbox.length === 0
-    ) {
+    const hasDoneCandidate =
+      snap.finishedJobs.length > 0 ||
+      snap.finishedTasks.length > 0 ||
+      snap.archivedInbox.length > 0 ||
+      snap.activeJobs.some((j) => j.status === "ready_for_review") ||
+      snap.activeTasks.some((t) => t.status === "ready_for_review") ||
+      snap.inbox.some((i) => i.kind === "task_completed" || i.kind === "schedule_report");
+    if (!hasDoneCandidate) {
       return;
     }
     this.lastPruneAt = now;
@@ -340,6 +367,72 @@ export class TaskPanelController {
     };
   }
 
+  async deleteDone(input: AssistantTaskDeleteInput): Promise<AssistantTaskActionResult> {
+    const deleteFn = this.options.service.workerMonitor.deleteDoneRecord;
+    if (typeof deleteFn !== "function") {
+      return { ok: false, error: "当前版本不支持删除单条任务记录" };
+    }
+    const res = await deleteFn.call(this.options.service.workerMonitor, {
+      jobId: input?.jobId,
+      taskId: input?.taskId,
+      itemId: input?.itemId,
+      deleteSessions: input?.deleteSessions !== false,
+    });
+    this.invalidateCache();
+    const snapshot = this.broadcastNow();
+    return {
+      ok: res.ok,
+      message: res.message,
+      error: res.error,
+      snapshot,
+    };
+  }
+
+  runScheduleNow(scheduleId: string): AssistantTaskActionResult {
+    const id = String(scheduleId ?? "").trim();
+    if (!id) return { ok: false, error: "缺少定时任务 ID" };
+    const runFn = this.options.service.runScheduleNow;
+    if (typeof runFn !== "function") {
+      return { ok: false, error: "当前版本不支持立即运行定时任务" };
+    }
+    const res = runFn.call(this.options.service, id);
+    this.invalidateCache();
+    const snapshot = this.broadcastNow();
+    return {
+      ok: res.ok,
+      message: res.message,
+      error: res.error,
+      snapshot,
+    };
+  }
+
+  setScheduleEnabled(scheduleId: string, enabled: boolean): AssistantTaskActionResult {
+    const id = String(scheduleId ?? "").trim();
+    if (!id) return { ok: false, error: "缺少定时任务 ID" };
+    const upsertFn = this.options.service.upsertSchedule;
+    const listFn = this.options.service.listSchedules;
+    if (typeof upsertFn !== "function" || typeof listFn !== "function") {
+      return { ok: false, error: "当前版本不支持切换定时任务状态" };
+    }
+    const existing = listFn.call(this.options.service).find((s) => s.id === id);
+    if (!existing) {
+      return { ok: false, error: `未找到定时任务：${id}` };
+    }
+    const res = upsertFn.call(this.options.service, {
+      id: existing.id,
+      name: existing.name,
+      enabled: Boolean(enabled),
+    });
+    this.invalidateCache();
+    const snapshot = this.broadcastNow();
+    return {
+      ok: res.ok,
+      message: res.ok ? (enabled ? "已启用定时任务" : "已停用定时任务") : res.error,
+      error: res.error,
+      snapshot,
+    };
+  }
+
   openSession(input: AssistantTaskOpenSessionInput): AssistantTaskActionResult {
     const sessionId = String(input?.sessionId ?? "").trim();
     if (!sessionId) return { ok: false, error: "缺少会话 ID" };
@@ -348,6 +441,31 @@ export class TaskPanelController {
       this.options.rightDock.collapseTasksIfNarrowForSplit(this.options.getWindowWidth());
     }
     const opened = this.options.onOpenSession({ sessionId, splitRight });
+    if (opened !== false) {
+      // 点击打开对话后自动将关联的完成/报告/错误条目消掉未读（不影响活跃 waiting_input 告警）
+      const activeInbox = this.options.service.inboxStore.listActive();
+      const targetItemId = input?.itemId?.trim() || "";
+      const targetJobId = input?.jobId?.trim() || "";
+      const targetTaskId = input?.taskId?.trim() || "";
+      let clearedAny = false;
+      for (const item of activeInbox) {
+        if (!item.unread) continue;
+        if (item.kind === "task_attention" && item.severity !== "error") continue;
+        const matched =
+          (targetItemId && item.id === targetItemId) ||
+          (targetJobId && item.jobId === targetJobId) ||
+          (targetTaskId && item.taskId === targetTaskId) ||
+          item.sessionId === sessionId ||
+          item.workerSessionId === sessionId;
+        if (matched) {
+          this.options.service.inboxStore.markRead(item.id, false);
+          clearedAny = true;
+        }
+      }
+      if (clearedAny) {
+        this.invalidateCache();
+      }
+    }
     const snapshot = this.broadcastNow();
     if (opened === false) {
       return { ok: false, error: "当前窗口尚未就绪，无法打开会话", snapshot };

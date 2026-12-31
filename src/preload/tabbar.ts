@@ -3,6 +3,7 @@ import type {
   AssistantTaskAbortInput,
   AssistantTaskAcceptInput,
   AssistantTaskActionResult,
+  AssistantTaskDeleteInput,
   AssistantTaskOpenSessionInput,
   AssistantTaskPanelApi,
   AssistantTaskPanelSnapshot,
@@ -186,6 +187,9 @@ const TASK_CH = {
   accept: "assistant-tasks:accept",
   abort: "assistant-tasks:abort",
   clearDone: "assistant-tasks:clear-done",
+  deleteDone: "assistant-tasks:delete-done",
+  runScheduleNow: "assistant-tasks:run-schedule-now",
+  setScheduleEnabled: "assistant-tasks:set-schedule-enabled",
   openSession: "assistant-tasks:open-session",
   changedEvent: "assistant-tasks:changed",
 } as const;
@@ -210,6 +214,16 @@ const assistantTaskApi: AssistantTaskPanelApi = {
     ipcRenderer.invoke(TASK_CH.abort, input) as Promise<AssistantTaskActionResult>,
   clearDone: () =>
     ipcRenderer.invoke(TASK_CH.clearDone) as Promise<AssistantTaskActionResult>,
+  deleteDone: (input: AssistantTaskDeleteInput) =>
+    ipcRenderer.invoke(TASK_CH.deleteDone, input) as Promise<AssistantTaskActionResult>,
+  runScheduleNow: (scheduleId: string) =>
+    ipcRenderer.invoke(TASK_CH.runScheduleNow, scheduleId) as Promise<AssistantTaskActionResult>,
+  setScheduleEnabled: (scheduleId: string, enabled: boolean) =>
+    ipcRenderer.invoke(
+      TASK_CH.setScheduleEnabled,
+      scheduleId,
+      enabled,
+    ) as Promise<AssistantTaskActionResult>,
   openSession: (input: AssistantTaskOpenSessionInput) =>
     ipcRenderer.invoke(TASK_CH.openSession, input) as Promise<AssistantTaskActionResult>,
   onChange: (cb) => {
