@@ -282,6 +282,11 @@ export class WorkerMonitor {
 
   private polling = false;
   private disposed = false;
+  private pruningHistoryPromise: Promise<{
+    removedJobs: number;
+    removedTasks: number;
+    removedInbox: number;
+  }> | null = null;
 
   constructor(options: WorkerMonitorOptions) {
     this.options = options;
@@ -2502,5 +2507,206 @@ export class WorkerMonitor {
       this.start();
     }
     return result;
+  }
+
+  /* --------------------- 11. 同步清理已删除会话历史 & 清空已完成 --------------------- */
+
+  async pruneDeletedHistorySessions(): Promise<{
+    removedJobs: number;
+    removedTasks: number;
+    removedInbox: number;
+  }> {
+    if (this.pruningHistoryPromise) return this.pruningHistoryPromise;
+    const run = this.pruneDeletedHistorySessionsInner().finally(() => {
+      this.pruningHistoryPromise = null;
+    });
+    this.pruningHistoryPromise = run;
+    return run;
+  }
+
+  private async pruneDeletedHistorySessionsInner(): Promise<{
+    removedJobs: number;
+    removedTasks: number;
+    removedInbox: number;
+  }> {
+    const empty = { removedJobs: 0, removedTasks: 0, removedInbox: 0 };
+    if (
+      this.disposed ||
+      (typeof this.options.client.isAuthCircuitOpen === "function" &&
+        this.options.client.isAuthCircuitOpen()) ||
+      typeof this.options.client.listSessions !== "function"
+    ) {
+      return empty;
+    }
+
+    const preTasks = this.options.taskStore.load();
+    const preInbox = this.options.inboxStore.load();
+    const hasHistory =
+      preTasks.jobs.some((j) => isTerminalJobStatus(j.status)) ||
+      preTasks.tasks.some((t) => isTerminalWorkerStatus(t.status)) ||
+      preInbox.some((i) => i.archived);
+    if (!hasHistory) return empty;
+
+    const res = await this.options.client.listSessions({ summary: true });
+    if (
+      !res.ok ||
+      !res.data ||
+      typeof res.data !== "object" ||
+      Array.isArray(res.data) ||
+      !Array.isArray((res.data as { sessions?: unknown }).sessions)
+    ) {
+      return empty;
+    }
+
+    const existingIds = new Set<string>();
+    for (const row of (res.data as { sessions: unknown[] }).sessions) {
+      if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+      const id = (row as { id?: unknown }).id;
+      if (typeof id === "string" && id.trim()) {
+        existingIds.add(id.trim());
+      }
+    }
+
+    const isValidSid = (sid: string | undefined): sid is string =>
+      typeof sid === "string" && Boolean(sid.trim()) && sid.trim() !== "default";
+
+    const freshData = this.options.taskStore.load();
+    const freshInbox = this.options.inboxStore.load();
+
+    const activeJobIds = new Set(
+      freshData.jobs.filter((j) => !isTerminalJobStatus(j.status)).map((j) => j.id),
+    );
+    const activeTaskIds = new Set(
+      freshData.tasks.filter((t) => !isTerminalWorkerStatus(t.status)).map((t) => t.id),
+    );
+
+    const tasksByJob = new Map<string, ManagedWorkerTask[]>();
+    for (const task of freshData.tasks) {
+      if (!task.jobId) continue;
+      const bucket = tasksByJob.get(task.jobId) ?? [];
+      bucket.push(task);
+      tasksByJob.set(task.jobId, bucket);
+    }
+
+    const removedJobIds = new Set<string>();
+    const keptJobs: AssistantTaskJob[] = [];
+    for (const job of freshData.jobs) {
+      if (!isTerminalJobStatus(job.status)) {
+        keptJobs.push(job);
+        continue;
+      }
+      const relatedSids = new Set<string>();
+      if (isValidSid(job.originSessionId)) relatedSids.add(job.originSessionId.trim());
+      for (const child of tasksByJob.get(job.id) ?? []) {
+        if (isValidSid(child.sessionId)) relatedSids.add(child.sessionId.trim());
+      }
+      if (relatedSids.size > 0 && [...relatedSids].every((sid) => !existingIds.has(sid))) {
+        removedJobIds.add(job.id);
+      } else {
+        keptJobs.push(job);
+      }
+    }
+
+    const removedTaskIds = new Set<string>();
+    const keptTasks: ManagedWorkerTask[] = [];
+    for (const task of freshData.tasks) {
+      if (!isTerminalWorkerStatus(task.status)) {
+        keptTasks.push(task);
+        continue;
+      }
+      if (task.jobId && removedJobIds.has(task.jobId)) {
+        removedTaskIds.add(task.id);
+        continue;
+      }
+      if (
+        !(task.jobId && activeJobIds.has(task.jobId)) &&
+        isValidSid(task.sessionId) &&
+        !existingIds.has(task.sessionId.trim())
+      ) {
+        removedTaskIds.add(task.id);
+        continue;
+      }
+      keptTasks.push(task);
+    }
+
+    if (removedJobIds.size > 0 || removedTaskIds.size > 0) {
+      this.options.taskStore.save({ jobs: keptJobs, tasks: keptTasks });
+    }
+
+    const keptInbox: typeof freshInbox = [];
+    let removedInbox = 0;
+    for (const item of freshInbox) {
+      if (!item.archived) {
+        keptInbox.push(item);
+        continue;
+      }
+      if (
+        (item.jobId && removedJobIds.has(item.jobId)) ||
+        (item.taskId && removedTaskIds.has(item.taskId))
+      ) {
+        removedInbox += 1;
+        continue;
+      }
+      if (
+        !(item.jobId && activeJobIds.has(item.jobId)) &&
+        !(item.taskId && activeTaskIds.has(item.taskId))
+      ) {
+        const relatedSids = new Set<string>();
+        if (isValidSid(item.sessionId)) relatedSids.add(item.sessionId.trim());
+        if (isValidSid(item.workerSessionId)) relatedSids.add(item.workerSessionId.trim());
+        if (relatedSids.size > 0 && [...relatedSids].every((sid) => !existingIds.has(sid))) {
+          removedInbox += 1;
+          continue;
+        }
+      }
+      keptInbox.push(item);
+    }
+
+    if (removedInbox > 0) {
+      this.options.inboxStore.save(keptInbox);
+    }
+
+    const removedJobs = removedJobIds.size;
+    const removedTasks = removedTaskIds.size;
+    if (removedJobs > 0 || removedTasks > 0 || removedInbox > 0) {
+      this.options.onStateChanged?.();
+      this.options.onLog?.(
+        `[assistant] 已自动清理已删除会话对应的历史记录：jobs=${removedJobs} tasks=${removedTasks} inbox=${removedInbox}`,
+      );
+    }
+    return { removedJobs, removedTasks, removedInbox };
+  }
+
+  clearFinishedHistory(): {
+    removedJobs: number;
+    removedTasks: number;
+    removedInbox: number;
+  } {
+    const data = this.options.taskStore.load();
+    const inbox = this.options.inboxStore.load();
+
+    const activeJobIds = new Set(
+      data.jobs.filter((j) => !isTerminalJobStatus(j.status)).map((j) => j.id),
+    );
+    const keptJobs = data.jobs.filter((j) => !isTerminalJobStatus(j.status));
+    const keptTasks = data.tasks.filter(
+      (t) => !isTerminalWorkerStatus(t.status) || Boolean(t.jobId && activeJobIds.has(t.jobId)),
+    );
+    const keptInbox = inbox.filter((i) => !i.archived);
+
+    const removedJobs = data.jobs.length - keptJobs.length;
+    const removedTasks = data.tasks.length - keptTasks.length;
+    const removedInbox = inbox.length - keptInbox.length;
+
+    if (removedJobs > 0 || removedTasks > 0) {
+      this.options.taskStore.save({ jobs: keptJobs, tasks: keptTasks });
+    }
+    if (removedInbox > 0) {
+      this.options.inboxStore.save(keptInbox);
+    }
+    if (removedJobs > 0 || removedTasks > 0 || removedInbox > 0) {
+      this.options.onStateChanged?.();
+    }
+    return { removedJobs, removedTasks, removedInbox };
   }
 }

@@ -21,7 +21,11 @@ import type {
   ThemeSnapshot,
 } from "../../shared/types";
 import { DRAFT_MAX_WIDTH, sessionKeyFromPath, type DraftContext } from "./draft-model";
-import { WORKBENCH_DISPLAY_NAME } from "../assistant/types";
+import {
+  WORKBENCH_DISPLAY_NAME,
+  normalizeDirKey,
+  resolveRealOrLexicalPath,
+} from "../assistant/types";
 import type { CompatVerdict } from "./compat";
 import { TAB_IPC, type DropPreview } from "../../shared/types";
 import {
@@ -517,9 +521,21 @@ export class TabManager {
       (tab) => tab.sessionId === sessionId || sessionKeyFromPath(tab.path) === `session:${sessionId}`,
     );
     const scope = existing ? undefined : this.options.resolveSessionScope?.(sessionId) ?? undefined;
+    if (!existing && !options.splitRight && this.isAssistantWorkspaceScope(scope)) {
+      const assistantTab = this.tabs.find((tab) => isAssistantTab(tab));
+      if (assistantTab && !assistantTab.view.webContents.isDestroyed()) {
+        this.navigateTabToPath(assistantTab, targetPath);
+        return assistantTab.id;
+      }
+    }
+    const folderTitle = scope?.mode === "folder" ? scope.folderName : undefined;
     const tabId = existing
       ? existing.id
-      : this.createTab(targetPath, { activate: true, ...(scope ? { sidebarScope: scope } : {}) });
+      : this.createTab(targetPath, {
+          activate: true,
+          ...(scope ? { sidebarScope: scope } : {}),
+          ...(folderTitle ? { title: folderTitle } : {}),
+        });
     if (!tabId) return null;
     if (options.splitRight) {
       const assistant = this.tabs.find((tab) => isAssistantTab(tab));
@@ -534,6 +550,30 @@ export class TabManager {
     }
     this.activate(tabId);
     return tabId;
+  }
+
+  private isAssistantWorkspaceScope(scope?: SidebarScope): boolean {
+    if (!this.assistantConfig.enabled || !this.assistantConfig.workspaceDir) return false;
+    if (scope?.mode !== "folder") return false;
+    return (
+      normalizeDirKey(resolveRealOrLexicalPath(scope.folderRoot)) ===
+      normalizeDirKey(resolveRealOrLexicalPath(this.assistantConfig.workspaceDir))
+    );
+  }
+
+  private navigateTabToPath(tab: Tab, targetPath: string): void {
+    const url = this.toAbsolute(targetPath);
+    if (!url || tab.view.webContents.isDestroyed()) {
+      this.activate(tab.id);
+      return;
+    }
+    const rel = this.toRelative(url);
+    if (tab.path !== rel) {
+      tab.path = rel;
+      tab.loading = true;
+      void tab.view.webContents.loadURL(url);
+    }
+    this.activate(tab.id);
   }
 
   private assistantLockedScope(): SidebarScope {
@@ -1470,7 +1510,19 @@ export class TabManager {
       return;
     }
     const scope = sessionId ? this.options.resolveSessionScope?.(sessionId) ?? undefined : undefined;
-    this.createTab(targetPath, { activate: true, ...(scope ? { sidebarScope: scope } : {}) });
+    if (this.isAssistantWorkspaceScope(scope)) {
+      const assistantTab = this.tabs.find((tab) => isAssistantTab(tab));
+      if (assistantTab && !assistantTab.view.webContents.isDestroyed()) {
+        this.navigateTabToPath(assistantTab, targetPath);
+        return;
+      }
+    }
+    const folderTitle = scope?.mode === "folder" ? scope.folderName : undefined;
+    this.createTab(targetPath, {
+      activate: true,
+      ...(scope ? { sidebarScope: scope } : {}),
+      ...(folderTitle ? { title: folderTitle } : {}),
+    });
   }
 
   activateIndex(position: number): void {

@@ -32,7 +32,13 @@ import {
   AssistantTaskStore,
 } from "../src/main/assistant/stores.ts";
 import { WorkerMonitor } from "../src/main/assistant/worker-monitor.ts";
-import { DEFAULT_ASSISTANT_SETTINGS } from "../src/main/assistant/types.ts";
+import { AssistantService } from "../src/main/assistant/assistant-service.ts";
+import {
+  DEFAULT_ASSISTANT_SETTINGS,
+  WORKBENCH_DISPLAY_NAME,
+  assistantWorkspaceDir,
+} from "../src/main/assistant/types.ts";
+import { selectDonePanelRecords } from "../src/shared/task-panel-model.ts";
 
 let passed = 0;
 function check(name, cond, detail = "") {
@@ -176,8 +182,24 @@ try {
   const abortedSessions = [];
   const archivedSessions = [];
   const dirtyPaths = new Set([join(tempRoot, "wt-dirty")]);
+  let existingSessionIds = [
+    "sess-keep",
+    "sess-clean",
+    "sess-dirty",
+    "sess-orch-cd",
+    "sess-ab-1",
+    "sess-orch-ab",
+  ];
 
   const fakeClient = {
+    isAuthCircuitOpen: () => false,
+    async listSessions() {
+      return {
+        ok: true,
+        status: 200,
+        data: { sessions: existingSessionIds.map((id) => ({ id })) },
+      };
+    },
     async listWorktrees() {
       return { ok: true, status: 200, data: { isGitRepo: true, worktrees: [] } };
     },
@@ -495,6 +517,288 @@ try {
       !panelDock.isOpen("tasks") &&
       panelReserved.at(-1) === 0,
   );
+
+  /* ---- 4. selectDonePanelRecords 去重、兼容旧告警残留与计数口径 ---- */
+  const makeTask = (id, status, jobId) => ({
+    id,
+    title: `任务 ${id}`,
+    goal: "goal",
+    sessionId: `sess-${id}`,
+    cwd: tempRoot,
+    projectRoot: tempRoot,
+    isGitRepo: false,
+    ...(jobId ? { jobId } : {}),
+    awaitCallback: false,
+    sendCount: 0,
+    status,
+    adoptedFromManual: false,
+    createdAt: now,
+    updatedAt: now,
+  });
+  const makeJob = (id, status) => ({
+    id,
+    title: `任务单 ${id}`,
+    brief: "",
+    source: "manual",
+    originSessionId: `orch-${id}`,
+    status,
+    steps: [],
+    createdAt: now,
+    updatedAt: now,
+  });
+  const makeArchivedInbox = (id, overrides = {}) => ({
+    id,
+    dedupeKey: `k-${id}`,
+    kind: "task_completed",
+    severity: "info",
+    title: `卡片 ${id}`,
+    summary: "summary",
+    unread: false,
+    archived: true,
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  });
+
+  // 用例 1：图 1 场景（2 个已验收独立任务 + 2 条已归档验收卡 + 1 条旧数据残留的 warning 告警）
+  const case1 = selectDonePanelRecords({
+    archivedInbox: [
+      makeArchivedInbox("c1-r1", { taskId: "c1-t1" }),
+      makeArchivedInbox("c1-r2", { taskId: "c1-t2" }),
+      makeArchivedInbox("c1-alert-stale", {
+        kind: "task_attention",
+        severity: "warning",
+        taskId: "c1-t1",
+      }),
+    ],
+    activeJobs: [],
+    activeTasks: [],
+    finishedJobs: [],
+    finishedTasks: [makeTask("c1-t1", "completed"), makeTask("c1-t2", "completed")],
+  });
+  check(
+    "selectDonePanelRecords 用例 1：图 1 场景去重合并后 doneCount === 2",
+    case1.doneCount === 2 &&
+      case1.archivedInbox.length === 0 &&
+      case1.standaloneFinishedTasks.length === 2,
+    JSON.stringify(case1),
+  );
+
+  // 用例 2：未验收（ready_for_review）但被手动 dismiss 的卡片 → 保留并可 restore
+  const reviewDismissItem = inboxStore.upsertByDedupeKey({
+    dedupeKey: "task:c2-t1:review",
+    kind: "task_completed",
+    severity: "info",
+    title: "待验收但已消掉",
+    summary: "ok",
+    taskId: "c2-t1",
+  });
+  controller.dismiss(reviewDismissItem.id);
+  const case2 = selectDonePanelRecords({
+    archivedInbox: inboxStore.listArchived().filter((i) => i.id === reviewDismissItem.id),
+    activeJobs: [],
+    activeTasks: [makeTask("c2-t1", "ready_for_review")],
+    finishedJobs: [],
+    finishedTasks: [],
+  });
+  const restoreOk = controller.restore(reviewDismissItem.id).ok;
+  check(
+    "selectDonePanelRecords 用例 2：未验收但手动 dismiss 的卡片保留且可 restore",
+    case2.archivedInbox.some((i) => i.id === reviewDismissItem.id) &&
+      case2.doneCount === 1 &&
+      restoreOk &&
+      inboxStore.listActive().some((i) => i.id === reviewDismissItem.id),
+    JSON.stringify({ case2, restoreOk }),
+  );
+
+  // 用例 3：纯定时巡检报告 schedule_report → 保留
+  const case3 = selectDonePanelRecords({
+    archivedInbox: [
+      makeArchivedInbox("c3-sched", {
+        kind: "schedule_report",
+        severity: "info",
+        scheduleId: "sched-daily",
+      }),
+    ],
+    activeJobs: [],
+    activeTasks: [],
+    finishedJobs: [],
+    finishedTasks: [],
+  });
+  check(
+    "selectDonePanelRecords 用例 3：纯定时巡检报告归档卡片保留",
+    case3.archivedInbox.length === 1 && case3.doneCount === 1,
+    JSON.stringify(case3),
+  );
+
+  // 用例 4：多步 Job（completed）及其子 Task（completed）与关联归档卡片 → 合并为 1 条任务单
+  const case4 = selectDonePanelRecords({
+    archivedInbox: [
+      makeArchivedInbox("c4-job-rev", { jobId: "c4-job", taskId: "c4-child" }),
+      makeArchivedInbox("c4-child-rev", { taskId: "c4-child" }),
+      makeArchivedInbox("c4-job-warn", {
+        kind: "task_attention",
+        severity: "warning",
+        jobId: "c4-job",
+      }),
+    ],
+    activeJobs: [],
+    activeTasks: [],
+    finishedJobs: [makeJob("c4-job", "completed")],
+    finishedTasks: [makeTask("c4-child", "completed", "c4-job")],
+  });
+  check(
+    "selectDonePanelRecords 用例 4：多步 Job 与子 Task 及关联卡片合并为 1 条",
+    case4.doneCount === 1 &&
+      case4.archivedInbox.length === 0 &&
+      case4.finishedJobs.length === 1 &&
+      case4.standaloneFinishedTasks.length === 0,
+    JSON.stringify(case4),
+  );
+
+  // 用例 5：failed / cancelled 终态任务及其归档 error / warning 告警 → 去重只显示历史任务 1 条
+  const case5Failed = selectDonePanelRecords({
+    archivedInbox: [
+      makeArchivedInbox("c5-err", {
+        kind: "task_attention",
+        severity: "error",
+        taskId: "c5-t-fail",
+      }),
+      makeArchivedInbox("c5-warn", {
+        kind: "task_attention",
+        severity: "warning",
+        taskId: "c5-t-fail",
+      }),
+    ],
+    activeJobs: [],
+    activeTasks: [],
+    finishedJobs: [],
+    finishedTasks: [makeTask("c5-t-fail", "failed")],
+  });
+  const case5Cancelled = selectDonePanelRecords({
+    archivedInbox: [
+      makeArchivedInbox("c5-cancel-err", {
+        kind: "task_attention",
+        severity: "error",
+        taskId: "c5-t-cancel",
+      }),
+      makeArchivedInbox("c5-cancel-warn", {
+        kind: "task_attention",
+        severity: "warning",
+        taskId: "c5-t-cancel",
+      }),
+    ],
+    activeJobs: [],
+    activeTasks: [],
+    finishedJobs: [],
+    finishedTasks: [makeTask("c5-t-cancel", "cancelled")],
+  });
+  check(
+    "selectDonePanelRecords 用例 5：failed / cancelled 任务及其归档 error/warning 告警去重",
+    case5Failed.doneCount === 1 &&
+      case5Failed.archivedInbox.length === 0 &&
+      case5Cancelled.doneCount === 1 &&
+      case5Cancelled.archivedInbox.length === 0,
+    JSON.stringify({ case5Failed, case5Cancelled }),
+  );
+
+  // 用例 6：仍在 waiting_input 时被手动 dismiss 的 warning 告警保留，恢复 running 后自动过滤
+  const case6Alert = makeArchivedInbox("c6-warn", {
+    kind: "task_attention",
+    severity: "warning",
+    taskId: "c6-t1",
+  });
+  const case6Waiting = selectDonePanelRecords({
+    archivedInbox: [case6Alert],
+    activeJobs: [],
+    activeTasks: [makeTask("c6-t1", "waiting_input")],
+    finishedJobs: [],
+    finishedTasks: [],
+  });
+  const case6Running = selectDonePanelRecords({
+    archivedInbox: [case6Alert],
+    activeJobs: [],
+    activeTasks: [makeTask("c6-t1", "running")],
+    finishedJobs: [],
+    finishedTasks: [],
+  });
+  check(
+    "selectDonePanelRecords 用例 6：waiting_input 手动 dismiss 的 warning 告警保留，恢复 running 后过滤",
+    case6Waiting.archivedInbox.length === 1 &&
+      case6Waiting.doneCount === 1 &&
+      case6Running.archivedInbox.length === 0 &&
+      case6Running.doneCount === 0,
+    JSON.stringify({ case6Waiting, case6Running }),
+  );
+
+  /* ---- 5. open() 自动触发已删会话历史清理 & clearDone() 清空已完成 & 工作台 Scope 命名 ---- */
+  enabled = true;
+  controller.syncEnabled();
+  taskStore.upsertTask(makeTask("prune-t-gone", "completed"));
+  inboxStore.upsertByDedupeKey({
+    dedupeKey: "task:prune-t-gone:review",
+    kind: "task_completed",
+    severity: "info",
+    title: "已删对话任务",
+    summary: "s",
+    taskId: "prune-t-gone",
+    sessionId: "sess-prune-t-gone",
+  });
+  inboxStore.setArchived(inboxStore.findByDedupeKey("task:prune-t-gone:review").id, true);
+  // open() 触发非阻塞 pruneDeletedHistorySessions()
+  controller.open();
+  await sleep(80);
+  check(
+    "controller.open() 自动触发已删会话历史清理",
+    !taskStore.getTask("prune-t-gone") &&
+      !inboxStore.findByDedupeKey("task:prune-t-gone:review"),
+  );
+
+  // clearDone() 仅清空已完成，不动待处理与活跃任务
+  const activeInboxBefore = inboxStore.listActive().length;
+  taskStore.upsertTask(makeTask("clear-active-1", "running"));
+  const clearRes = controller.clearDone();
+  check(
+    "controller.clearDone() 清空已完成并保留待处理收件箱与活跃任务",
+    clearRes.ok &&
+      selectDonePanelRecords(clearRes.snapshot).doneCount === 0 &&
+      clearRes.snapshot.inbox.length === activeInboxBefore &&
+      Boolean(taskStore.getTask("clear-active-1")),
+    JSON.stringify({ clearRes, activeInboxBefore }),
+  );
+
+  // AssistantService.sidebarScopeForSession：工作台目录下的执行任务统一命名为「工作台」
+  const scopeDataDir = join(tempRoot, "scope-svc");
+  const wsDir = assistantWorkspaceDir(scopeDataDir);
+  const scopeService = new AssistantService({
+    dataDir: scopeDataDir,
+    client: fakeClient,
+    getSettings: () => ({ ...DEFAULT_ASSISTANT_SETTINGS, enabled: true }),
+    startControlServer: false,
+    startScheduler: false,
+  });
+  scopeService.taskStore.upsertTask({
+    id: "ws-worker-1",
+    title: "调研任务",
+    goal: "g",
+    sessionId: "sess-ws-worker-1",
+    cwd: wsDir,
+    projectRoot: wsDir,
+    isGitRepo: false,
+    awaitCallback: false,
+    sendCount: 0,
+    status: "completed",
+    adoptedFromManual: false,
+    createdAt: now,
+    updatedAt: now,
+  });
+  const wsScope = scopeService.sidebarScopeForSession("sess-ws-worker-1");
+  check(
+    "AssistantService.sidebarScopeForSession 对工作台目录执行任务返回 folderName=工作台",
+    wsScope?.mode === "folder" && wsScope.folderName === WORKBENCH_DISPLAY_NAME,
+    JSON.stringify(wsScope),
+  );
+  scopeService.dispose();
 
   controller.dispose();
   console.log(`PLAN-06 M3 RightDock、TaskPanelController 与收件箱回归检查通过（${passed} 项）`);

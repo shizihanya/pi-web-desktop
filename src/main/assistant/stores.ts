@@ -832,7 +832,7 @@ export class AssistantInboxStore {
   }
 
   /**
-   * 自动消解已恢复或已终态任务的过期阻塞告警（置 archived: true, unread: false）。
+   * 自动消解已恢复或已终态任务的过期阻塞告警（直接移除，不再滞留于已归档列表）。
    */
   resolveTaskAlerts(
     taskIdOrOptions:
@@ -850,8 +850,8 @@ export class AssistantInboxStore {
     if (!taskId && !(jobId && resolveJob)) return 0;
 
     const list = this.load();
-    const now = Date.now();
-    let changed = 0;
+    const next: AssistantInboxItem[] = [];
+    let removed = 0;
     for (const item of list) {
       const matchTaskAlert =
         taskId &&
@@ -863,18 +863,15 @@ export class AssistantInboxStore {
         (item.dedupeKey === `job:${jobId}:attention` ||
           (item.kind === "task_attention" && item.jobId === jobId && !item.taskId));
       if (matchTaskAlert || matchJobAlert) {
-        if (!item.archived || item.unread) {
-          item.archived = true;
-          item.unread = false;
-          item.updatedAt = Math.max(now, item.updatedAt + 1);
-          changed += 1;
-        }
+        removed += 1;
+        continue;
       }
+      next.push(item);
     }
-    if (changed > 0) {
-      this.save(list);
+    if (removed > 0) {
+      this.save(next);
     }
-    return changed;
+    return removed;
   }
 
   markRead(id: string, unread = false): AssistantInboxItem | null {

@@ -49,6 +49,8 @@ try {
   let gitRepos = new Set([join(tempRoot, "git-repo").toLowerCase()]);
   let wtConflictRemaining = 0;
   let wtAlwaysFail = false;
+  let existingSessions = [];
+  let sessionsApiMode = "ok";
   const deletedAgentSessions = new Set();
 
   const sentPrompts = [];
@@ -147,6 +149,15 @@ try {
           return Response.json({ success: true });
         }
         return Response.json({ success: true });
+      }
+      if (method === "GET" && u.pathname === "/api/sessions") {
+        if (sessionsApiMode === "error") {
+          return Response.json({ error: "server error" }, { status: 500 });
+        }
+        if (sessionsApiMode === "bad-shape") {
+          return Response.json({ sessions: "not-an-array" });
+        }
+        return Response.json({ sessions: existingSessions.map((id) => ({ id })) });
       }
       if (method === "GET" && u.pathname.startsWith("/api/sessions/")) {
         const sid = decodeURIComponent(u.pathname.slice("/api/sessions/".length));
@@ -374,9 +385,11 @@ try {
   runningIds = [blockTask.task.sessionId];
   await monitor.pollOnce();
   const jobResumed = taskStore.getJob(plan.job.id)?.status === "running";
-  const alertResolved = !inboxStore.listActive().some((i) => i.dedupeKey === `task:${blockTask.task.id}:alert`);
+  const alertResolved =
+    !inboxStore.listActive().some((i) => i.dedupeKey === `task:${blockTask.task.id}:alert`) &&
+    !inboxStore.listArchived().some((i) => i.dedupeKey === `task:${blockTask.task.id}:alert`);
   check(
-    "waiting_input 写告警并置 Job needs_attention，恢复 running 自动消解告警并恢复 Job",
+    "waiting_input 写告警并置 Job needs_attention，恢复 running 直接移除告警并恢复 Job",
     jobBlocked && alertCreated && jobResumed && alertResolved,
     JSON.stringify({ jobBlocked, alertCreated, jobResumed, alertResolved }),
   );
@@ -672,6 +685,106 @@ try {
     monitor.activeRunningJobCount() === 2 &&
       monitor.activeTaskCount() === 1 &&
       monitor.activeStandaloneRunningJobCount() === 1,
+  );
+
+  /* ---- 7e. pruneDeletedHistorySessions & clearFinishedHistory ---- */
+  taskStore.save({
+    jobs: [
+      { id: "p-job-gone", title: "全删终态单", brief: "", source: "manual", originSessionId: "p-orch-gone", status: "completed", steps: [], createdAt: 1, updatedAt: 1 },
+      { id: "p-job-partial", title: "保留部分终态单", brief: "", source: "manual", originSessionId: "p-orch-gone2", status: "completed", steps: [], createdAt: 1, updatedAt: 1 },
+      { id: "p-job-active", title: "进行中多步单", brief: "", source: "manual", originSessionId: "p-orch-active", status: "running", steps: [], createdAt: 1, updatedAt: 1 },
+    ],
+    tasks: [
+      {
+        id: "p-t-gone", title: "已删独立任务", goal: "g", sessionId: "p-s-gone", cwd: tempRoot, projectRoot: tempRoot,
+        isGitRepo: false, awaitCallback: false, sendCount: 0, status: "completed", adoptedFromManual: false, createdAt: 1, updatedAt: 1,
+      },
+      {
+        id: "p-t-keep", title: "仍存在独立任务", goal: "g", sessionId: "p-s-keep", cwd: tempRoot, projectRoot: tempRoot,
+        isGitRepo: false, awaitCallback: false, sendCount: 0, status: "completed", adoptedFromManual: false, createdAt: 1, updatedAt: 1,
+      },
+      {
+        id: "p-t-active", title: "进行中任务", goal: "g", sessionId: "p-s-active-gone", cwd: tempRoot, projectRoot: tempRoot,
+        isGitRepo: false, awaitCallback: false, sendCount: 0, status: "running", adoptedFromManual: false, createdAt: 1, updatedAt: 1,
+      },
+      {
+        id: "p-t-jgone", title: "已删单子任务", goal: "g", sessionId: "p-s-jgone", cwd: tempRoot, projectRoot: tempRoot,
+        isGitRepo: false, jobId: "p-job-gone", awaitCallback: true, sendCount: 0, status: "completed", adoptedFromManual: false, createdAt: 1, updatedAt: 1,
+      },
+      {
+        id: "p-t-jpartial", title: "部分单子任务", goal: "g", sessionId: "p-s-jkeep", cwd: tempRoot, projectRoot: tempRoot,
+        isGitRepo: false, jobId: "p-job-partial", awaitCallback: true, sendCount: 0, status: "completed", adoptedFromManual: false, createdAt: 1, updatedAt: 1,
+      },
+      {
+        id: "p-t-jactive-done", title: "进行中单已完成子任务", goal: "g", sessionId: "p-s-jactive-gone", cwd: tempRoot, projectRoot: tempRoot,
+        isGitRepo: false, jobId: "p-job-active", awaitCallback: true, sendCount: 0, status: "completed", adoptedFromManual: false, createdAt: 1, updatedAt: 1,
+      },
+    ],
+  });
+  inboxStore.save([
+    { id: "p-i-gone", dedupeKey: "k-p-gone", kind: "task_completed", severity: "info", title: "已删任务卡", summary: "s", taskId: "p-t-gone", sessionId: "p-s-gone", unread: false, archived: true, createdAt: 1, updatedAt: 1 },
+    { id: "p-i-keep", dedupeKey: "k-p-keep", kind: "task_completed", severity: "info", title: "保留任务卡", summary: "s", taskId: "p-t-keep", sessionId: "p-s-keep", unread: false, archived: true, createdAt: 1, updatedAt: 1 },
+    { id: "p-i-jgone", dedupeKey: "k-p-jgone", kind: "task_completed", severity: "info", title: "已删单卡", summary: "s", jobId: "p-job-gone", sessionId: "p-orch-gone", unread: false, archived: true, createdAt: 1, updatedAt: 1 },
+    { id: "p-i-sched-gone", dedupeKey: "k-p-sched-gone", kind: "schedule_report", severity: "info", title: "已删定时报告", summary: "s", sessionId: "p-sched-gone", unread: false, archived: true, createdAt: 1, updatedAt: 1 },
+    { id: "p-i-sched-keep", dedupeKey: "k-p-sched-keep", kind: "schedule_report", severity: "info", title: "保留定时报告", summary: "s", sessionId: "p-sched-keep", unread: false, archived: true, createdAt: 1, updatedAt: 1 },
+    { id: "p-i-unarchived", dedupeKey: "k-p-unarch", kind: "task_completed", severity: "info", title: "未归档待处理", summary: "s", sessionId: "p-unarch-gone", unread: true, archived: false, createdAt: 1, updatedAt: 1 },
+  ]);
+
+  existingSessions = ["p-s-keep", "p-s-jkeep", "p-sched-keep"];
+  sessionsApiMode = "error";
+  const pruneErr = await monitor.pruneDeletedHistorySessions();
+  sessionsApiMode = "bad-shape";
+  const pruneBad = await monitor.pruneDeletedHistorySessions();
+  check(
+    "pruneDeletedHistorySessions 在 API 失败或非数组响应时安全跳过、零误删",
+    pruneErr.removedJobs === 0 &&
+      pruneErr.removedTasks === 0 &&
+      pruneErr.removedInbox === 0 &&
+      pruneBad.removedJobs === 0 &&
+      pruneBad.removedTasks === 0 &&
+      pruneBad.removedInbox === 0 &&
+      taskStore.listJobs().length === 3 &&
+      taskStore.listTasks().length === 6 &&
+      inboxStore.load().length === 6,
+  );
+
+  sessionsApiMode = "ok";
+  const pruneOk = await monitor.pruneDeletedHistorySessions();
+  check(
+    "pruneDeletedHistorySessions 精确清理已删会话历史，保留活跃单/活跃任务/未归档及任一会话仍存在的终态单",
+    pruneOk.removedJobs === 1 &&
+      pruneOk.removedTasks === 2 &&
+      pruneOk.removedInbox === 3 &&
+      !taskStore.getJob("p-job-gone") &&
+      Boolean(taskStore.getJob("p-job-partial")) &&
+      Boolean(taskStore.getJob("p-job-active")) &&
+      !taskStore.getTask("p-t-gone") &&
+      Boolean(taskStore.getTask("p-t-keep")) &&
+      Boolean(taskStore.getTask("p-t-active")) &&
+      !taskStore.getTask("p-t-jgone") &&
+      Boolean(taskStore.getTask("p-t-jpartial")) &&
+      Boolean(taskStore.getTask("p-t-jactive-done")) &&
+      !inboxStore.get("p-i-gone") &&
+      Boolean(inboxStore.get("p-i-keep")) &&
+      !inboxStore.get("p-i-jgone") &&
+      !inboxStore.get("p-i-sched-gone") &&
+      Boolean(inboxStore.get("p-i-sched-keep")) &&
+      Boolean(inboxStore.get("p-i-unarchived")),
+    JSON.stringify({ pruneOk, jobs: taskStore.listJobs().map((j) => j.id), tasks: taskStore.listTasks().map((t) => t.id), inbox: inboxStore.load().map((i) => i.id) }),
+  );
+
+  const cleared = monitor.clearFinishedHistory();
+  check(
+    "clearFinishedHistory 清空终态历史与已归档卡片，保留活跃单及其已完成子任务、活跃任务与未归档待处理",
+    cleared.removedJobs === 1 &&
+      cleared.removedTasks === 2 &&
+      cleared.removedInbox === 2 &&
+      taskStore.listJobs().map((j) => j.id).join(",") === "p-job-active" &&
+      Boolean(taskStore.getTask("p-t-active")) &&
+      Boolean(taskStore.getTask("p-t-jactive-done")) &&
+      taskStore.listTasks().length === 2 &&
+      inboxStore.load().map((i) => i.id).join(",") === "p-i-unarchived",
+    JSON.stringify({ cleared, jobs: taskStore.listJobs().map((j) => j.id), tasks: taskStore.listTasks().map((t) => t.id), inbox: inboxStore.load().map((i) => i.id) }),
   );
 
   /* ---- 8. 429 熔断立即停轮询 ---- */

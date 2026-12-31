@@ -39,6 +39,8 @@ import {
   buildAssistantPiSettings,
   buildDefaultWorkspaceAgentsMd,
   isAssistantDisabledByEnv,
+  normalizeDirKey,
+  resolveRealOrLexicalPath,
   type AssistantControlInfo,
   type AssistantModelsCatalog,
   type AssistantRuntimeStatus,
@@ -350,9 +352,17 @@ export class AssistantService {
     return this.workerMonitor.shouldSuppressSessionNotification(sessionId);
   }
 
+  private isWorkspaceRoot(root: string): boolean {
+    if (!root || !this.workspaceDir) return false;
+    return (
+      normalizeDirKey(resolveRealOrLexicalPath(root)) ===
+      normalizeDirKey(resolveRealOrLexicalPath(this.workspaceDir))
+    );
+  }
+
   /**
    * 为独立打开的会话页签解析对应左侧栏文件夹 Scope：
-   *  - 执行会话（Worker）→ 返回真实项目根目录 projectRoot；
+   *  - 执行会话（Worker）→ 返回真实项目根目录 projectRoot（命中工作台目录时统一命名为「工作台」）；
    *  - 编排会话 / 归档定时任务会话 → 返回 assistant-workspace Scope，避免落入普通页签排除盲区。
    */
   sidebarScopeForSession(sessionId: string): SidebarScope | null {
@@ -361,6 +371,14 @@ export class AssistantService {
 
     const task = this.taskStore.findBySessionId(cleanId);
     if (task) {
+      if (this.isWorkspaceRoot(task.projectRoot)) {
+        return {
+          mode: "folder",
+          folderKey: this.workspaceDir,
+          folderRoot: this.workspaceDir,
+          folderName: WORKBENCH_DISPLAY_NAME,
+        };
+      }
       return {
         mode: "folder",
         folderKey: task.projectRoot,
@@ -383,6 +401,14 @@ export class AssistantService {
       .find((item) => item.workerSessionId === cleanId || item.sessionId === cleanId);
     if (inboxItem) {
       if (inboxItem.workerSessionId === cleanId && inboxItem.projectRoot) {
+        if (this.isWorkspaceRoot(inboxItem.projectRoot)) {
+          return {
+            mode: "folder",
+            folderKey: this.workspaceDir,
+            folderRoot: this.workspaceDir,
+            folderName: WORKBENCH_DISPLAY_NAME,
+          };
+        }
         return {
           mode: "folder",
           folderKey: inboxItem.projectRoot,
@@ -398,6 +424,14 @@ export class AssistantService {
         };
       }
       if (inboxItem.projectRoot) {
+        if (this.isWorkspaceRoot(inboxItem.projectRoot)) {
+          return {
+            mode: "folder",
+            folderKey: this.workspaceDir,
+            folderRoot: this.workspaceDir,
+            folderName: WORKBENCH_DISPLAY_NAME,
+          };
+        }
         return {
           mode: "folder",
           folderKey: inboxItem.projectRoot,
@@ -702,9 +736,12 @@ export class AssistantService {
     }
     if (!this.bootReconciled) {
       this.bootReconciled = true;
-      void this.workerMonitor.reconcileOnBoot().catch((error: unknown) => {
-        this.options.onLog?.(`[assistant] 启动对账失败：${String(error)}`);
-      });
+      void this.workerMonitor
+        .reconcileOnBoot()
+        .then(() => this.workerMonitor.pruneDeletedHistorySessions())
+        .catch((error: unknown) => {
+          this.options.onLog?.(`[assistant] 启动对账或历史清理失败：${String(error)}`);
+        });
     }
     this.emitTaskStateChanged();
     return this.status();

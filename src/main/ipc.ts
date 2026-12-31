@@ -126,7 +126,15 @@ export function registerAssistantTaskIpc(provider: () => TaskPanelController | n
     return panel ? fn(panel) : null;
   };
 
-  ipcMain.handle(ASSISTANT_INBOX_IPC.get, () => withPanel((panel) => panel.snapshot()));
+  ipcMain.handle(ASSISTANT_INBOX_IPC.get, () =>
+    withPanel((panel) => {
+      const snap = panel.snapshot();
+      if (snap.open) {
+        panel.triggerPruneDeletedHistory();
+      }
+      return snap;
+    }),
+  );
   ipcMain.handle(ASSISTANT_INBOX_IPC.open, () => withPanel((panel) => panel.open()));
   ipcMain.handle(ASSISTANT_INBOX_IPC.close, () => withPanel((panel) => panel.close()));
   ipcMain.handle(ASSISTANT_INBOX_IPC.toggle, () => withPanel((panel) => panel.toggle()));
@@ -155,6 +163,10 @@ export function registerAssistantTaskIpc(provider: () => TaskPanelController | n
   );
   ipcMain.handle(ASSISTANT_INBOX_IPC.abort, (_event, input: AssistantTaskAbortInput) =>
     withPanel((panel) => panel.abort(input ?? {})) ??
+    ({ ok: false, error: "任务面板尚未就绪" } as const),
+  );
+  ipcMain.handle(ASSISTANT_INBOX_IPC.clearDone, () =>
+    withPanel((panel) => panel.clearDone()) ??
     ({ ok: false, error: "任务面板尚未就绪" } as const),
   );
   ipcMain.handle(ASSISTANT_INBOX_IPC.openSession, (_event, input: AssistantTaskOpenSessionInput) =>

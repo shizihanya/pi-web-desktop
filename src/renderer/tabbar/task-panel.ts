@@ -14,6 +14,7 @@ import type {
   AssistantTaskPanelSnapshot,
   ManagedWorkerTask,
 } from "../../shared/types";
+import { selectDonePanelRecords } from "../../shared/task-panel-model";
 
 type TaskTabId = "inbox" | "running" | "done";
 
@@ -535,16 +536,14 @@ function renderList(snap: AssistantTaskPanelSnapshot): void {
   listBox.replaceChildren();
 
   const standaloneActiveTasks = snap.activeTasks.filter((t) => !t.jobId);
-  const standaloneFinishedTasks = snap.finishedTasks.filter((t) => !t.jobId);
+  const doneRecords = selectDonePanelRecords(snap);
 
   if (countInboxEl) countInboxEl.textContent = String(snap.inbox.length);
   if (countRunningEl) {
     countRunningEl.textContent = String(snap.activeJobs.length + standaloneActiveTasks.length);
   }
   if (countDoneEl) {
-    countDoneEl.textContent = String(
-      snap.archivedInbox.length + snap.finishedJobs.length + standaloneFinishedTasks.length,
-    );
+    countDoneEl.textContent = String(doneRecords.doneCount);
   }
 
   if (searchWrap) searchWrap.hidden = activeTab !== "done";
@@ -579,13 +578,13 @@ function renderList(snap: AssistantTaskPanelSnapshot): void {
   }
 
   // done tab
-  const filteredInbox = snap.archivedInbox.filter((i) =>
+  const filteredInbox = doneRecords.archivedInbox.filter((i) =>
     matchesSearch([i.title, i.externalKey, i.summary]),
   );
-  const filteredJobs = snap.finishedJobs.filter((j) =>
+  const filteredJobs = doneRecords.finishedJobs.filter((j) =>
     matchesSearch([j.title, j.externalKey, j.finalSummary, j.brief]),
   );
-  const filteredTasks = standaloneFinishedTasks.filter((t) =>
+  const filteredTasks = doneRecords.standaloneFinishedTasks.filter((t) =>
     matchesSearch([t.title, t.externalKey, t.lastSummary, t.goal]),
   );
 
@@ -596,14 +595,20 @@ function renderList(snap: AssistantTaskPanelSnapshot): void {
     return;
   }
 
+  const hasBothSections =
+    filteredInbox.length > 0 && (filteredJobs.length > 0 || filteredTasks.length > 0);
   if (filteredInbox.length > 0) {
-    listBox.appendChild(el("div", "task-section-label", "已归档收件箱"));
+    if (hasBothSections) {
+      listBox.appendChild(el("div", "task-section-label", "已归档收件箱"));
+    }
     for (const item of filteredInbox) {
       listBox.appendChild(renderArchivedInboxCard(item));
     }
   }
   if (filteredJobs.length > 0 || filteredTasks.length > 0) {
-    listBox.appendChild(el("div", "task-section-label", "历史任务"));
+    if (hasBothSections) {
+      listBox.appendChild(el("div", "task-section-label", "历史任务"));
+    }
     for (const job of filteredJobs) {
       listBox.appendChild(
         renderDoneRecordCard({
@@ -657,6 +662,19 @@ function computeDataSignature(snap: AssistantTaskPanelSnapshot): string {
   ].join("|");
 }
 
+function syncHeaderAction(snap: AssistantTaskPanelSnapshot): void {
+  if (!markAllButton) return;
+  if (activeTab === "done") {
+    markAllButton.textContent = "清空已完成";
+    markAllButton.title = "清空已完成的历史任务与已归档记录（不删除原对话）";
+    markAllButton.disabled = selectDonePanelRecords(snap).doneCount === 0;
+  } else {
+    markAllButton.textContent = "全部已读";
+    markAllButton.title = "将当前待处理条目全部标为已读";
+    markAllButton.disabled = snap.unreadCount === 0;
+  }
+}
+
 function render(snap: AssistantTaskPanelSnapshot): void {
   const wasOpen = currentSnapshot?.open === true;
   const sig = computeDataSignature(snap);
@@ -683,9 +701,7 @@ function render(snap: AssistantTaskPanelSnapshot): void {
     panel.hidden = !(snap.enabled && snap.open);
     panel.style.width = `${snap.panelWidth}px`;
   }
-  if (markAllButton) {
-    markAllButton.disabled = snap.unreadCount === 0;
-  }
+  syncHeaderAction(snap);
 
   if (snap.enabled && snap.open) {
     if (sig !== lastDataSignature || !wasOpen) {
@@ -697,12 +713,9 @@ function render(snap: AssistantTaskPanelSnapshot): void {
     // 抽屉收起时仍更新计数器，确保下次展开即最新
     if (countInboxEl) countInboxEl.textContent = String(snap.inbox.length);
     const standaloneActive = snap.activeTasks.filter((t) => !t.jobId).length;
-    const standaloneDone = snap.finishedTasks.filter((t) => !t.jobId).length;
     if (countRunningEl) countRunningEl.textContent = String(snap.activeJobs.length + standaloneActive);
     if (countDoneEl) {
-      countDoneEl.textContent = String(
-        snap.archivedInbox.length + snap.finishedJobs.length + standaloneDone,
-      );
+      countDoneEl.textContent = String(selectDonePanelRecords(snap).doneCount);
     }
   }
 }
@@ -714,7 +727,13 @@ function setTab(tab: TaskTabId): void {
     btn.classList.toggle("is-active", isCurrent);
     btn.setAttribute("aria-selected", String(isCurrent));
   }
-  if (currentSnapshot) renderList(currentSnapshot);
+  if (currentSnapshot) {
+    syncHeaderAction(currentSnapshot);
+    renderList(currentSnapshot);
+  }
+  if (tab === "done" && currentSnapshot?.open) {
+    void window.piWebAssistantTasks.get();
+  }
 }
 
 /* ------------------------------ 事件绑定 ------------------------------ */
@@ -729,7 +748,11 @@ if (toggleButton && panel && window.piWebAssistantTasks) {
   });
 
   markAllButton?.addEventListener("click", () => {
-    void runWithBusy("mark-all-read", () => window.piWebAssistantTasks.markAllRead());
+    if (activeTab === "done") {
+      void runWithBusy("clear-done", () => window.piWebAssistantTasks.clearDone());
+    } else {
+      void runWithBusy("mark-all-read", () => window.piWebAssistantTasks.markAllRead());
+    }
   });
 
   for (const btn of tabButtons) {

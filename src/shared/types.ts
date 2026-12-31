@@ -377,6 +377,7 @@ export interface AssistantTaskPanelApi {
   restore(itemId: string): Promise<AssistantTaskActionResult>;
   accept(input: AssistantTaskAcceptInput): Promise<AssistantTaskActionResult>;
   abort(input: AssistantTaskAbortInput): Promise<AssistantTaskActionResult>;
+  clearDone(): Promise<AssistantTaskActionResult>;
   openSession(input: AssistantTaskOpenSessionInput): Promise<AssistantTaskActionResult>;
   onChange(cb: (snapshot: AssistantTaskPanelSnapshot) => void): () => void;
 }
@@ -393,6 +394,7 @@ export const ASSISTANT_INBOX_IPC = {
   restore: "assistant-tasks:restore",
   accept: "assistant-tasks:accept",
   abort: "assistant-tasks:abort",
+  clearDone: "assistant-tasks:clear-done",
   openSession: "assistant-tasks:open-session",
   changedEvent: "assistant-tasks:changed",
 } as const;

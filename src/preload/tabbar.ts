@@ -185,6 +185,7 @@ const TASK_CH = {
   restore: "assistant-tasks:restore",
   accept: "assistant-tasks:accept",
   abort: "assistant-tasks:abort",
+  clearDone: "assistant-tasks:clear-done",
   openSession: "assistant-tasks:open-session",
   changedEvent: "assistant-tasks:changed",
 } as const;
@@ -207,6 +208,8 @@ const assistantTaskApi: AssistantTaskPanelApi = {
     ipcRenderer.invoke(TASK_CH.accept, input) as Promise<AssistantTaskActionResult>,
   abort: (input: AssistantTaskAbortInput) =>
     ipcRenderer.invoke(TASK_CH.abort, input) as Promise<AssistantTaskActionResult>,
+  clearDone: () =>
+    ipcRenderer.invoke(TASK_CH.clearDone) as Promise<AssistantTaskActionResult>,
   openSession: (input: AssistantTaskOpenSessionInput) =>
     ipcRenderer.invoke(TASK_CH.openSession, input) as Promise<AssistantTaskActionResult>,
   onChange: (cb) => {

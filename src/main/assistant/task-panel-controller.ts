@@ -37,6 +37,16 @@ export interface TaskPanelService {
   readonly workerMonitor: {
     acceptJobOrTask(input: AssistantTaskAcceptInput): Promise<AcceptJobOrTaskResult>;
     abortJobOrTask(input: AssistantTaskAbortInput): Promise<AbortJobOrTaskResult>;
+    pruneDeletedHistorySessions?(): Promise<{
+      removedJobs: number;
+      removedTasks: number;
+      removedInbox: number;
+    }>;
+    clearFinishedHistory?(): {
+      removedJobs: number;
+      removedTasks: number;
+      removedInbox: number;
+    };
   };
   readonly scheduler: {
     activeRunCount(): number;
@@ -80,6 +90,7 @@ export class TaskPanelController {
   private readonly unsubscribeService: () => void;
   private cachedData: CachedTaskPanelData | null = null;
   private broadcastTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastPruneAt = 0;
   private disposed = false;
 
   constructor(options: TaskPanelControllerOptions) {
@@ -185,6 +196,25 @@ export class TaskPanelController {
     }
     this.options.rightDock.open("tasks");
     this.broadcastNow();
+    this.triggerPruneDeletedHistory();
+  }
+
+  triggerPruneDeletedHistory(force = false): void {
+    if (this.disposed || !this.options.service.isEffectivelyEnabled()) return;
+    const pruneFn = this.options.service.workerMonitor.pruneDeletedHistorySessions;
+    if (typeof pruneFn !== "function") return;
+    const now = Date.now();
+    if (!force && now - this.lastPruneAt < 2_000) return;
+    const snap = this.snapshot();
+    if (
+      snap.finishedJobs.length === 0 &&
+      snap.finishedTasks.length === 0 &&
+      snap.archivedInbox.length === 0
+    ) {
+      return;
+    }
+    this.lastPruneAt = now;
+    void pruneFn.call(this.options.service.workerMonitor).catch(() => undefined);
   }
 
   close(): void {
@@ -290,6 +320,22 @@ export class TaskPanelController {
       ok: res.ok,
       message: res.message,
       error: res.error,
+      snapshot,
+    };
+  }
+
+  clearDone(): AssistantTaskActionResult {
+    const clearFn = this.options.service.workerMonitor.clearFinishedHistory;
+    if (typeof clearFn !== "function") {
+      return { ok: false, error: "当前版本不支持清空已完成记录" };
+    }
+    const removed = clearFn.call(this.options.service.workerMonitor);
+    this.invalidateCache();
+    const snapshot = this.broadcastNow();
+    const total = removed.removedJobs + removed.removedTasks + removed.removedInbox;
+    return {
+      ok: true,
+      message: total > 0 ? "已清空已完成记录" : "没有可清空的已完成记录",
       snapshot,
     };
   }
