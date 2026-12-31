@@ -374,6 +374,10 @@ check(
         classifyShellCommandRisk("git -C E:\\repo reset --hard HEAD~1").risk === "destructive" &&
         classifyShellCommandRisk("git -P log").risk === "readonly" &&
         classifyShellCommandRisk("git -p log").risk === "normal" &&
+        classifyShellCommandRisk("Remove-Item $tmp -Force").risk === "normal" &&
+        classifyShellCommandRisk("Remove-Item -Recurse ./tmp").risk === "destructive" &&
+        classifyShellCommandRisk("Remove-Item -Force ./*").risk === "destructive" &&
+        classifyShellCommandRisk("Remove-Item .pi/settings.json -Force").risk === "destructive" &&
         evaluateToolCallGuard({
           permissionMode: "smart",
           toolName: "bash",
@@ -427,15 +431,16 @@ check(
     const reg = new ToolApprovalRegistry({ ttlMs: 5_000 });
     const t0 = 1_000_000;
     reg.recordUserTurn("s1", "帮我派发任务");
-    const try1 = reg.checkOrIssue({ sessionId: "s1", toolName: "task_dispatch", canonicalArgsHash: hWithoutCaller, now: t0 });
+    const try1 = reg.checkOrIssue({ sessionId: "s1", toolName: "task_dispatch", canonicalArgsHash: hWithoutCaller, summary: "受控派发 task_dispatch", now: t0 });
     const trySame = reg.checkOrIssue({ sessionId: "s1", toolName: "task_dispatch", canonicalArgsHash: hWithCaller, now: t0 + 50 });
     check(
-      "ToolApprovalRegistry 记录未决审批并阻止同轮自批",
+      "ToolApprovalRegistry 记录未决审批并阻止同轮自批（含待审批摘要查询）",
       !try1.allowed &&
         !try1.sameTurnBlocked &&
         !trySame.allowed &&
         trySame.sameTurnBlocked &&
-        reg.hasPendingForSession("s1", t0 + 50) === true,
+        reg.hasPendingForSession("s1", t0 + 50) === true &&
+        reg.getPendingSummaryForSession("s1", t0 + 50) === "受控派发 task_dispatch",
     );
     reg.recordUserTurn("s1", `${ASSISTANT_CALLBACK_MARKER} callback`);
     const afterCb = reg.checkOrIssue({ sessionId: "s1", toolName: "task_dispatch", canonicalArgsHash: hWithCaller, now: t0 + 100 });
@@ -445,7 +450,8 @@ check(
       "回调不核销审批，下一轮真实用户消息一次性核销并清除 pending",
       !afterCb.allowed &&
         approved.allowed &&
-        reg.hasPendingForSession("s1", t0 + 200) === false,
+        reg.hasPendingForSession("s1", t0 + 200) === false &&
+        reg.getPendingSummaryForSession("s1", t0 + 200) === null,
     );
   } finally {
     rmSync(guardDir, { recursive: true, force: true });

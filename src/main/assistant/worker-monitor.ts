@@ -1917,9 +1917,11 @@ export class WorkerMonitor {
 
         // 分支 2：Fire-and-Track（awaitCallback === false 或无 originSessionId）→ 归档会话 + 直推收件箱 + 1 次通知
         if (!updated.awaitCallback || !updated.originSessionId) {
-          await this.options.client
-            .setSessionsUiState([updated.sessionId], { archived: true })
-            .catch(() => null);
+          if (updated.sessionId && updated.sessionId !== "default") {
+            await this.options.client
+              .setSessionsUiState([updated.sessionId], { archived: true })
+              .catch(() => null);
+          }
           const displaySummary = summary || "执行已完成，请验收。";
           this.upsertTaskReviewInbox(updated, displaySummary);
           this.emitInboxNotification({

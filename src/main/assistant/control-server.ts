@@ -362,6 +362,7 @@ export class ControlServer {
           sessionId,
           toolName,
           canonicalArgsHash,
+          summary: decision.summary,
         });
         if (approval.allowed) {
           sendJson(res, 200, { allow: true, approved: true, approvalId: approval.consumedId });

@@ -144,6 +144,7 @@ export interface PendingToolApproval {
   canonicalArgsHash: string;
   issuedUserTurnSeq: number;
   expiresAt: number;
+  summary?: string;
 }
 
 export interface AssistantControlInfo {
@@ -525,8 +526,14 @@ export function classifyShellCommandRisk(rawCommand: string): ShellCommandRisk {
         return { risk: "destructive", reason: "递归/强制删除文件 (rm -rf / -Recurse / -f *)" };
       }
     }
-    if (/\b(?:Remove-Item|ri)\b/i.test(s) && /\s-(?:Recurse|Force)\b/i.test(s)) {
-      return { risk: "destructive", reason: "递归/强制删除 (Remove-Item -Recurse/-Force)" };
+    if (/\b(?:Remove-Item|ri)\b/i.test(s)) {
+      const hasRecurse = /\s-Recurse\b/i.test(s);
+      const hasForce = /\s-Force\b/i.test(s);
+      const targetsRootOrWildcard =
+        /(?:\s|^)(?:["']?(?:[a-zA-Z]:[\\/]|\/|\*|~\/\*|\.\*)|[^\s"']*\*)/.test(s);
+      if (hasRecurse || (hasForce && targetsRootOrWildcard)) {
+        return { risk: "destructive", reason: "递归/批量强制删除 (Remove-Item -Recurse/-Force *)" };
+      }
     }
     if (/\b(?:del|erase)\b/i.test(s) && /(?:\s\/[a-zA-Z]*[sqf]|\s-(?:Recurse|Force)\b)/i.test(s)) {
       return { risk: "destructive", reason: "批量强制删除文件 (del /s /q /f)" };
@@ -751,10 +758,27 @@ export class ToolApprovalRegistry {
     return false;
   }
 
+  getPendingSummaryForSession(sessionId: string, now = Date.now()): string | null {
+    let latest: PendingToolApproval | null = null;
+    for (const [k, item] of this.pending.entries()) {
+      if (item.expiresAt <= now) {
+        this.pending.delete(k);
+        continue;
+      }
+      if (item.sessionId === sessionId) {
+        if (!latest || item.expiresAt >= latest.expiresAt) {
+          latest = item;
+        }
+      }
+    }
+    return latest ? latest.summary || latest.toolName : null;
+  }
+
   checkOrIssue(params: {
     sessionId: string;
     toolName: string;
     canonicalArgsHash: string;
+    summary?: string;
     now?: number;
   }):
     | { allowed: true; consumedId: string }
@@ -783,6 +807,7 @@ export class ToolApprovalRegistry {
       canonicalArgsHash: params.canonicalArgsHash,
       issuedUserTurnSeq: currentSeq,
       expiresAt: now + this.ttlMs,
+      ...(params.summary ? { summary: params.summary } : {}),
     };
     this.pending.set(k, next);
     return { allowed: false, sameTurnBlocked: false, pending: next };

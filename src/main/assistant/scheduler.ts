@@ -99,6 +99,7 @@ export interface AssistantSchedulerOptions {
   workspaceDir: string;
   getSettings: () => AssistantSettings;
   getSharedRunningSnapshot?: () => SharedRunningSnapshotLike | null;
+  getPendingApprovalSummary?: (sessionId: string) => string | null;
   onRetainOrchestrator?: () => void;
   onNotify?: (event: ScheduleNotificationEvent) => void;
   onStateChanged?: () => void;
@@ -1045,6 +1046,13 @@ export class AssistantScheduler {
       const trimmed = (textRes.data ?? "").trim();
       if (trimmed.length > 0) {
         return { status: "ok", summary: textRes.data ?? "" };
+      }
+      const pendingSummary = this.options.getPendingApprovalSummary?.(sessionId);
+      if (pendingSummary) {
+        return {
+          status: "failed",
+          error: `定时任务触发权限确认被中止：${pendingSummary}`,
+        };
       }
       if (!sawBusy && this.now() - waitStartedAt < startupGraceMs) {
         continue;

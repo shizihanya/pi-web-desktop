@@ -300,6 +300,37 @@ try {
   const tOut = await timeoutSched.runNow("t-fast");
   timeoutSched.dispose();
   check("超时强杀自动 abortSession 并归档会话", !tOut.ok && tOut.status === "timeout" && abortedIds.includes(tOut.sessionId));
+
+  // 3b. 无头定时会话因权限拦截无文字输出时返回精准错误
+  autoIdleAfterPolls = 1;
+  onSessionCreatedHook = (sid) => lastTexts.set(sid, "");
+  const blockedSched = new AssistantScheduler({
+    client,
+    scheduleStore: {
+      filePath: "",
+      list: () => [{ id: "t-perm", name: "权限拦截测试", cron: "0 1 * * *", prompt: "danger", enabled: true, timeoutMs: 2_000, missedPolicy: "skip" }],
+      load() { return this.list(); },
+      save(arr) { return arr; },
+      get() { return this.list()[0]; },
+      upsert(s) { return s; },
+      delete() { return true; },
+    },
+    workspaceDir,
+    getSettings: () => settings,
+    getPendingApprovalSummary: () => "高危命令 powershell: rm -rf ./tmp",
+    pollIntervalMs: 15,
+  });
+  const tPerm = await blockedSched.runNow("t-perm");
+  onSessionCreatedHook = null;
+  blockedSched.dispose();
+  check(
+    "定时任务触发权限确认被中止时返回明确原因而非误报空回复",
+    !tPerm.ok &&
+      tPerm.status === "failed" &&
+      String(tPerm.error).includes("触发权限确认被中止") &&
+      String(tPerm.error).includes("rm -rf ./tmp"),
+    JSON.stringify(tPerm),
+  );
   scheduler.dispose();
 
   /* ---- 4. AssistantService 初始化、AGENTS.md 首次创建不覆盖、sidebarScopeForSession ---- */

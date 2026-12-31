@@ -847,6 +847,36 @@ try {
     JSON.stringify({ delRunning, delSingle, delJob, del500 }),
   );
 
+  // deleteSessions: false 仅移除本地记录，不调 DELETE /api/sessions/:id
+  deletedSessionCalls.length = 0;
+  taskStore.upsertTask({
+    id: "d-t-local-only",
+    title: "仅删记录",
+    goal: "g",
+    sessionId: "d-s-local-only",
+    cwd: tempRoot,
+    projectRoot: tempRoot,
+    isGitRepo: false,
+    awaitCallback: false,
+    sendCount: 0,
+    status: "ready_for_review",
+    adoptedFromManual: false,
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  const delLocalOnly = await monitor.deleteDoneRecord({
+    taskId: "d-t-local-only",
+    deleteSessions: false,
+  });
+  check(
+    "deleteDoneRecord(deleteSessions=false) 仅删本地记录且不请求删除原对话",
+    delLocalOnly.ok &&
+      !taskStore.getTask("d-t-local-only") &&
+      deletedSessionCalls.length === 0 &&
+      delLocalOnly.deletedSessionIds.length === 0,
+    JSON.stringify({ delLocalOnly, deletedSessionCalls }),
+  );
+
   /* ---- 8. 429 熔断立即停轮询 ---- */
   forceAuthStatus = 429;
   monitor.start();

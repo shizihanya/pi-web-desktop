@@ -50,7 +50,23 @@ let pendingWidth: number | null = null;
 let lastDataSignature = "";
 let feedbackTimer: ReturnType<typeof setTimeout> | null = null;
 const expandedDoneKeys = new Set<string>();
+const pendingDeleteTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const busyIds = new Set<string>();
+
+function clearPendingDeletes(): void {
+  for (const timer of pendingDeleteTimers.values()) {
+    clearTimeout(timer);
+  }
+  pendingDeleteTimers.clear();
+}
+
+function clearPendingDelete(key: string): void {
+  const timer = pendingDeleteTimers.get(key);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    pendingDeleteTimers.delete(key);
+  }
+}
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -413,23 +429,40 @@ function renderDoneCard(item: DonePanelItem): HTMLElement {
 
   const actions = el("div", "task-card-foot-actions");
   const delKey = `del:${item.key}`;
-  actions.appendChild(
-    makeButton(
-      "删除",
-      "task-btn is-ghost",
-      () => {
-        void runWithBusy(delKey, () =>
-          window.piWebAssistantTasks.deleteDone({
-            ...(item.jobId ? { jobId: item.jobId } : {}),
-            ...(!item.jobId && item.taskId ? { taskId: item.taskId } : {}),
-            ...(item.itemId ? { itemId: item.itemId } : {}),
-            deleteSessions: true,
-          }),
-        );
-      },
-      busyIds.has(delKey),
-    ),
+  const awaitingConfirm = pendingDeleteTimers.has(item.key);
+  const delBtn = makeButton(
+    awaitingConfirm ? "确认删除?" : "删除",
+    awaitingConfirm ? "task-btn is-danger" : "task-btn is-ghost",
+    () => {
+      if (!pendingDeleteTimers.has(item.key)) {
+        const timer = setTimeout(() => {
+          pendingDeleteTimers.delete(item.key);
+          if (currentSnapshot && activeTab === "done") {
+            renderList(currentSnapshot, buildTaskPanelView(currentSnapshot));
+          }
+        }, 3_500);
+        pendingDeleteTimers.set(item.key, timer);
+        if (currentSnapshot && activeTab === "done") {
+          renderList(currentSnapshot, buildTaskPanelView(currentSnapshot));
+        }
+        return;
+      }
+      clearPendingDelete(item.key);
+      void runWithBusy(delKey, () =>
+        window.piWebAssistantTasks.deleteDone({
+          ...(item.jobId ? { jobId: item.jobId } : {}),
+          ...(!item.jobId && item.taskId ? { taskId: item.taskId } : {}),
+          ...(item.itemId ? { itemId: item.itemId } : {}),
+          deleteSessions: true,
+        }),
+      );
+    },
+    busyIds.has(delKey),
   );
+  if (awaitingConfirm) {
+    delBtn.title = "再次点击将删除任务记录并同步删除关联原对话";
+  }
+  actions.appendChild(delBtn);
   foot.appendChild(actions);
   card.appendChild(foot);
   return card;
@@ -514,7 +547,10 @@ function computeDataSignature(snap: AssistantTaskPanelSnapshot): string {
       .map((item) => `${item.id}@${item.updatedAt}:${item.status ?? ""}:${item.unread ? 1 : 0}:${item.archived ? 1 : 0}`)
       .join(",")}`;
   const schedSig = (snap.schedules ?? [])
-    .map((s) => `${s.id}:${s.enabled ? 1 : 0}:${s.running ? 1 : 0}:${s.nextRunAt ?? 0}:${s.lastRunAt ?? 0}`)
+    .map(
+      (s) =>
+        `${s.id}:${s.name}:${s.kind ?? "cron"}:${s.cron}:${s.enabled ? 1 : 0}:${s.running ? 1 : 0}:${s.nextRunAt ?? 0}:${s.lastRunAt ?? 0}`,
+    )
     .join(",");
   return [
     snap.enabled ? 1 : 0,
@@ -553,6 +589,8 @@ function render(snap: AssistantTaskPanelSnapshot): void {
       activeTab = pickInitialTab(view);
     }
     syncTabButtons();
+  } else if (!snap.open && wasOpen) {
+    clearPendingDeletes();
   }
 
   if (toggleButton) {
@@ -590,6 +628,7 @@ function render(snap: AssistantTaskPanelSnapshot): void {
 }
 
 function setTab(tab: TaskTabId): void {
+  clearPendingDeletes();
   activeTab = tab;
   hasUserSelectedTab = true;
   syncTabButtons();

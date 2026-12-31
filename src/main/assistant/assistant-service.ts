@@ -178,6 +178,8 @@ export class AssistantService {
       workspaceDir: this.workspaceDir,
       getSettings: options.getSettings,
       getSharedRunningSnapshot: options.getSharedRunningSnapshot,
+      getPendingApprovalSummary: (sessionId) =>
+        this.controlServer.approvals.getPendingSummaryForSession(sessionId),
       onRetainOrchestrator: () => this.workerMonitor.start(),
       onNotify: options.onNotifyScheduleResult,
       onStateChanged: notifyTaskStateChange,
